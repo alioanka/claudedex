@@ -1,0 +1,580 @@
+{% extends "base.html" %}
+{% block title %}Advisor — Simulations{% endblock %}
+
+{% block extra_css %}
+<style>
+  .sim-summary-bar {
+    display:grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 140px), 1fr)); gap:.8rem; margin-bottom:1.25rem;
+  }
+  .sim-stat {
+    background:rgba(255,255,255,.04); border:1px solid rgba(255,255,255,.08);
+    border-radius:10px; padding:.8rem 1rem; text-align:center;
+  }
+  .sim-stat .sv { font-size:1.45rem; font-weight:700; line-height:1.1; }
+  .sim-stat .sl { font-size:.7rem; text-transform:uppercase; letter-spacing:.05em; color:var(--text-muted); margin-top:.2rem; }
+
+  .status-open   { color:var(--accent-success); font-weight:600; }
+  .status-closed { color:var(--text-muted); }
+  .status-expired{ color:var(--accent-warning); }
+  .pnl-zero{ color:var(--text-muted); }
+
+  .close-btn { font-size:.72rem; padding:.18rem .5rem; }
+
+  /* One panel per channel */
+  .chan-panel {
+    background:rgba(255,255,255,.02); border:1px solid rgba(255,255,255,.08);
+    border-radius:12px; margin-bottom:1.4rem; overflow:hidden;
+  }
+  .chan-head {
+    display:flex; align-items:center; justify-content:space-between;
+    padding:.7rem 1rem; background:rgba(255,255,255,.04);
+    border-bottom:1px solid rgba(255,255,255,.08);
+  }
+  .chan-name { font-size:.92rem; font-weight:700; letter-spacing:.04em; text-transform:uppercase; }
+  .chan-cap { font-size:.78rem; font-weight:700; padding:.2rem .6rem; border-radius:20px;
+              background:rgba(0,227,150,.12); color:var(--accent-success); }
+  .chan-cap.full { background:rgba(255,69,96,.15); color:var(--accent-danger); }
+  .chan-cap.warn { background:rgba(254,176,25,.15); color:var(--accent-warning); }
+
+  /* Sticky table header so column captions stay visible while scrolling */
+  .chan-scroll { max-height:420px; overflow:auto; }
+  .sim-table { margin-bottom:0; }
+  .sim-table td, .sim-table th { vertical-align:middle; font-size:.82rem; white-space:nowrap; }
+  .sim-table thead th {
+    position:sticky; top:0; z-index:2;
+    background:#1c1f26; /* opaque so rows don't bleed through on scroll */
+    text-transform:uppercase; font-size:.68rem; color:#9aa0aa; letter-spacing:.05em;
+  }
+  .sim-table tfoot td {
+    position:sticky; bottom:0; background:#15171d; font-weight:700;
+    border-top:2px solid rgba(255,255,255,.12);
+  }
+  .empty-row td { color:var(--text-muted); font-style:italic; text-align:center; padding:1.1rem 0; }
+
+  /* Performance panel (dashboard v2) */
+  .perf-grid {
+    display:grid; grid-template-columns: 1.5fr 1fr; gap:1rem; padding:1rem;
+  }
+  .perf-chart-wrap { position:relative; height:240px; }
+  .perf-stats {
+    display:grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap:.5rem;
+  }
+  .perf-tile {
+    background:rgba(255,255,255,.03); border:1px solid rgba(255,255,255,.07);
+    border-radius:8px; padding:.45rem .65rem;
+  }
+  .perf-tile .pv { font-size:.95rem; font-weight:700; line-height:1.15; }
+  .perf-tile .pl { font-size:.62rem; text-transform:uppercase; letter-spacing:.05em; color:var(--text-muted); }
+  .hz-chip {
+    display:inline-block; font-size:.7rem; font-weight:600; padding:.2rem .55rem;
+    border-radius:20px; background:rgba(255,255,255,.05); margin-right:.35rem; margin-top:.25rem;
+  }
+
+  @media (max-width:640px) {
+    .sim-summary-bar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .perf-grid { grid-template-columns: 1fr; }
+  }
+</style>
+{% endblock %}
+
+{% block content %}
+
+<div class="container-fluid py-3">
+  <div class="d-flex justify-content-between align-items-center mb-3">
+    <h5 class="mb-0"><i class="fas fa-flask me-2 text-info"></i>Dry-Run Simulations — by Channel</h5>
+    <a href="/advisor/dashboard" class="btn btn-sm btn-outline-secondary">
+      <i class="fas fa-arrow-left me-1"></i>Overview
+    </a>
+  </div>
+
+  <!-- Global summary -->
+  <div class="sim-summary-bar" id="simSummary">
+    <div class="sim-stat"><div class="sv text-info" id="ssOpen">—</div><div class="sl">Open Sims</div></div>
+    <div class="sim-stat"><div class="sv" id="ssPnl">—</div><div class="sl">Closed P&amp;L</div></div>
+    <div class="sim-stat"><div class="sv text-warning" id="ssWin">—</div><div class="sl">Win Rate</div></div>
+    <div class="sim-stat"><div class="sv text-primary" id="ssCap">—</div><div class="sl">Cap / Channel</div></div>
+  </div>
+
+  <div class="text-muted mb-3" style="font-size:.78rem">
+    <i class="fas fa-info-circle me-1"></i>
+    ADVICE-ONLY — these are dry-run positions, no orders are placed. Each channel is an
+    independent bucket capped at the per-channel limit (gems = discovered "New Gems";
+    kap = KAP strong-polarity disclosures). Channel totals sum open (unrealized) +
+    closed (realized) P&amp;L.
+  </div>
+
+  <!-- Filters (dashboard v2): apply to the channel tables AND the performance panel -->
+  <div class="d-flex flex-wrap gap-2 align-items-center mb-3" id="simFilters" style="font-size:.78rem">
+    <span class="text-muted text-uppercase" style="letter-spacing:.05em">Filter</span>
+    <select id="fltChannel" class="form-select form-select-sm bg-dark text-light border-secondary" style="width:auto" onchange="applyFilters()">
+      <option value="all">Channel: all</option>
+      <option value="crypto">crypto</option><option value="us_equities">us equities</option>
+      <option value="bist">bist</option><option value="fx">fx</option>
+      <option value="midas_funds">midas funds</option><option value="gems">gems</option>
+      <option value="kap">kap</option>
+    </select>
+    <select id="fltMarket" class="form-select form-select-sm bg-dark text-light border-secondary" style="width:auto" onchange="applyFilters()">
+      <option value="all">Market: all</option>
+      <option value="crypto">crypto</option><option value="us_equities">us equities</option>
+      <option value="bist">bist</option><option value="fx">fx</option>
+      <option value="midas_funds">midas funds</option>
+    </select>
+    <select id="fltHorizon" class="form-select form-select-sm bg-dark text-light border-secondary" style="width:auto" onchange="applyFilters()">
+      <option value="all">Horizon: all</option>
+      <option value="short">short</option><option value="mid">mid</option><option value="long">long</option>
+    </select>
+    <select id="fltStatus" class="form-select form-select-sm bg-dark text-light border-secondary" style="width:auto" onchange="applyFilters()">
+      <option value="all">Status: all</option>
+      <option value="open">open</option><option value="closed">closed</option><option value="expired">expired</option>
+    </select>
+    <button class="btn btn-sm btn-outline-secondary" style="font-size:.72rem" onclick="resetFilters()">Reset</button>
+  </div>
+
+  <!-- Performance + equity curve panel (dashboard v2). Fed by
+       /api/advisor/performance; fail-soft: renders an empty state, never blocks
+       the channel tables below. -->
+  <div class="chan-panel" id="perfPanel">
+    <div class="chan-head">
+      <span class="chan-name">📊 Performance (realized + open)</span>
+      <span style="display:flex;align-items:center;gap:8px;">
+        <span class="text-muted" id="perfLookbackNote" style="font-size:.72rem"></span>
+        <select id="perfDays" class="form-select form-select-sm bg-dark text-light border-secondary"
+                style="width:auto;font-size:.72rem" onchange="loadPerf()">
+          <option value="">Lookback: default</option>
+          <option value="30">30 days</option>
+          <option value="90">90 days</option>
+          <option value="365">1 year</option>
+          <option value="0">All history</option>
+        </select>
+      </span>
+    </div>
+    <div class="perf-grid">
+      <div class="perf-chart-wrap">
+        <canvas id="equityChart"></canvas>
+        <div id="equityEmpty" class="text-muted"
+             style="display:none;position:absolute;inset:0;align-items:center;justify-content:center;font-size:.8rem;font-style:italic">
+          No decided sims in this window yet — the equity curve appears after the first closes.
+        </div>
+      </div>
+      <div>
+        <div class="perf-stats" id="perfStats"></div>
+        <div id="perfHorizon" class="mt-2"></div>
+      </div>
+    </div>
+    <div class="px-3 pb-3">
+      <div class="text-muted text-uppercase mb-1" style="font-size:.68rem;letter-spacing:.05em">Per-channel performance</div>
+      <div class="table-responsive">
+        <table class="table table-dark table-sm sim-table mb-0" id="perfChannelTable">
+          <thead><tr>
+            <th>Channel</th><th>Decided</th><th>Win rate</th><th>Avg win</th><th>Avg loss</th>
+            <th>Expectancy</th><th>Realized</th><th>Unrealized</th><th>Total</th>
+          </tr></thead>
+          <tbody id="perfChannelBody"><tr class="empty-row"><td colspan="9">Loading…</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- One panel per channel rendered here -->
+  <div id="channelPanels">
+    <div class="text-center text-muted py-5">Loading…</div>
+  </div>
+</div>
+
+<!-- Close sim modal -->
+<div class="modal fade" id="closeSimModal" tabindex="-1">
+  <div class="modal-dialog modal-sm">
+    <div class="modal-content bg-dark text-light border-secondary">
+      <div class="modal-header border-secondary">
+        <h6 class="modal-title">Close Sim Position</h6>
+        <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
+      </div>
+      <div class="modal-body">
+        <div class="mb-3">
+          <label class="form-label form-label-sm">Exit Price (optional)</label>
+          <input type="number" class="form-control form-control-sm" id="exitPriceInput"
+                 placeholder="Leave blank to use current price" step="any">
+          <div class="form-text">If blank, P&amp;L is computed from last known price.</div>
+        </div>
+        <input type="hidden" id="closeSimId">
+      </div>
+      <div class="modal-footer border-secondary">
+        <button class="btn btn-sm btn-secondary" data-bs-dismiss="modal">Cancel</button>
+        <button class="btn btn-sm btn-danger" onclick="confirmClose()">Close Position</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+// Canonical channel order — all seven always render, even when empty.
+const CHANNELS = ['crypto','us_equities','bist','fx','midas_funds','gems','kap'];
+const CHANNEL_ICONS = {
+  crypto:'₿', us_equities:'📈', bist:'🇹🇷', fx:'💱', midas_funds:'🏦',
+  gems:'💎', kap:'📰'
+};
+let simRows = [];
+let capPerChannel = 15;
+let wrByChannel = {};   // {channel: {wins, decided, win_rate}}
+let equityChartObj = null;
+
+function currentFilters() {
+  const v = id => (document.getElementById(id) || {value:'all'}).value || 'all';
+  return { channel: v('fltChannel'), market: v('fltMarket'),
+           horizon: v('fltHorizon'), status: v('fltStatus') };
+}
+
+function filterQuery(extra) {
+  const f = currentFilters();
+  const p = new URLSearchParams(extra || {});
+  if (f.status && f.status !== 'all') p.set('status', f.status); else p.set('status', 'all');
+  for (const k of ['channel','market','horizon']) {
+    if (f[k] && f[k] !== 'all') p.set(k, f[k]);
+  }
+  return p.toString();
+}
+
+function applyFilters() { loadSims(); loadPerf(); }
+function resetFilters() {
+  for (const id of ['fltChannel','fltMarket','fltHorizon','fltStatus']) {
+    const el = document.getElementById(id);
+    if (el) el.selectedIndex = 0;
+  }
+  const pd = document.getElementById('perfDays');
+  if (pd) pd.selectedIndex = 0;
+  applyFilters();
+}
+
+async function loadSims() {
+  try {
+    const res = await fetch('/api/advisor/simulations?' + filterQuery({limit: 500}));
+    const data = await res.json();
+    if (!data.success) throw new Error(data.error);
+
+    simRows = data.rows || [];
+    const s = data.summary || {};
+    capPerChannel = s.cap_per_channel || 15;
+    wrByChannel = s.win_rate_by_channel || {};
+
+    const pnl = s.total_pnl_usd || 0;
+    document.getElementById('ssOpen').textContent = s.total_open != null ? s.total_open : '—';
+    const pnlEl = document.getElementById('ssPnl');
+    pnlEl.textContent = (pnl >= 0 ? '+' : '') + formatCurrency(pnl, 2);
+    pnlEl.className = 'sv ' + (pnl > 0 ? 'text-success' : pnl < 0 ? 'text-danger' : 'text-muted');
+    document.getElementById('ssWin').textContent = (s.win_rate != null ? s.win_rate : 0) + '%';
+    document.getElementById('ssCap').textContent = capPerChannel;
+
+    renderPanels();
+  } catch(e) {
+    document.getElementById('channelPanels').innerHTML =
+      `<div class="text-center text-danger py-5">Error: ${escHtml(e.message)}</div>`;
+  }
+}
+
+async function closeAllInChannel(channel) {
+  if (!(await uiConfirm('Close ALL open sims in the "' + channel + '" channel?\n' +
+               'They are marked closed at their current price (dry-run — no real orders).'))) return;
+  try {
+    const res = await fetch('/api/advisor/simulations/channel/' +
+                            encodeURIComponent(channel) + '/close-all', {method: 'POST'});
+    const j = await res.json();
+    if (j.success) { notify('Closed ' + j.closed + ' sim(s) in ' + channel + '.'); loadSims(); }
+    else { notify('Close-all failed: ' + (j.error || 'unknown')); }
+  } catch (e) { notify('Close-all error: ' + e); }
+}
+
+function renderPanels() {
+  const container = document.getElementById('channelPanels');
+  // Bucket rows by channel (fallback to market when channel missing).
+  const byChannel = {};
+  for (const ch of CHANNELS) byChannel[ch] = [];
+  for (const r of simRows) {
+    const ch = r.channel || r.market || 'crypto';
+    if (!byChannel[ch]) byChannel[ch] = [];   // tolerate any stray channel
+    byChannel[ch].push(r);
+  }
+
+  let html = '';
+  // Render canonical seven first, then any stray channels not in the list.
+  // With an active channel filter, render only that channel's panel.
+  const fch = currentFilters().channel;
+  const allChannels = (fch && fch !== 'all')
+    ? [fch]
+    : CHANNELS.concat(Object.keys(byChannel).filter(c => !CHANNELS.includes(c)));
+  for (const ch of allChannels) {
+    html += renderChannelPanel(ch, byChannel[ch] || []);
+  }
+  container.innerHTML = html;
+}
+
+function renderChannelPanel(channel, rows) {
+  const openRows = rows.filter(r => r.status === 'open');
+  const openCount = openRows.length;
+  let capCls = 'chan-cap';
+  if (openCount >= capPerChannel) capCls += ' full';
+  else if (openCount >= capPerChannel * 0.8) capCls += ' warn';
+
+  // Per-channel total P&L = open unrealized + closed realized.
+  let totalPnl = 0;
+  for (const r of rows) {
+    if (r.pnl_usd != null) totalPnl += r.pnl_usd;
+  }
+  const pnlCls = totalPnl > 0 ? 'pnl-pos' : totalPnl < 0 ? 'pnl-neg' : 'pnl-zero';
+  const pnlStr = (totalPnl >= 0 ? '+$' : '-$') + Math.abs(totalPnl).toFixed(2);
+
+  // Per-channel realized win rate (wins / decided terminal sims for this channel).
+  const wr = wrByChannel[channel];
+  let wrBadge = '';
+  if (wr && wr.decided > 0 && wr.win_rate != null) {
+    const wrColor = wr.win_rate >= 50 ? '#00e396' : wr.win_rate > 0 ? '#feb019' : '#ff4560';
+    wrBadge = `<span title="Realized win rate: ${escHtml(wr.wins)}/${escHtml(wr.decided)} decided sims profitable"
+                     style="font-size:.72rem;font-weight:700;padding:.2rem .55rem;border-radius:20px;
+                            background:rgba(255,255,255,.05);color:${wrColor};">
+                 WR ${escHtml(wr.win_rate)}% <span style="color:#9aa0aa;font-weight:500;">(${escHtml(wr.wins)}/${escHtml(wr.decided)})</span>
+               </span>`;
+  } else {
+    wrBadge = `<span title="No decided (closed/expired) sims yet for this channel"
+                     style="font-size:.72rem;font-weight:600;padding:.2rem .55rem;border-radius:20px;
+                            background:rgba(255,255,255,.04);color:var(--text-muted);">WR —</span>`;
+  }
+
+  let bodyRows = '';
+  if (rows.length === 0) {
+    bodyRows = `<tr class="empty-row"><td colspan="12">No open sims in this channel.</td></tr>`;
+  } else {
+    for (const r of rows) {
+      bodyRows += renderSimRow(r);
+    }
+  }
+
+  return `
+    <div class="chan-panel">
+      <div class="chan-head">
+        <span class="chan-name">${CHANNEL_ICONS[channel]||''} ${escHtml(fmtChannel(channel))}</span>
+        <span style="display:flex;align-items:center;gap:8px;">
+          ${wrBadge}
+          <span class="${capCls}">${openCount}/${escHtml(capPerChannel)}</span>
+          ${openCount > 0 ? `<button onclick="closeAllInChannel('${escJs(channel)}')" title="Close every open sim in this channel (dry-run)" style="font-size:11px;padding:2px 8px;background:#3a1f24;color:#ff6b6b;border:1px solid #5a2a30;border-radius:4px;cursor:pointer;">Close all</button>` : ''}
+        </span>
+      </div>
+      <div class="chan-scroll">
+        <table class="table table-dark table-hover sim-table">
+          <thead>
+            <tr>
+              <th>#</th><th>Symbol</th><th>Dir</th><th>Entry</th>
+              <th>Current/Exit</th><th>Target</th><th>Stop</th>
+              <th>P&amp;L %</th><th>P&amp;L $</th><th>Opened</th>
+              <th>Horizon</th><th>Action</th>
+            </tr>
+          </thead>
+          <tbody>${bodyRows}</tbody>
+          <tfoot>
+            <tr>
+              <td colspan="8" class="text-end">Channel total P&amp;L (open + closed)</td>
+              <td class="${pnlCls}">${pnlStr}</td>
+              <td colspan="3"></td>
+            </tr>
+          </tfoot>
+        </table>
+      </div>
+    </div>`;
+}
+
+function renderSimRow(r) {
+  const pnlPct = r.pnl_pct;
+  const pnlUsd = r.pnl_usd;
+  const pnlCls = pnlPct == null ? 'pnl-zero' : pnlPct > 0 ? 'pnl-pos' : pnlPct < 0 ? 'pnl-neg' : 'pnl-zero';
+  const currentOrExit = r.status === 'closed'
+    ? (r.exit_price != null ? fmtN(r.exit_price) : '—')
+    : (r.current_price != null ? fmtN(r.current_price) : '—');
+  const ts = r.opened_at ? new Date(r.opened_at).toLocaleDateString() : '—';
+  const actionCell = r.status === 'open'
+    ? `<button class="btn btn-danger close-btn" onclick="openCloseModal(${escJs(r.id)})">
+         <i class="fas fa-times-circle me-1"></i>Close</button>`
+    : `<span class="status-${escHtml(r.status)}" style="font-size:.72rem">${escHtml(r.close_reason||r.status)}</span>`;
+
+  return `
+    <tr>
+      <td class="text-muted">${escHtml(r.id)}</td>
+      <td><strong>${escHtml(r.symbol)}</strong></td>
+      <td><span class="dir-badge dir-${escHtml(r.direction)}">${dirLabel(r.direction)}</span></td>
+      <td>${fmtN(r.entry_price)}</td>
+      <td>${currentOrExit}</td>
+      <td style="color:var(--accent-success)">${fmtN(r.target_price)}</td>
+      <td style="color:var(--accent-danger)">${fmtN(r.stop_price)}</td>
+      <td class="${pnlCls}">${pnlPct != null ? (pnlPct >= 0 ? '+':'') + pnlPct.toFixed(2) + '%' : '—'}</td>
+      <td class="${pnlCls}">${pnlUsd != null ? (pnlUsd >= 0 ? '+$':'-$') + Math.abs(pnlUsd).toFixed(2) : '—'}</td>
+      <td style="font-size:.75rem">${ts}</td>
+      <td><span class="badge bg-secondary">${escHtml(r.horizon)}</span></td>
+      <td>${actionCell}</td>
+    </tr>`;
+}
+
+function openCloseModal(simId) {
+  document.getElementById('closeSimId').value = simId;
+  document.getElementById('exitPriceInput').value = '';
+  new bootstrap.Modal(document.getElementById('closeSimModal')).show();
+}
+
+async function confirmClose() {
+  const simId = document.getElementById('closeSimId').value;
+  const exitPrice = document.getElementById('exitPriceInput').value.trim();
+  const body = {};
+  if (exitPrice) body.exit_price = parseFloat(exitPrice);
+  try {
+    const res = await fetch(`/api/advisor/simulations/${simId}/close`, {
+      method: 'POST',
+      headers: window.withCsrfHeaders('POST'),
+      body: JSON.stringify(body),
+    });
+    const data = await res.json();
+    if (data.success) {
+      bootstrap.Modal.getInstance(document.getElementById('closeSimModal')).hide();
+      loadSims();
+    } else {
+      notify('Error: ' + data.error);
+    }
+  } catch(e) { notify('Request failed: ' + e.message); }
+}
+
+// ---------------------------------------------------------------------------
+// Performance panel (dashboard v2) — fed by /api/advisor/performance.
+// Fail-soft: any error renders the empty state; the channel tables are
+// unaffected either way.
+// ---------------------------------------------------------------------------
+async function loadPerf() {
+  try {
+    const days = (document.getElementById('perfDays') || {value:''}).value;
+    const extra = {};
+    if (days !== '') extra.days = days;
+    const res = await fetch('/api/advisor/performance?' + filterQuery(extra));
+    renderPerf(await res.json() || {});
+  } catch (e) {
+    renderPerf({});
+  }
+}
+
+function fmtUsd(v) { return v == null ? '—' : (v >= 0 ? '+$' : '-$') + Math.abs(v).toFixed(2); }
+function pnlColor(v) { return v == null ? '#888' : v > 0 ? '#00e396' : v < 0 ? '#ff4560' : '#888'; }
+
+function renderPerf(data) {
+  data = data || {};
+  const o = data.overall || {};
+  const note = document.getElementById('perfLookbackNote');
+  if (note) {
+    note.textContent = data.lookback_days != null
+      ? (data.lookback_days > 0 ? 'last ' + data.lookback_days + 'd' : 'all history') : '';
+  }
+
+  const tile = (label, value, color) =>
+    `<div class="perf-tile"><div class="pv" style="color:${escHtml(color || '#ddd')}">${escHtml(value)}</div>` +
+    `<div class="pl">${escHtml(label)}</div></div>`;
+  const wr = o.win_rate != null
+    ? o.win_rate + '% (' + (o.wins || 0) + '/' + (o.decided_count || 0) + ')' : '—';
+  document.getElementById('perfStats').innerHTML =
+    tile('Win rate (decided)', wr,
+         o.win_rate == null ? '#888' : o.win_rate >= 50 ? '#00e396' : '#feb019') +
+    tile('Expectancy / sim', fmtUsd(o.expectancy_usd), pnlColor(o.expectancy_usd)) +
+    tile('Avg win', fmtUsd(o.avg_win_usd), pnlColor(o.avg_win_usd)) +
+    tile('Avg loss', fmtUsd(o.avg_loss_usd), pnlColor(o.avg_loss_usd)) +
+    tile('Profit factor', o.profit_factor != null ? o.profit_factor.toFixed(2) : '—', '#ddd') +
+    tile('Realized P&L', fmtUsd(o.realized_pnl_usd), pnlColor(o.realized_pnl_usd)) +
+    tile('Open unrealized', fmtUsd(o.unrealized_pnl_usd), pnlColor(o.unrealized_pnl_usd)) +
+    tile('Total P&L', fmtUsd(o.total_pnl_usd), pnlColor(o.total_pnl_usd)) +
+    tile('Best sim', o.best ? escHtml(o.best.symbol) + ' ' + fmtUsd(o.best.pnl_usd) : '—', '#00e396') +
+    tile('Worst sim', o.worst ? escHtml(o.worst.symbol) + ' ' + fmtUsd(o.worst.pnl_usd) : '—', '#ff4560');
+
+  // Hit rate by horizon (decided sims only).
+  const hz = data.hit_rate_by_horizon || {};
+  let chips = '';
+  for (const h of ['short','mid','long']) {
+    const s = hz[h];
+    chips += s
+      ? `<span class="hz-chip" title="${escHtml(s.wins)}/${escHtml(s.decided)} decided profitable; expectancy ${fmtUsd(s.expectancy_usd)}/sim"
+              style="color:${s.hit_rate >= 50 ? '#00e396' : s.hit_rate > 0 ? '#feb019' : '#ff4560'}">${escHtml(h)}: ${escHtml(s.hit_rate)}% (${escHtml(s.wins)}/${escHtml(s.decided)})</span>`
+      : `<span class="hz-chip" style="color:var(--text-muted)">${escHtml(h)}: —</span>`;
+  }
+  document.getElementById('perfHorizon').innerHTML =
+    '<div class="text-muted text-uppercase" style="font-size:.62rem;letter-spacing:.05em">Hit rate by horizon</div>' + chips;
+
+  // Per-channel performance table.
+  const byCh = data.by_channel || {};
+  const tbody = document.getElementById('perfChannelBody');
+  const chans = CHANNELS.filter(c => byCh[c])
+    .concat(Object.keys(byCh).filter(c => !CHANNELS.includes(c)));
+  if (!chans.length) {
+    tbody.innerHTML = '<tr class="empty-row"><td colspan="9">No sims yet for this filter/window.</td></tr>';
+  } else {
+    tbody.innerHTML = chans.map(c => {
+      const p = byCh[c] || {};
+      const cell = v => `<td style="color:${pnlColor(v)}">${fmtUsd(v)}</td>`;
+      return `<tr><td><strong>${escHtml(fmtChannel(c))}</strong></td>` +
+        `<td>${p.decided_count != null ? escHtml(p.decided_count) : '—'}</td>` +
+        `<td>${p.win_rate != null ? escHtml(p.win_rate + '%') : '—'}</td>` +
+        cell(p.avg_win_usd) + cell(p.avg_loss_usd) + cell(p.expectancy_usd) +
+        cell(p.realized_pnl_usd) + cell(p.unrealized_pnl_usd) + cell(p.total_pnl_usd) + '</tr>';
+    }).join('');
+  }
+
+  renderEquity(data.equity_curve || []);
+}
+
+function renderEquity(curve) {
+  const empty = document.getElementById('equityEmpty');
+  const canvas = document.getElementById('equityChart');
+  if (!canvas || !empty) return;
+  if (!curve.length || typeof Chart === 'undefined') {
+    if (equityChartObj) { equityChartObj.destroy(); equityChartObj = null; }
+    canvas.style.display = 'none';
+    empty.style.display = 'flex';
+    return;
+  }
+  canvas.style.display = '';
+  empty.style.display = 'none';
+  const labels = curve.map(p => (p.t || '').slice(0, 10));
+  const values = curve.map(p => p.equity);
+  const last = values[values.length - 1] || 0;
+  const lineColor = last >= 0 ? '#00e396' : '#ff4560';
+  if (equityChartObj) equityChartObj.destroy();
+  equityChartObj = new Chart(canvas.getContext('2d'), {
+    type: 'line',
+    data: { labels, datasets: [{
+      label: 'Cumulative realized P&L ($)', data: values,
+      borderColor: lineColor,
+      backgroundColor: last >= 0 ? 'rgba(0,227,150,.08)' : 'rgba(255,69,96,.08)',
+      fill: true, pointRadius: 0, borderWidth: 2, tension: .15,
+    }]},
+    options: {
+      responsive: true, maintainAspectRatio: false, animation: false,
+      plugins: {
+        legend: { display: false },
+        tooltip: { callbacks: { label: ctx => {
+          const p = curve[ctx.dataIndex] || {};
+          const trade = p.pnl != null
+            ? ' (' + (p.symbol || '') + ' ' + (p.pnl >= 0 ? '+' : '') + p.pnl + ')' : '';
+          return 'equity $' + ctx.parsed.y + trade;
+        }}},
+      },
+      scales: {
+        x: { ticks: { color: '#888', maxTicksLimit: 8 }, grid: { color: 'rgba(255,255,255,.05)' } },
+        y: { ticks: { color: '#888' }, grid: { color: 'rgba(255,255,255,.07)' } },
+      },
+    },
+  });
+}
+
+function fmtChannel(c) { return (c||'').replace(/_/g,' '); }
+function dirLabel(d) { return d==='long'?'LONG ▲': d==='short'?'SHORT ▼':'HOLD ~'; }
+function fmtN(n) {
+  if (n == null) return '—';
+  const f = parseFloat(n);
+  if (f >= 1000) return f.toLocaleString(undefined,{maximumFractionDigits:2});
+  if (f >= 1) return f.toFixed(4);
+  return f.toFixed(6);
+}
+
+loadSims();
+loadPerf();
+setInterval(() => { loadSims(); loadPerf(); }, 60000);
+</script>
+{% endblock %}

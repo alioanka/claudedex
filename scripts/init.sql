@@ -3,8 +3,15 @@
 
 -- Enable required extensions
 CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
-CREATE EXTENSION IF NOT EXISTS "timescaledb";
-CREATE EXTENSION IF NOT EXISTS "pg_stat_statements";
+-- Optional: without them the tables below are plain tables.
+DO $$ BEGIN
+    CREATE EXTENSION IF NOT EXISTS timescaledb;
+EXCEPTION WHEN OTHERS THEN RAISE NOTICE 'timescaledb not available: %', SQLERRM;
+END $$;
+DO $$ BEGIN
+    CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
+EXCEPTION WHEN OTHERS THEN RAISE NOTICE 'pg_stat_statements not available: %', SQLERRM;
+END $$;
 
 -- Create schemas
 CREATE SCHEMA IF NOT EXISTS trading;
@@ -71,7 +78,10 @@ CREATE TABLE IF NOT EXISTS trading.price_data (
 );
 
 -- Convert to TimescaleDB hypertable
-SELECT create_hypertable('trading.price_data', 'time', if_not_exists => TRUE);
+DO $$ BEGIN
+    PERFORM create_hypertable('trading.price_data', 'time', if_not_exists => TRUE);
+EXCEPTION WHEN undefined_function THEN NULL;
+END $$;
 CREATE INDEX idx_price_pair_time ON trading.price_data(pair_address, time DESC);
 
 -- Trade Executions
@@ -281,7 +291,10 @@ CREATE TABLE IF NOT EXISTS analytics.performance_metrics (
     metadata JSONB
 );
 
-SELECT create_hypertable('analytics.performance_metrics', 'time', if_not_exists => TRUE);
+DO $$ BEGIN
+    PERFORM create_hypertable('analytics.performance_metrics', 'time', if_not_exists => TRUE);
+EXCEPTION WHEN undefined_function THEN NULL;
+END $$;
 
 -- Blacklists
 CREATE TABLE IF NOT EXISTS analytics.blacklists (
@@ -410,34 +423,6 @@ CREATE TRIGGER calculate_pnl_trigger BEFORE UPDATE ON trading.positions
     FOR EACH ROW EXECUTE FUNCTION calculate_position_pnl();
 
 -- =====================================================
--- CONTINUOUS AGGREGATES (TimescaleDB)
--- =====================================================
-
--- Hourly price aggregates
-CREATE MATERIALIZED VIEW IF NOT EXISTS trading.price_hourly
-WITH (timescaledb.continuous) AS
-SELECT 
-    time_bucket('1 hour', time) AS hour,
-    pair_address,
-    AVG(price_usd) as avg_price,
-    MAX(price_usd) as high_price,
-    MIN(price_usd) as low_price,
-    FIRST(price_usd, time) as open_price,
-    LAST(price_usd, time) as close_price,
-    SUM(volume) as total_volume,
-    AVG(liquidity) as avg_liquidity,
-    SUM(trades_count) as total_trades
-FROM trading.price_data
-GROUP BY hour, pair_address
-WITH NO DATA;
-
--- Refresh policy for continuous aggregate
-SELECT add_continuous_aggregate_policy('trading.price_hourly',
-    start_offset => INTERVAL '3 hours',
-    end_offset => INTERVAL '1 hour',
-    schedule_interval => INTERVAL '1 hour');
-
--- =====================================================
 -- PERMISSIONS
 -- =====================================================
 
@@ -477,29 +462,7 @@ ON CONFLICT DO NOTHING;
 -- MAINTENANCE
 -- =====================================================
 
--- Create function for data retention
-CREATE OR REPLACE FUNCTION cleanup_old_data()
-RETURNS void AS $$
-BEGIN
-    -- Delete old price data (keep 90 days)
-    DELETE FROM trading.price_data WHERE time < NOW() - INTERVAL '90 days';
-    
-    -- Delete old predictions (keep 30 days)
-    DELETE FROM ml.predictions WHERE created_at < NOW() - INTERVAL '30 days';
-    
-    -- Archive closed positions older than 1 year
-    -- (In production, you'd move these to an archive table)
-    DELETE FROM trading.positions 
-    WHERE status = 'closed' AND closed_at < NOW() - INTERVAL '365 days';
-    
-    -- Refresh materialized views
-    REFRESH MATERIALIZED VIEW CONCURRENTLY analytics.daily_summary;
-    REFRESH MATERIALIZED VIEW CONCURRENTLY analytics.token_performance;
-END;
-$$ LANGUAGE plpgsql;
-
--- Schedule maintenance (requires pg_cron extension)
--- SELECT cron.schedule('cleanup-old-data', '0 2 * * *', 'SELECT cleanup_old_data();');-- Migration: Add Authentication Tables
+-- Migration: Add Authentication Tables
 -- Creates users, sessions, and audit_logs tables for secure authentication
 
 -- Users table

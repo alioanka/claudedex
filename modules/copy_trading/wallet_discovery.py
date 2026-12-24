@@ -57,6 +57,22 @@ from modules.copy_trading.leader_scorer import (
 
 logger = logging.getLogger("WalletDiscovery")
 
+# Wave-F5: per-source WARNING throttle so a source that fails every sweep
+# logs at most once per hour (not silently at DEBUG, not spamming). Keyed by
+# source id.
+_WARN_THROTTLE_S = 3600.0
+_last_warn_at: Dict[str, float] = {}
+
+
+def _warn_rate_limited(source: str, msg: str) -> None:
+    now = time.monotonic()
+    last = _last_warn_at.get(source, 0.0)
+    if now - last >= _WARN_THROTTLE_S:
+        _last_warn_at[source] = now
+        logger.warning(msg)
+    else:
+        logger.debug(msg)
+
 # -----------------------------------------------------------------------
 # Config + rate limiter
 # -----------------------------------------------------------------------
@@ -137,26 +153,56 @@ class DiscoveredCandidate:
 # -----------------------------------------------------------------------
 
 
+async def _pool_rotated_key(provider_type: str, fallback: Optional[str]) -> Optional[str]:
+    """Wave-F5 multi-key: CURRENT rotated key from pool_engine for this
+    provider, falling back to the static cfg key. Fetching per call (not at
+    cfg build time) means a 429-cooled account rotates out mid-sweep and
+    sibling keys share the quota burn. Fail-soft."""
+    try:
+        from config.rpc_provider import RPCProvider
+        res = await RPCProvider.get_api_key(provider_type)
+        if res and res[0]:
+            return res[0]
+    except Exception as e:  # noqa: BLE001
+        logger.debug(f"[discovery] pool key lookup {provider_type} failed: {e}")
+    return fallback
+
+
 async def _safe_get_json(
     session,
     url: str,
     *,
     headers: Optional[Dict[str, str]] = None,
     timeout: float = DEFAULT_DISCOVERY_TIMEOUT_S,
+    rate_limit_key: Optional[str] = None,
 ) -> Optional[object]:
     """Bounded GET → JSON. Returns None on any failure mode so callers
     can `if data is None: return []` without re-implementing the
-    try/except dance."""
+    try/except dance.
+
+    rate_limit_key: when set, an HTTP 429 is reported to pool_engine against
+    that API key so the offending account cools and rotation hands the next
+    call a sibling key (fail-soft no-op when the pool isn't running)."""
     if session is None:
         return None
+    host = url.split("/")[2] if "://" in url else url
     try:
         async with session.get(url, headers=headers or {}, timeout=timeout) as resp:
             if resp.status != 200:
-                logger.debug(f"discovery GET {url} -> HTTP {resp.status}")
+                if resp.status == 429 and rate_limit_key:
+                    try:
+                        from config.rpc_provider import RPCProvider
+                        await RPCProvider.report_key_rate_limit(rate_limit_key, 60)
+                    except Exception:
+                        pass
+                _warn_rate_limited(
+                    f"http:{host}",
+                    f"[discovery] GET {host} -> HTTP {resp.status} "
+                    "(rate-limited/unauthorized?)")
                 return None
             return await resp.json(content_type=None)
     except (asyncio.TimeoutError, Exception) as e:  # noqa: BLE001
-        logger.debug(f"discovery GET {url} failed: {e}")
+        _warn_rate_limited(f"http:{host}", f"[discovery] GET {host} failed: {e}")
         return None
 
 
@@ -166,60 +212,73 @@ async def fetch_dexscreener_top_traders(
     cfg: DiscoveryConfig,
     rl: _RateLimiter,
 ) -> List[DiscoveredCandidate]:
-    """DexScreener public token-pair endpoint. We use it to fish out
-    the highest-volume tokens per chain, then look up the top buyers
-    of those tokens. This is a coarse proxy for "active traders".
+    """QUARANTINED (Wave-F5). This adapter previously harvested
+    ``pairAddress`` — an AMM **pool contract**, not a trader wallet — plus a
+    ``info.deployerAddress`` field DexScreener does not return, and
+    ``_looks_like_wallet`` could not tell a pool from a wallet. Every row it
+    produced was a junk pool address that scored ~0 and polluted the candidate
+    set. DexScreener has no public top-traders REST endpoint, so this source
+    **can never** produce a wallet.
 
-    No API key required. Rate-limited at 300 req/min upstream — we cap
-    ourselves well below.
+    It now returns [] unconditionally (mock mode still yields deterministic
+    test rows). The volume signal it *can* legitimately provide — top-volume
+    tokens/pools per chain — is exposed by ``fetch_dexscreener_token_pools``
+    and consumed by the v3 ``helius_tokens`` source, which resolves REAL
+    fee-payer wallets from those tokens' recent swaps.
     """
     if cfg.mock:
         return _mock_candidates(chain, SOURCE_DEXSCREENER, cfg)
+    return []
 
-    # DexScreener uses 'solana'/'ethereum'/'base'/'bsc'... directly.
+
+async def fetch_dexscreener_token_pools(
+    session,
+    chain: str,
+    cfg: DiscoveryConfig,
+    rl: _RateLimiter,
+    *,
+    max_tokens: int = 10,
+) -> List[Dict]:
+    """DexScreener public search endpoint → the chain's highest 1h-volume
+    tokens/pools. Returns pool/token metadata (NEVER treated as wallets):
+
+        {chain, token_address, pool_address, symbol, volume_h1}
+
+    No API key required. Used as the token feed for the v3 ``helius_tokens``
+    discovery source, which pulls each token's recent swap txs and aggregates
+    REAL fee-payer wallets across sweeps.
+    """
+    if cfg.mock or session is None:
+        return []
     chain_param = chain.lower()
     url = f"https://api.dexscreener.com/latest/dex/search?q={chain_param}"
     await rl.acquire("api.dexscreener.com")
     data = await _safe_get_json(session, url, timeout=cfg.request_timeout_s)
     if not isinstance(data, dict):
         return []
-
-    candidates: List[DiscoveredCandidate] = []
     pairs = data.get("pairs") or []
     if not isinstance(pairs, list):
         return []
-
-    # Top 10 volume-1h pairs per chain — enough volume signal without
-    # blowing the per-source cap.
     pairs_sorted = sorted(
         [p for p in pairs if isinstance(p, dict) and p.get("chainId") == chain_param],
         key=lambda p: float((p.get("volume") or {}).get("h1") or 0),
         reverse=True,
-    )[:10]
-
-    # DexScreener doesn't expose buyers directly via the public REST
-    # API; the buyer/trader breakdown is on the pair detail page. We
-    # capture the pair's `pairCreatedAt` deployer / top-volume signal
-    # as a candidate when the upstream returns one.
+    )[: max(1, int(max_tokens))]
+    out: List[Dict] = []
     for p in pairs_sorted:
-        # Deployer / liquidity-provider address (top-of-stack signal).
-        deployer = (p.get("info") or {}).get("imageUrl") and None  # unused
-        for key in ("pairAddress", "deployerAddress"):
-            addr = p.get(key) if key != "deployerAddress" else (
-                (p.get("info") or {}).get("deployerAddress")
-            )
-            if isinstance(addr, str) and _looks_like_wallet(addr, chain):
-                candidates.append(DiscoveredCandidate(
-                    chain=chain,
-                    wallet_address=addr,
-                    source=SOURCE_DEXSCREENER,
-                    label=(p.get("baseToken") or {}).get("symbol"),
-                    raw={"pair": p.get("pairAddress"), "volume_h1": (p.get("volume") or {}).get("h1")},
-                ))
-        if len(candidates) >= cfg.max_candidates_per_source:
-            break
-
-    return candidates[: cfg.max_candidates_per_source]
+        base = p.get("baseToken") or {}
+        token_addr = base.get("address")
+        pool_addr = p.get("pairAddress")
+        if not isinstance(token_addr, str):
+            continue
+        out.append({
+            "chain": chain,
+            "token_address": token_addr,
+            "pool_address": pool_addr if isinstance(pool_addr, str) else None,
+            "symbol": base.get("symbol"),
+            "volume_h1": float((p.get("volume") or {}).get("h1") or 0),
+        })
+    return out
 
 
 async def fetch_birdeye_top_traders(
@@ -237,13 +296,17 @@ async def fetch_birdeye_top_traders(
         # a 401.
         return []
 
+    # Wave-F5: rotated key per call — a cooled Birdeye account rotates out.
+    birdeye_key = await _pool_rotated_key('BIRDEYE_API', cfg.birdeye_api_key)
     url = "https://public-api.birdeye.so/defi/v2/tokens/top_traders?sort_by=volume&sort_type=desc"
     headers = {
         "x-chain": "solana",
-        "X-API-KEY": cfg.birdeye_api_key,
+        "X-API-KEY": birdeye_key,
     }
     await rl.acquire("public-api.birdeye.so")
-    data = await _safe_get_json(session, url, headers=headers, timeout=cfg.request_timeout_s)
+    data = await _safe_get_json(session, url, headers=headers,
+                                timeout=cfg.request_timeout_s,
+                                rate_limit_key=birdeye_key)
     if not isinstance(data, dict):
         return []
 
@@ -327,12 +390,17 @@ async def fetch_helius_active(
     excluded = {*dex_programs}
     seen: Dict[str, int] = {}
     for prog in dex_programs:
+        # Wave-F5: rotated key per program call so the sweep's quota burn
+        # spreads across sibling Helius accounts; a 429 (reported inside
+        # _safe_get_json) cools the account and the next call rotates.
+        helius_key = await _pool_rotated_key('HELIUS_API', cfg.helius_api_key)
         url = (
             f"https://api.helius.xyz/v0/addresses/{prog}/transactions"
-            f"?api-key={cfg.helius_api_key}&limit=100&type=SWAP"
+            f"?api-key={helius_key}&limit=100&type=SWAP"
         )
         await rl.acquire("api.helius.xyz")
-        data = await _safe_get_json(session, url, timeout=cfg.request_timeout_s)
+        data = await _safe_get_json(session, url, timeout=cfg.request_timeout_s,
+                                    rate_limit_key=helius_key)
         if not isinstance(data, list):
             continue
         for tx in data:
@@ -528,8 +596,9 @@ async def _load_leader_trades(db_pool, chain: str, wallet: str, *, lookback_days
                 """
                 SELECT entry_timestamp, exit_timestamp, profit_loss, entry_usd
                 FROM copytrading_trades
-                WHERE chain = $1 AND source_wallet = $2
-                  AND exit_timestamp IS NOT NULL
+                WHERE chain = $1 AND lower(source_wallet) = lower($2)
+                  AND status = 'closed' AND exit_timestamp IS NOT NULL
+                  AND NOT COALESCE((metadata->>'excluded')::boolean, false)
                   AND exit_timestamp > NOW() - ($3::int || ' days')::interval
                 ORDER BY exit_timestamp DESC
                 """,
@@ -601,20 +670,43 @@ async def discover_and_score(
             except Exception:  # noqa: BLE001
                 pass
 
-    # Flatten + dedupe.
+    # Flatten + dedupe, counting candidates per source for diagnostics.
     seen: Dict[tuple, DiscoveredCandidate] = {}
+    per_source: Dict[str, int] = {}
     for r in results:
         if isinstance(r, Exception):
-            logger.debug(f"discovery source raised: {r}")
+            _warn_rate_limited("discovery", f"discovery source raised: {r}")
             continue
         for c in r or []:
+            per_source[c.source] = per_source.get(c.source, 0) + 1
             key = (c.chain, c.wallet_address)
             if key not in seen:
                 seen[key] = c
 
+    # HONESTY (Wave-F5): distinguish EXTERNAL discovery sources from the LOCAL
+    # fallback (operator target_wallets + our own copytrading_trades history —
+    # both can only ever surface already-tracked wallets). When every external
+    # source is empty, log ONE honest WARNING and mark the fallback candidates
+    # fallback=true so downstream / the operator knows discovery is degraded.
+    external_sources = {SOURCE_DEXSCREENER, SOURCE_HELIUS, SOURCE_BIRDEYE, SOURCE_GMGN}
+    local_sources = {SOURCE_MANUAL, SOURCE_ONCHAIN}
+    external_total = sum(per_source.get(s, 0) for s in external_sources)
+    local_total = sum(per_source.get(s, 0) for s in local_sources)
+    if external_total == 0 and local_total > 0:
+        _warn_rate_limited(
+            "fallback",
+            "[discovery] ALL external candidate sources returned 0 "
+            f"(per-source={per_source}); serving LOCAL fallback of "
+            f"{local_total} already-tracked wallet(s). Discovery is degraded — "
+            "check HELIUS_API_KEY quota / BIRDEYE_API_KEY / ETHERSCAN_API_KEY.")
+        for c in seen.values():
+            if c.source in local_sources:
+                c.raw = {**(c.raw or {}), "fallback": True}
+
     logger.info(
-        f"Discovery sweep produced {len(seen)} unique candidates across "
-        f"{len(cfg.chains)} chains / {len(cfg.sources)} sources"
+        f"[discovery] sweep: {len(seen)} unique candidates across "
+        f"{len(cfg.chains)} chains / {len(cfg.sources)} sources "
+        f"(per-source={per_source}, external={external_total}, local={local_total})"
     )
 
     # Score each candidate (uses our own copytrading_trades for history).

@@ -40,16 +40,36 @@ for handler in logger.handlers:
     engine_logger.addHandler(handler)
 
 
+async def _start_health_server(port: int, status: dict) -> None:
+    """/health for liveness, /status for the last tick. A busy port is not fatal."""
+    from aiohttp import web
+
+    async def health(_req):
+        return web.json_response({"status": "ok", "module": status["module"]})
+
+    async def full_status(_req):
+        return web.json_response({"status": "ok", **status})
+
+    app = web.Application()
+    app.add_routes([web.get('/health', health), web.get('/status', full_status)])
+    runner = web.AppRunner(app)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, '0.0.0.0', port).start()
+        logger.info("   Health server on :%d", port)
+    except OSError as exc:
+        logger.warning("health server cannot bind :%d: %s", port, exc)
+
+
 async def main() -> None:
-    logger.info("📊 Portfolio Allocator Module Starting...")
+    logger.info("Portfolio Allocator Module Starting...")
     logger.info(f"   Working dir: {Path.cwd()}")
     logger.info(f"   Log dir: {log_dir.absolute()}")
 
     from core.dry_run import start_killswitch_poller
-    try:
-        start_killswitch_poller()
-    except Exception:
-        pass
+    from core.heartbeat import start_heartbeat
+    start_killswitch_poller()
+    start_heartbeat()
 
     import asyncpg
     db_host = os.getenv('DB_HOST', 'postgres')
@@ -72,10 +92,12 @@ async def main() -> None:
     logger.info(f"   DB pool connected to {db_host}:{db_port}/{db_name}")
 
     tick_interval = int(os.getenv('PORTFOLIO_ALLOCATOR_TICK_INTERVAL', '3600'))
-    lookback_hours = int(os.getenv('PORTFOLIO_ALLOCATOR_LOOKBACK_HOURS', '168'))
+    lookback_hours = int(os.getenv('PORTFOLIO_ALLOCATOR_LOOKBACK_HOURS', '720'))
     total_book_usd = float(os.getenv('PORTFOLIO_TOTAL_BOOK_USD', '1000.0'))
 
-    from modules.portfolio_allocator.core.rebalance_engine import run_loop
+    from modules.portfolio_allocator.core.rebalance_engine import STATUS, run_loop
+    await _start_health_server(int(os.getenv('PORTFOLIO_ALLOCATOR_HEALTH_PORT', '8107')), STATUS)
+
     try:
         await run_loop(
             pool,
@@ -88,4 +110,7 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:  # how main.py stops a module; main() has cleaned up
+        pass

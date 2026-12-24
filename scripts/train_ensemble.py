@@ -5,12 +5,7 @@ artifacts the live engine reads (`models/*.pkl`, `models/scaler.pkl`,
 
 WHY THIS EXISTS
 ---------------
-`scripts/retrain_models.py` trains three *separate* legacy models into
-`ml/models/` and NEVER builds an `EnsemblePredictor` nor writes the `models/`
-artifacts the engine loads — so it could never flip the live ML path off its
-`heuristic_fallback`. This script closes that gap. It is the canonical ensemble
-retrain entrypoint (retrain_models.py is superseded for the ensemble, kept for
-the legacy single models).
+Without these artifacts the engine's ML path stays on `heuristic_fallback`.
 
 FEATURE PARITY (the critical invariant)
 ---------------------------------------
@@ -35,7 +30,7 @@ USAGE
   python scripts/train_ensemble.py                 # train on last 90d, save + version
   python scripts/train_ensemble.py --days 30
   python scripts/train_ensemble.py --dry-run-no-save   # train + report, write nothing
-  python scripts/train_ensemble.py --mock          # no DB; synthetic rows, full pipeline
+  python scripts/train_ensemble.py --mock          # no DB; synthetic rows, full pipeline, temp dir
 """
 import argparse
 import asyncio
@@ -44,6 +39,7 @@ import os
 import random
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -241,6 +237,7 @@ async def fetch_rows(days: int) -> List[Tuple[Dict[str, Any], float]]:
             FROM trades
             WHERE status = 'closed'
               AND metadata IS NOT NULL
+              AND COALESCE(metadata->>'excluded', 'false') <> 'true'
               AND created_at >= $1
             """,
             cutoff,
@@ -421,7 +418,10 @@ async def run(args) -> int:
               "NO artifacts, NO version row written.")
         return 0
 
-    # 4) Fit full ensemble + persist artifacts to models/.
+    # 4) Fit full ensemble + persist artifacts to models/. The engine reads that
+    # directory, so models fitted on made-up rows never go there.
+    if args.mock:
+        predictor.model_dir = Path(tempfile.mkdtemp(prefix="mock_ensemble_"))
     try:
         new_models = await predictor.retrain(df)
         if not new_models:

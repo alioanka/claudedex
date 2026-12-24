@@ -8,7 +8,6 @@ Verifies that `AutoMLTrainer._maybe_calibrate_and_save`:
 """
 from __future__ import annotations
 
-import asyncio
 import tempfile
 from pathlib import Path
 

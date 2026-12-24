@@ -1,18 +1,5 @@
 #!/usr/bin/env python3
-"""
-Solana Trading Bot - Main Entry Point
-Handles trading on Solana blockchain (Jupiter, Drift, Pump.fun)
-
-Features:
-- Jupiter V6 aggregator integration
-- Drift Protocol perpetuals
-- Pump.fun token sniping
-- Real-time price monitoring
-- HTTP health/metrics endpoints for monitoring
-- Database-backed configuration
-- Separate log files for errors and trades
-- Telegram remote control commands
-"""
+"""Solana spot trading module: Jupiter and pump.fun strategies, health server on 8082."""
 
 import asyncio
 import signal
@@ -21,26 +8,18 @@ import os
 from pathlib import Path
 from dotenv import load_dotenv
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 import argparse
-import json
 from aiohttp import web
 
 # Add project root to path
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
-# Import RPCProvider for centralized RPC management
-try:
-    from config.rpc_provider import RPCProvider
-except ImportError:
-    RPCProvider = None
-
 # Import Telegram controller for remote control
 try:
-    from monitoring.telegram_bot import get_telegram_controller, TelegramBotController
+    from monitoring.telegram_bot import get_telegram_controller
 except ImportError:
     get_telegram_controller = None
-    TelegramBotController = None
 
 # Load environment variables
 load_dotenv()
@@ -108,577 +87,325 @@ trade_handler.setFormatter(trade_formatter)
 trade_logger.addHandler(trade_handler)
 trade_logger.propagate = False  # Don't send to parent logger
 
-# Configure engine logger with all handlers
-engine_logger = logging.getLogger("SolanaTradingEngine")
-engine_logger.setLevel(logging.INFO)
-engine_logger.addHandler(main_handler)
-engine_logger.addHandler(console_handler)
-engine_logger.addHandler(error_handler)
+# The engine and the shared libraries whose messages matter here
+for _name in ("SolanaTradingEngine", "modules.solana_trading", "core"):
+    _module_logger = logging.getLogger(_name)
+    _module_logger.setLevel(logging.INFO)
+    for _handler in (main_handler, console_handler, error_handler):
+        _module_logger.addHandler(_handler)
 
 
 class HealthServer:
-    """HTTP server for health and metrics endpoints"""
+    """Health, metrics and the control endpoints the dashboard proxies to.
 
-    def __init__(self, app: 'SolanaTradingApplication', host: str = "0.0.0.0", port: int = 8082):
+    Binds to loopback: the control endpoints can sell positions and carry no
+    authentication of their own, the dashboard provides it.
+    """
+
+    def __init__(self, app: 'SolanaTradingApplication', port: int = 8082):
         self.app = app
-        self.host = host
+        self.host = os.getenv('SOLANA_HEALTH_HOST', '127.0.0.1')
         self.port = port
-        self.web_app = web.Application()
-        self._setup_routes()
         self.runner = None
+        self.web_app = web.Application(middlewares=[self._guard])
+        add = self.web_app.router
+        add.add_get('/health', self.health)
+        add.add_get('/healthz', self.health)
+        add.add_get('/ready', self.ready)
+        add.add_get('/metrics', self.metrics)
+        add.add_get('/stats', self.stats)
+        add.add_get('/trading/status', self.trading_status)
+        add.add_post('/trading/unblock', self.trading_unblock)
+        add.add_post('/close-position', self.close_position)
+        add.add_post('/close-all-positions', self.close_all_positions)
 
-    def _setup_routes(self):
-        """Setup HTTP routes"""
-        self.web_app.router.add_get('/health', self.health_handler)
-        self.web_app.router.add_get('/healthz', self.health_handler)  # Kubernetes standard
-        self.web_app.router.add_get('/ready', self.ready_handler)
-        self.web_app.router.add_get('/metrics', self.metrics_handler)
-        self.web_app.router.add_get('/stats', self.stats_handler)
-        self.web_app.router.add_get('/trading/status', self.trading_status_handler)
-        self.web_app.router.add_post('/trading/unblock', self.trading_unblock_handler)
-        self.web_app.router.add_post('/close-position', self.close_position_handler)
-        self.web_app.router.add_post('/close-all-positions', self.close_all_positions_handler)
-
-    async def health_handler(self, request):
-        """Liveness probe endpoint"""
-        if self.app.engine:
-            health = await self.app.engine.get_health()
-            status = 200 if health.get('status') == 'healthy' else 503
-            return web.json_response(health, status=status)
-        return web.json_response({'status': 'initializing'}, status=503)
-
-    async def ready_handler(self, request):
-        """Readiness probe endpoint"""
-        if self.app.engine and self.app.engine.is_running:
-            health = await self.app.engine.get_health()
-            if health.get('rpc_connected') and health.get('risk_can_trade'):
-                return web.json_response({'ready': True, **health}, status=200)
-        return web.json_response({'ready': False}, status=503)
-
-    async def metrics_handler(self, request):
-        """Prometheus-style metrics endpoint"""
-        metrics = []
-        if self.app.engine:
-            stats = await self.app.engine.get_stats()
-            health = await self.app.engine.get_health()
-
-            # Trading metrics
-            metrics.append(f'solana_trades_total {stats.get("total_trades", 0)}')
-            metrics.append(f'solana_winning_trades {stats.get("winning_trades", 0)}')
-            metrics.append(f'solana_losing_trades {stats.get("losing_trades", 0)}')
-            metrics.append(f'solana_active_positions {stats.get("active_positions", 0)}')
-            metrics.append(f'solana_daily_trades {stats.get("daily_trades", 0)}')
-
-            # PnL metrics (extract numeric value)
-            total_pnl = stats.get("total_pnl", "0.0000 SOL").split()[0]
-            daily_pnl = stats.get("daily_pnl", "0.0000 SOL").split()[0]
-            metrics.append(f'solana_total_pnl_sol {float(total_pnl)}')
-            metrics.append(f'solana_daily_pnl_sol {float(daily_pnl)}')
-
-            # Health metrics
-            metrics.append(f'solana_engine_running {1 if health.get("engine_running") else 0}')
-            metrics.append(f'solana_rpc_connected {1 if health.get("rpc_connected") else 0}')
-            metrics.append(f'solana_dry_run {1 if health.get("dry_run") else 0}')
-            metrics.append(f'solana_risk_can_trade {1 if health.get("risk_can_trade") else 0}')
-            metrics.append(f'solana_wallet_balance_sol {health.get("wallet_balance_sol", 0)}')
-
-            # RPC latency metrics
-            latencies = health.get('rpc_latencies', {})
-            for rpc_url, latency in latencies.items():
-                # Sanitize RPC URL for Prometheus label
-                safe_url = rpc_url[:30].replace('/', '_').replace(':', '_').replace('.', '_')
-                metrics.append(f'solana_rpc_latency_ms{{rpc="{safe_url}"}} {latency}')
-
-        return web.Response(text='\n'.join(metrics), content_type='text/plain')
-
-    async def stats_handler(self, request):
-        """Full statistics endpoint"""
-        if self.app.engine:
-            stats = await self.app.engine.get_stats()
-            health = await self.app.engine.get_health()
-            return web.json_response({
-                'module': 'solana',
-                'stats': stats,
-                'health': health,
-                'timestamp': datetime.now().isoformat()
-            })
-        return web.json_response({'error': 'Engine not initialized'}, status=503)
-
-    async def trading_status_handler(self, request):
-        """Get trading status including block status for dashboard"""
+    @web.middleware
+    async def _guard(self, request, handler):
+        if self.app.engine is None:
+            return web.json_response({'success': False, 'status': 'initializing',
+                                      'error': 'Engine not initialized'}, status=503)
         try:
-            if not self.app.engine:
-                return web.json_response({
-                    'success': False,
-                    'error': 'Engine not initialized'
-                }, status=503)
-
-            health = await self.app.engine.get_health()
-            risk_metrics = self.app.engine.risk_metrics
-
-            # Determine block reasons
-            block_reasons = []
-            if risk_metrics.daily_pnl_sol <= -risk_metrics.daily_loss_limit_sol:
-                block_reasons.append(f"Daily loss limit reached ({risk_metrics.daily_pnl_sol:.4f} SOL)")
-            if risk_metrics.consecutive_losses >= 5:
-                block_reasons.append(f"Max consecutive losses reached ({risk_metrics.consecutive_losses})")
-
-            # Calculate block duration if blocked
-            block_duration_hours = 0
-            blocked_since = None
-            if not risk_metrics.can_trade and hasattr(self.app.engine, '_blocked_since'):
-                blocked_since = self.app.engine._blocked_since
-                if blocked_since:
-                    delta = datetime.now() - blocked_since
-                    block_duration_hours = delta.total_seconds() / 3600
-
-            # Get config values
-            config = self.app.config_manager
-            max_positions = config.max_positions if config else self.app.max_positions
-            daily_loss_limit = config.daily_loss_limit_sol if config else 5.0
-
-            return web.json_response({
-                'success': True,
-                'trading_blocked': not risk_metrics.can_trade,
-                'block_reasons': block_reasons,
-                'block_duration_hours': block_duration_hours,
-                'blocked_since': blocked_since.isoformat() if blocked_since else None,
-                'daily_pnl_sol': risk_metrics.daily_pnl_sol,
-                'daily_loss_limit_sol': daily_loss_limit,
-                'consecutive_losses': risk_metrics.consecutive_losses,
-                'max_consecutive_losses': 5,
-                'active_positions': len(self.app.engine.active_positions),
-                'max_positions': max_positions,
-                'risk_level': risk_metrics.risk_level,
-                'mode': 'DRY_RUN' if self.app.engine.dry_run else 'LIVE',
-                'sol_balance': health.get('wallet_balance_sol', 0),
-                'sol_price_usd': self.app.engine.sol_price_usd
-            })
-
+            return await handler(request)
+        except web.HTTPException:
+            raise
+        except ValueError:
+            return web.json_response({'success': False, 'error': 'Invalid request body'}, status=400)
         except Exception as e:
-            logger.error(f"Error getting trading status: {e}")
-            return web.json_response({
-                'success': False,
-                'error': str(e)
-            }, status=500)
+            logger.exception("Request %s failed", request.path)
+            return web.json_response({'success': False, 'error': type(e).__name__}, status=500)
 
-    async def trading_unblock_handler(self, request):
-        """Reset trading blocks (daily loss, consecutive losses)"""
-        try:
-            if not self.app.engine:
-                return web.json_response({
-                    'success': False,
-                    'error': 'Engine not initialized'
-                }, status=503)
+    async def health(self, request):
+        """Liveness: 200 while the monitor loop runs. An RPC outage shows as 'degraded'."""
+        engine = self.app.engine
+        return web.json_response(await engine.get_health(), status=200 if engine.is_alive else 503)
 
-            data = await request.json() if request.content_length else {}
-            reset_type = data.get('reset_type', 'all')  # 'all', 'daily_loss', 'consecutive'
+    async def ready(self, request):
+        health = await self.app.engine.get_health()
+        ready = health['engine_running'] and health['rpc_connected'] and health['risk_can_trade']
+        return web.json_response({**health, 'ready': ready}, status=200 if ready else 503)
 
-            risk_metrics = self.app.engine.risk_metrics
-            reset_actions = []
+    async def metrics(self, request):
+        engine = self.app.engine
+        health, risk = await engine.get_health(), engine.risk_metrics
+        values = {
+            'trades_total': engine.total_trades, 'winning_trades': engine.winning_trades,
+            'losing_trades': engine.losing_trades, 'active_positions': len(engine.active_positions),
+            'daily_trades': risk.daily_trades, 'total_pnl_sol': engine.total_pnl_sol,
+            'total_fees_sol': engine.total_fees, 'daily_pnl_sol': risk.daily_pnl_sol,
+            'engine_running': int(health['engine_running']), 'rpc_connected': int(health['rpc_connected']),
+            'dry_run': int(health['dry_run']), 'risk_can_trade': int(health['risk_can_trade']),
+            'stuck_exits': health['stuck_exits'], 'wallet_balance_sol': health['wallet_balance_sol'],
+        }
+        return web.Response(text=''.join(f'solana_{k} {v}\n' for k, v in values.items()))
 
-            if reset_type in ('all', 'daily_loss'):
-                risk_metrics.daily_pnl_sol = 0.0
-                risk_metrics.daily_pnl_usd = 0.0
-                reset_actions.append('daily_loss')
-                logger.info("🔓 Reset daily P&L to 0")
+    async def stats(self, request):
+        engine = self.app.engine
+        return web.json_response({
+            'module': 'solana', 'stats': await engine.get_stats(), 'health': await engine.get_health(),
+            'timestamp': datetime.now(timezone.utc).isoformat()})
 
-            if reset_type in ('all', 'consecutive'):
-                risk_metrics.consecutive_losses = 0
-                reset_actions.append('consecutive_losses')
-                logger.info("🔓 Reset consecutive losses to 0")
+    async def trading_status(self, request):
+        engine = self.app.engine
+        risk = engine.risk_metrics
+        health = await engine.get_health()
+        reasons = []
+        if risk.daily_pnl_sol <= -risk.daily_loss_limit_sol:
+            reasons.append(f"Daily loss limit reached ({risk.daily_pnl_sol:.4f} SOL)")
+        if risk.get_block_remaining_seconds():
+            reasons.append(f"{risk.consecutive_losses} losses in a row "
+                           f"({risk.get_block_remaining_seconds() // 60} minutes left)")
+        since = risk.loss_block_start
+        hours = (datetime.now(timezone.utc) - since).total_seconds() / 3600 if since else 0
+        return web.json_response({
+            'success': True,
+            'trading_blocked': not risk.can_trade,
+            'block_reasons': reasons,
+            'entries_blocked_by': health['entries_blocked_by'],
+            'block_duration_hours': hours,
+            'blocked_since': since.isoformat() if since else None,
+            'daily_pnl_sol': risk.daily_pnl_sol,
+            'daily_loss_limit_sol': risk.daily_loss_limit_sol,
+            'consecutive_losses': risk.consecutive_losses,
+            'max_consecutive_losses': risk.max_consecutive_losses,
+            'active_positions': len(engine.active_positions),
+            'max_positions': engine.max_positions,
+            'risk_level': risk.risk_level,
+            'mode': 'DRY_RUN' if engine.dry_run else 'LIVE',
+            'sol_balance': health['wallet_balance_sol'],
+            'sol_price_usd': engine.sol_price_usd,
+        })
 
-            # Clear blocked_since timestamp
-            if hasattr(self.app.engine, '_blocked_since'):
-                self.app.engine._blocked_since = None
+    async def trading_unblock(self, request):
+        """Reset the daily-loss and/or the loss-streak block."""
+        data = await request.json() if request.can_read_body else {}
+        kind = data.get('reset_type', 'all')
+        risk = self.app.engine.risk_metrics
+        done = []
+        if kind in ('all', 'daily_loss'):
+            risk.daily_pnl_sol = risk.daily_pnl_usd = 0.0
+            done.append('daily_loss')
+        if kind in ('all', 'consecutive'):
+            risk.clear_loss_block()
+            done.append('consecutive_losses')
+        logger.warning("Trading block reset by the operator: %s", ', '.join(done) or 'nothing')
+        return web.json_response({'success': bool(done), 'message': 'Trading block reset',
+                                  'reset_actions': done, 'can_trade': risk.can_trade})
 
-            return web.json_response({
-                'success': True,
-                'message': f'Trading block reset successfully',
-                'reset_actions': reset_actions,
-                'can_trade': risk_metrics.can_trade
-            })
+    async def close_position(self, request):
+        data = await request.json()
+        mint = data.get('mint') if isinstance(data, dict) else None
+        if not mint:
+            return web.json_response({'success': False, 'error': 'Missing mint address'}, status=400)
+        if mint not in self.app.engine.active_positions:
+            return web.json_response({'success': False, 'error': 'No open position for this mint'}, status=404)
+        closed, message = await self.app.engine.close_position(mint)
+        body = {'success': closed, 'mint': mint, 'message': message}
+        if not closed:
+            body['error'] = message
+        return web.json_response(body, status=200 if closed else 409)
 
-        except Exception as e:
-            logger.error(f"Error unblocking trading: {e}")
-            return web.json_response({
-                'success': False,
-                'error': str(e)
-            }, status=500)
-
-    async def close_position_handler(self, request):
-        """Close a specific position by token mint address"""
-        try:
-            if not self.app.engine:
-                return web.json_response({'success': False, 'error': 'Engine not initialized'}, status=503)
-
-            data = await request.json()
-            mint = data.get('mint')
-
-            if not mint:
-                return web.json_response({'success': False, 'error': 'Missing mint address'}, status=400)
-
-            # Check if position exists in active_positions
-            if mint not in self.app.engine.active_positions:
-                return web.json_response({'success': False, 'error': f'No position found for {mint}'}, status=404)
-
-            # Close the position
-            position = self.app.engine.active_positions[mint]
-            await self.app.engine._close_position(mint, "manual_close")
-
-            logger.info(f"📤 Manually closed position: {position.token_symbol}")
-
-            return web.json_response({
-                'success': True,
-                'message': f'Position {position.token_symbol} closed successfully',
-                'mint': mint
-            })
-
-        except Exception as e:
-            logger.error(f"Error closing position: {e}")
-            return web.json_response({'success': False, 'error': str(e)}, status=500)
-
-    async def close_all_positions_handler(self, request):
-        """Close all open positions"""
-        try:
-            if not self.app.engine:
-                return web.json_response({'success': False, 'error': 'Engine not initialized'}, status=503)
-
-            positions_count = len(self.app.engine.active_positions)
-
-            if positions_count == 0:
-                return web.json_response({'success': True, 'message': 'No positions to close', 'closed': 0})
-
-            # Close all positions
-            await self.app.engine.close_all_positions()
-
-            logger.info(f"📤 Manually closed all {positions_count} positions")
-
-            return web.json_response({
-                'success': True,
-                'message': f'Closed {positions_count} positions successfully',
-                'closed': positions_count
-            })
-
-        except Exception as e:
-            logger.error(f"Error closing all positions: {e}")
-            return web.json_response({'success': False, 'error': str(e)}, status=500)
+    async def close_all_positions(self, request):
+        engine = self.app.engine
+        count = len(engine.active_positions)
+        failed = await engine.close_all_positions()
+        body = {'success': not failed, 'closed': count - len(failed), 'failed': failed,
+                'message': f'Closed {count - len(failed)} of {count} positions'}
+        if failed:
+            body['error'] = '; '.join(failed.values())[:500]
+        return web.json_response(body, status=409 if failed else 200)
 
     async def start(self):
-        """Start the HTTP server"""
-        self.runner = web.AppRunner(self.web_app)
+        self.runner = web.AppRunner(self.web_app, access_log=None)
         await self.runner.setup()
-        site = web.TCPSite(self.runner, self.host, self.port)
-        await site.start()
-        logger.info(f"📡 Health server started on http://{self.host}:{self.port}")
+        await web.TCPSite(self.runner, self.host, self.port).start()
+        logger.info("Health server on http://%s:%s", self.host, self.port)
 
     async def stop(self):
-        """Stop the HTTP server"""
         if self.runner:
             await self.runner.cleanup()
 
 
 class SolanaTradingApplication:
-    """Main application class for Solana trading"""
-
-    def __init__(self, mode: str = "production"):
-        """
-        Initialize the Solana trading application
-
-        Args:
-            mode: Operating mode (development, testing, production)
-        """
+    def __init__(self, mode: str = "production", dry_run: bool = False):
         self.mode = mode
+        self.force_dry_run = dry_run
         self.engine = None
         self.health_server = None
         self.telegram_controller = None
         self.shutdown_event = asyncio.Event()
-        self.logger = logger
         self.config_manager = None
         self.db_pool = None
-
-        # Setup signal handlers
-        signal.signal(signal.SIGINT, self._signal_handler)
-        signal.signal(signal.SIGTERM, self._signal_handler)
-
-        # Default config (will be overridden from DB if available)
-        # Use Pool Engine for RPC management
-        if RPCProvider:
-            self.rpc_url = RPCProvider.get_rpc_sync('SOLANA_RPC')
-        else:
-            self.rpc_url = os.getenv('SOLANA_RPC_URL', 'https://api.mainnet-beta.solana.com')
-        self.strategies = os.getenv('SOLANA_STRATEGIES', 'jupiter,drift').split(',')
-        self.max_positions = int(os.getenv('SOLANA_MAX_POSITIONS', '3'))
         self.health_port = int(os.getenv('SOLANA_HEALTH_PORT', '8082'))
 
-    def _signal_handler(self, signum, frame):
-        """Handle shutdown signals gracefully"""
-        self.logger.warning(f"Received signal {signum}, initiating graceful shutdown...")
-        self.shutdown_event.set()
+    async def initialize(self):
+        logger.info("Solana module starting (%s)", self.mode)
+        await self._init_database()
+        from core.dry_run import load_module_dry_run
+        dry_run = await load_module_dry_run(self.db_pool, 'solana', forced=self.force_dry_run)
+        logger.info("Trading mode: %s", 'DRY_RUN' if dry_run else 'LIVE')
+        from modules.solana_trading.config.solana_config_manager import SolanaConfigManager
+        from modules.solana_trading.core.solana_engine import SolanaTradingEngine
+        self.config_manager = SolanaConfigManager(self.db_pool)
+        await self.config_manager.initialize()
+        engine = SolanaTradingEngine(
+            rpc_url=None,        # every endpoint comes from the pool engine
+            strategies=self.config_manager.get_enabled_strategies(),
+            max_positions=self.config_manager.max_positions,
+            mode=self.mode, config_manager=self.config_manager, db_pool=self.db_pool)
+        try:
+            from core.risk_manager import RiskManager
+            from core.allocation_guard import AllocationGuard
+            risk = RiskManager(config={}, config_manager=self.config_manager)
+            risk.set_allocation_guard(AllocationGuard(self.db_pool, dry_run=False), 'solana')
+            engine.set_risk_manager(risk)
+        except Exception as e:
+            logger.error("RiskManager unavailable, LIVE entries stay blocked: %s", e)
+        await engine.initialize()
+        self.engine = engine
 
     async def _init_database(self):
-        """Initialize database connection pool"""
+        import asyncpg
         try:
-            import asyncpg
-            # Use Docker secrets or environment
+            from security.docker_secrets import get_database_url
+            db_url = get_database_url()
+        except ImportError:
+            db_url = os.getenv('DATABASE_URL')
+        if not db_url:
+            logger.error("No database credentials: positions and trades are lost on restart, LIVE buys are refused")
+            return
+        for attempt in range(5):
             try:
-                from security.docker_secrets import get_database_url
-                db_url = get_database_url()
-            except ImportError:
-                db_url = os.getenv('DATABASE_URL')
-
-            if not db_url:
-                self.logger.warning("⚠️ No database credentials found - trades will NOT persist across restarts!")
-                return False
-
-            self.db_pool = await asyncpg.create_pool(db_url, min_size=2, max_size=10)
-            self.logger.info("✅ Database pool initialized")
-
-            # Initialize secrets manager with database pool (before any config managers)
-            try:
-                from security.secrets_manager import secrets
-                secrets.initialize(self.db_pool)
-                self.logger.info("✅ Secrets manager initialized with database")
-            except Exception as e:
-                self.logger.warning(f"Could not initialize secrets manager: {e}")
-
-            # Verify solana_trades table exists
-            async with self.db_pool.acquire() as conn:
-                exists = await conn.fetchval("""
-                    SELECT EXISTS (
-                        SELECT FROM information_schema.tables
-                        WHERE table_name = 'solana_trades'
-                    )
-                """)
-                if not exists:
-                    self.logger.warning("⚠️ solana_trades table not found - running migration...")
-                    await conn.execute("""
-                        CREATE TABLE IF NOT EXISTS solana_trades (
-                            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-                            trade_id VARCHAR(50),
-                            token_symbol VARCHAR(20) NOT NULL,
-                            token_mint VARCHAR(64) NOT NULL,
-                            strategy VARCHAR(20) NOT NULL,
-                            side VARCHAR(10) NOT NULL DEFAULT 'long',
-                            entry_price NUMERIC NOT NULL,
-                            exit_price NUMERIC NOT NULL,
-                            amount_sol NUMERIC NOT NULL,
-                            amount_tokens NUMERIC,
-                            pnl_sol NUMERIC NOT NULL,
-                            pnl_usd NUMERIC,
-                            pnl_pct NUMERIC NOT NULL,
-                            fees_sol NUMERIC NOT NULL DEFAULT 0,
-                            exit_reason VARCHAR(50),
-                            entry_time TIMESTAMP NOT NULL,
-                            exit_time TIMESTAMP NOT NULL,
-                            duration_seconds INT NOT NULL DEFAULT 0,
-                            is_simulated BOOLEAN NOT NULL DEFAULT TRUE,
-                            sol_price_usd NUMERIC,
-                            metadata JSONB,
-                            status VARCHAR(20) DEFAULT 'closed',
-                            created_at TIMESTAMP DEFAULT NOW()
-                        )
-                    """)
-                    self.logger.info("✅ Created solana_trades table")
-                else:
-                    # Check trade count
-                    count = await conn.fetchval("SELECT COUNT(*) FROM solana_trades")
-                    self.logger.info(f"✅ Found {count} existing trades in solana_trades table")
-
-            return True
-        except Exception as e:
-            self.logger.error(f"❌ Database initialization failed: {e}")
-            self.logger.warning("⚠️ Continuing without database - trades will NOT persist!")
-        return False
-
-    async def _init_config_manager(self):
-        """Initialize and load configuration from database"""
+                self.db_pool = await asyncpg.create_pool(db_url, min_size=1, max_size=5, command_timeout=30)
+                break
+            except (OSError, asyncpg.PostgresError) as e:
+                logger.warning("Database not reachable (attempt %d): %s", attempt + 1, type(e).__name__)
+                await asyncio.sleep(3)
+        else:
+            # Exit instead of trading without memory; main.py restarts the module.
+            raise RuntimeError("database not reachable")
+        from security.secrets_manager import secrets
+        secrets.initialize(self.db_pool)
         try:
-            from modules.solana_trading.config.solana_config_manager import SolanaConfigManager
-
-            self.config_manager = SolanaConfigManager(self.db_pool)
-            await self.config_manager.initialize()
-
-            # Override settings from database config
-            if self.config_manager._cache_loaded:
-                self.strategies = self.config_manager.get_enabled_strategies()
-                if not self.strategies:
-                    # Default to jupiter if nothing enabled
-                    self.strategies = ['jupiter']
-                self.max_positions = self.config_manager.max_positions
-                self.logger.info(f"✅ Loaded config from database: strategies={self.strategies}, max_positions={self.max_positions}")
-
+            from config.pool_engine import PoolEngine
+            from config.rpc_provider import RPCProvider
+            pool_engine = await PoolEngine.get_instance()
+            await pool_engine.initialize(self.db_pool)
+            RPCProvider.set_pool_engine(pool_engine)
         except Exception as e:
-            self.logger.warning(f"Config manager not available: {e}")
-
-    async def initialize(self):
-        """Initialize all components"""
-        try:
-            self.logger.info("=" * 80)
-            self.logger.info("🚀 Solana Trading Bot Starting...")
-            self.logger.info(f"Mode: {self.mode}")
-            self.logger.info(f"Time: {datetime.now().isoformat()}")
-            self.logger.info("=" * 80)
-
-            # Initialize database connection
-            await self._init_database()
-
-            # Initialize config manager (loads settings from DB)
-            await self._init_config_manager()
-
-            self.logger.info(f"RPC: {self.rpc_url}")
-            self.logger.info(f"Strategies: {', '.join(self.strategies)}")
-
-            # Import Solana engine
-            from modules.solana_trading.core.solana_engine import SolanaTradingEngine
-
-            # Initialize engine with config manager and database pool
-            self.engine = SolanaTradingEngine(
-                rpc_url=self.rpc_url,
-                strategies=self.strategies,
-                max_positions=self.max_positions,
-                mode=self.mode,
-                config_manager=self.config_manager,
-                db_pool=self.db_pool  # Pass database pool for trade persistence
-            )
-
-            # P1 cross-module risk gate. Construct a shared RiskManager
-            # and inject so _open_position can call validate_trade()
-            # before every Jupiter swap broadcast. Fail-soft: if the
-            # construction fails the engine still runs but with no gate.
-            try:
-                from core.risk_manager import RiskManager
-                risk_manager = RiskManager(config={}, config_manager=self.config_manager)
-                self.engine.set_risk_manager(risk_manager)
-                self.logger.info("✅ RiskManager wired into Solana engine")
-            except Exception as e:
-                self.logger.warning(
-                    f"RiskManager init failed (engine will run without cross-module gate): {e}"
-                )
-
-            await self.engine.initialize()
-
-            self.logger.info("✅ Solana trading engine initialized")
-            self.logger.info("=" * 80)
-
-        except Exception as e:
-            self.logger.error(f"Failed to initialize: {e}", exc_info=True)
-            raise
+            logger.warning("Pool engine unavailable, using the .env RPC endpoints: %s", type(e).__name__)
 
     async def run(self):
-        """Main application loop"""
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(sig, self.shutdown_event.set)
+        tasks = []
         try:
-            self.logger.info("Starting Solana Trading Bot...")
-            await self.initialize()
-
-            # Start health server
             self.health_server = HealthServer(self, port=self.health_port)
             await self.health_server.start()
-
-            # Initialize Telegram controller for remote control (credentials from secrets manager)
-            if get_telegram_controller:
-                try:
-                    # Wave-11 FIX 2: tag the controller with module_name so the
-                    # singleton's start_polling() can gate against TELEGRAM_POLL_OWNER
-                    # and avoid 409 Conflict spam on the shared bot token.
-                    self.telegram_controller = get_telegram_controller(self.db_pool, module_name='solana')
-                    if await self.telegram_controller.initialize():
-                        # Register Solana engine for remote control
-                        self.telegram_controller.register_module(
-                            name='solana',
-                            engine=self.engine,
-                            start_method='run',
-                            stop_method='shutdown',
-                            positions_attr='active_positions'
-                        )
-                        await self.telegram_controller.start_polling()
-                        self.logger.info("📱 Telegram remote control enabled")
-                        await self.telegram_controller.notify(
-                            "Solana Trading Bot started. Send /help for commands.",
-                            priority="normal"
-                        )
-                except Exception as e:
-                    self.logger.warning(f"Telegram controller failed to initialize: {e}")
-
-            self.logger.info("🎯 Starting Solana trading engine...")
-
-            tasks = [
-                asyncio.create_task(self.engine.run()),
-                asyncio.create_task(self._status_reporter()),
-                asyncio.create_task(self._shutdown_monitor())
-            ]
-
-            done, pending = await asyncio.wait(
-                tasks,
-                return_when=asyncio.FIRST_EXCEPTION
-            )
-
-            for task in done:
-                if task.exception():
-                    self.logger.error(f"Task failed: {task.exception()}")
-
-            for task in pending:
-                task.cancel()
-
-        except Exception as e:
-            self.logger.error(f"Critical error in main loop: {e}", exc_info=True)
-
+            await self.initialize()
+            await self._init_telegram()
+            engine_task = asyncio.create_task(self.engine.run(), name='engine')
+            stop_task = asyncio.create_task(self.shutdown_event.wait(), name='shutdown')
+            tasks = [engine_task, stop_task,
+                     asyncio.create_task(self._status_reporter(), name='status'),
+                     asyncio.create_task(self._periodic_summary_reporter(), name='summary')]
+            await asyncio.wait([engine_task, stop_task], return_when=asyncio.FIRST_COMPLETED)
+            if not self.shutdown_event.is_set():
+                engine_task.result()
+                raise RuntimeError("engine loop ended")
         finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
             await self.shutdown()
 
+    async def _init_telegram(self):
+        if not get_telegram_controller:
+            return
+        try:
+            controller = get_telegram_controller(self.db_pool, module_name='solana')
+            if await controller.initialize():
+                await controller.start_polling()
+                await controller.notify("Solana Trading Bot started. Send /help for commands.",
+                                        priority="normal", category="lifecycle")
+                self.telegram_controller = controller
+        except Exception as e:
+            logger.warning("Telegram controller unavailable: %s", type(e).__name__)
+
     async def _status_reporter(self):
-        """Periodically report system status"""
-        while not self.shutdown_event.is_set():
+        while True:
             try:
-                if self.engine:
-                    stats = await self.engine.get_stats()
-                    self.logger.info(f"📊 Solana Stats: {stats}")
-
-                await asyncio.sleep(120)  # Report every 2 minutes
-
+                stats = await self.engine.get_stats()
+                logger.info("Status: %s", {k: v for k, v in stats.items() if k != 'positions'})
             except Exception as e:
-                self.logger.error(f"Error in status reporter: {e}")
-                await asyncio.sleep(120)
+                logger.error("Status reporter: %s", e)
+            await asyncio.sleep(120)
 
-    async def _shutdown_monitor(self):
-        """Monitor for shutdown signal"""
-        await self.shutdown_event.wait()
-        self.logger.info("Shutdown signal received")
+    async def _periodic_summary_reporter(self):
+        """Hourly digest in the 'summary' category, the one an operator in
+        summary mode still receives."""
+        interval = max(300, int(os.getenv('SOLANA_SUMMARY_INTERVAL_S') or 3600))
+        while True:
+            await asyncio.sleep(interval)
+            alerts = self.engine.telegram_alerts
+            if not (alerts and alerts.enabled):
+                continue
+            try:
+                stats = await self.engine.get_stats()
+                per_strategy = [p['strategy'] for p in stats['positions']]
+                await alerts.send_stats_summary({
+                    **{k: stats[k] for k in ('total_trades', 'winning_trades', 'losing_trades', 'win_rate',
+                                             'total_pnl', 'daily_pnl', 'active_positions')},
+                    'jupiter_trades': per_strategy.count('jupiter'),
+                    'pumpfun_trades': per_strategy.count('pumpfun')})
+            except Exception as e:
+                logger.error("Periodic summary: %s", e)
 
     async def shutdown(self):
-        """Graceful shutdown procedure"""
-        try:
-            self.logger.info("Initiating graceful shutdown...")
+        """Stop within main.py's grace period. Open positions stay open: they
+        are stored and restored, a restart must not liquidate them."""
+        async def step(name, coro, timeout):
+            try:
+                await asyncio.wait_for(coro, timeout)
+            except Exception as e:
+                logger.warning("Shutdown of %s: %s", name, type(e).__name__)
 
-            # Stop Telegram controller first
-            if self.telegram_controller:
-                self.logger.info("Stopping Telegram controller...")
-                await self.telegram_controller.notify("Bot shutting down...", priority="high")
-                await self.telegram_controller.stop_polling()
-
-            # Stop health server
-            if self.health_server:
-                self.logger.info("Stopping health server...")
-                await self.health_server.stop()
-
-            if self.engine:
-                if self.mode == "production":
-                    self.logger.info("Closing all open positions...")
-                    await self.engine.close_all_positions()
-
-                self.logger.info("Stopping engine...")
-                await self.engine.shutdown()
-
-            self.logger.info("✅ Shutdown complete")
-
-        except Exception as e:
-            self.logger.error(f"Error during shutdown: {e}")
+        logger.info("Shutting down")
+        if self.health_server:
+            await step('health server', self.health_server.stop(), 1)
+        if self.engine:
+            await step('engine', self.engine.shutdown(), 7)
+        if self.telegram_controller:
+            await step('telegram', self.telegram_controller.stop_polling(), 1)
+        if self.db_pool:
+            await step('database', self.db_pool.close(), 1)
+        logger.info("Shutdown complete")
 
 
 def parse_arguments():
     """Parse command line arguments"""
     parser = argparse.ArgumentParser(
-        description="Solana Trading Bot - Jupiter/Drift/Pump.fun Trading"
+        description="Solana Trading Bot - Jupiter/Pump.fun Trading"
     )
 
     parser.add_argument(
@@ -686,14 +413,6 @@ def parse_arguments():
         choices=['development', 'testing', 'production'],
         default='production',
         help='Operating mode'
-    )
-
-    parser.add_argument(
-        '--strategies',
-        nargs='+',
-        choices=['jupiter', 'drift', 'pumpfun'],
-        default=None,
-        help='Trading strategies to enable'
     )
 
     parser.add_argument(
@@ -715,29 +434,20 @@ async def main():
     """Main entry point"""
     args = parse_arguments()
 
-    # Set strategies from args
-    if args.strategies:
-        os.environ['SOLANA_STRATEGIES'] = ','.join(args.strategies)
-
-    # Per-module DRY_RUN override (Phase 3 A6).
-    # SOLANA_DRY_RUN env beats DRY_RUN; --dry-run CLI beats both.
-    from core.dry_run import resolve_module_dry_run
-    is_dry_run = resolve_module_dry_run('solana', default=True)
-    if args.dry_run:
-        is_dry_run = True
-    # Mirror into DRY_RUN so downstream `os.getenv('DRY_RUN')` in the
-    # engine picks up the resolved value.
-    os.environ['DRY_RUN'] = 'true' if is_dry_run else 'false'
+    # Without these gates LIVE could not be stopped, so a failure is fatal.
+    from core.dry_run import start_killswitch_poller
+    from core.heartbeat import start_heartbeat
+    start_killswitch_poller()
+    start_heartbeat()
 
     if args.debug:
-        logging.getLogger().setLevel(logging.DEBUG)
+        for name in ('SolanaTrading', 'SolanaTradingEngine'):
+            logging.getLogger(name).setLevel(logging.DEBUG)
 
-    app = SolanaTradingApplication(mode=args.mode)
+    app = SolanaTradingApplication(mode=args.mode, dry_run=args.dry_run)
 
     try:
         await app.run()
-    except KeyboardInterrupt:
-        logger.info("\n👋 Goodbye!")
     except Exception as e:
         logger.error(f"❌ Fatal error: {e}", exc_info=True)
         sys.exit(1)

@@ -1,223 +1,246 @@
 #!/usr/bin/env python3
-"""
-AI Analysis Module - Entry Point
-"""
-import sys
+"""AI analysis subprocess: startup with retry, engine, graceful shutdown."""
 import asyncio
 import logging
+import os
+import signal
+import sys
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from dotenv import load_dotenv
-import os
 
-# Add project root to path
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
-# Load env
+import asyncpg
+from dotenv import load_dotenv
+
 load_dotenv()
 
-# Setup Logging
-log_dir = Path("logs/ai_analysis")
-log_dir.mkdir(parents=True, exist_ok=True)
-
-# Formatters
-log_formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
-
-# Root logger
 logger = logging.getLogger("AIModule")
-logger.setLevel(logging.INFO)
 
-# 1. Main Log
-main_handler = RotatingFileHandler(log_dir / 'ai.log', maxBytes=10*1024*1024, backupCount=5)
-main_handler.setFormatter(log_formatter)
-main_handler.setLevel(logging.INFO)
-logger.addHandler(main_handler)
+RETRY_SECONDS = (5, 15, 60, 300)
 
-# 2. Error Log
-error_handler = RotatingFileHandler(log_dir / 'ai_errors.log', maxBytes=5*1024*1024, backupCount=3)
-error_handler.setFormatter(log_formatter)
-error_handler.setLevel(logging.ERROR)
-logger.addHandler(error_handler)
 
-# Console
-console = logging.StreamHandler()
-console.setFormatter(log_formatter)
-logger.addHandler(console)
+def setup_logging() -> None:
+    log_dir = Path("logs/ai_analysis")
+    log_dir.mkdir(parents=True, exist_ok=True)
+    formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 
-from modules.ai_analysis.core.sentiment_engine import SentimentEngine, AITradeExecutor
-from config.config_manager import ConfigManager
+    def add(target, handler, level=logging.INFO):
+        handler.setLevel(level)
+        handler.setFormatter(formatter)
+        logging.getLogger(target).addHandler(handler)
 
-# Import Telegram controller for remote control
-try:
-    from monitoring.telegram_bot import get_telegram_controller
-except ImportError:
-    get_telegram_controller = None
+    def rotating(name):
+        return RotatingFileHandler(log_dir / name, encoding='utf-8',
+                                   maxBytes=10 * 1024 * 1024, backupCount=5)
 
-# Also configure logging for the engine classes
-for engine_name in ["SentimentEngine", "AITradeExecutor"]:
-    engine_logger = logging.getLogger(engine_name)
-    engine_logger.setLevel(logging.INFO)
-    engine_logger.addHandler(main_handler)
-    engine_logger.addHandler(error_handler)
-    engine_logger.addHandler(console)
+    logging.getLogger().setLevel(logging.INFO)
+    add(None, rotating('ai.log'))
+    add(None, rotating('ai_errors.log'), logging.WARNING)
+    add(None, logging.StreamHandler())
+    add('Claude_API', rotating('claude_api.log'))
+    add('OpenAI_API', rotating('openai_api.log'))
+    for noisy in ('httpx', 'httpx2', 'anthropic', 'openai'):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
 
-# Also add OpenAI API log
-openai_log_handler = RotatingFileHandler(log_dir / 'openai_api.log', maxBytes=10*1024*1024, backupCount=5)
-openai_log_handler.setFormatter(log_formatter)
-openai_logger = logging.getLogger("OpenAI_API")
-openai_logger.setLevel(logging.INFO)
-openai_logger.addHandler(openai_log_handler)
-openai_logger.addHandler(console)
 
-# Also add Claude API log
-claude_log_handler = RotatingFileHandler(log_dir / 'claude_api.log', maxBytes=10*1024*1024, backupCount=5)
-claude_log_handler.setFormatter(log_formatter)
-claude_logger = logging.getLogger("Claude_API")
-claude_logger.setLevel(logging.INFO)
-claude_logger.addHandler(claude_log_handler)
-claude_logger.addHandler(console)
+def _build_risk_config(config_manager) -> dict:
+    """Risk limits from the DB, under the names core.risk_manager reads.
 
-async def main():
-    logger.info("🧠 AI Analysis Module Starting...")
-    logger.info(f"   Working dir: {Path.cwd()}")
-    logger.info(f"   Log dir: {log_dir.absolute()}")
-    # Per-module DRY_RUN override (Phase 3 A8). AI_DRY_RUN env beats
-    # DRY_RUN. Mirror into DRY_RUN so sentiment_engine's
-    # should_skip_live() picks up the resolved value before the LLM
-    # signal pipeline starts.
-    try:
-        from core.dry_run import resolve_module_dry_run
-        ai_dry = resolve_module_dry_run('ai', default=True)
-        os.environ['DRY_RUN'] = 'true' if ai_dry else 'false'
-        logger.info(f"   DRY_RUN (resolved per-module): {ai_dry}")
-    except Exception as e:
-        logger.warning(f"   Could not resolve per-module DRY_RUN: {e}")
+    Sections are passed nested, and the limits whose names differ are aliased.
+    A value that cannot be read is left out, so the RiskManager default applies.
+    """
+    from config.config_manager import ConfigType
 
-    # Wave-6 fix: API keys live in the encrypted `secure_credentials` DB
-    # table, NOT in .env. The previous code read `secrets.get(...)` BEFORE
-    # the db_pool was connected — secrets_manager was still in bootstrap
-    # mode, so it silently fell back to os.getenv which always returned
-    # None. Subprocess then started with no keys, sentiment_engine logged
-    # "No AI API keys" and the run-loop produced zero signals for ~4 months.
-    #
-    # Resolution order (matches copy_trading / dex pattern):
-    #   1) secrets manager (Docker secret -> DB -> env, post-db-pool init)
-    #   2) os.getenv fallback (legacy .env operators)
+    def _dump(model):
+        if hasattr(model, 'model_dump'):
+            return model.model_dump()
+        return model.dict()
 
-    # Init DB FIRST so the secrets manager can decrypt DB-stored keys.
-    try:
-        from security.docker_secrets import get_database_url
-        db_url = get_database_url()
-    except ImportError:
-        db_url = os.getenv('DATABASE_URL')
-
-    if not db_url:
-        logger.error("No database credentials found (Docker secrets or DATABASE_URL)")
-        return
-
-    try:
-        import asyncpg
-        db_pool = await asyncpg.create_pool(db_url)
-        logger.info("✅ Database connected")
-    except Exception as e:
-        logger.error(f"❌ Database connection failed: {e}")
-        return
-
-    # Now initialize secrets manager WITH the db_pool so the DB-backed
-    # encrypted credentials path is available (otherwise it stays in
-    # bootstrap mode and skips the DB lookup entirely).
-    openai_key = None
-    anthropic_key = None
-    try:
-        from security.secrets_manager import secrets as _secrets
-        _secrets.initialize(db_pool)
-        # Use get_async so the DB path is taken (sync get() short-circuits
-        # when called from inside a running event loop — see
-        # _get_from_database_sync's "use get_async() in async context"
-        # debug log).
-        openai_key = await _secrets.get_async('OPENAI_API_KEY', log_access=False)
-        anthropic_key = await _secrets.get_async('ANTHROPIC_API_KEY', log_access=False)
-    except Exception as e:
-        logger.warning(f"   secrets_manager lookup failed: {e}; falling back to env")
-
-    # .env fallback (gradual-migration support)
-    if not openai_key:
-        openai_key = os.getenv('OPENAI_API_KEY')
-    if not anthropic_key:
-        anthropic_key = os.getenv('ANTHROPIC_API_KEY')
-
-    if openai_key:
-        logger.info(f"   OpenAI API Key: {openai_key[:20]}... (len={len(openai_key)})")
-    else:
-        logger.warning("⚠️ No OPENAI_API_KEY found in secrets_manager or env")
-
-    if anthropic_key:
-        logger.info(f"   Anthropic API Key: {anthropic_key[:20]}... (len={len(anthropic_key)})")
-    else:
-        logger.warning("⚠️ No ANTHROPIC_API_KEY found in secrets_manager or env")
-
-    # Init Config
-    config_manager = ConfigManager()
-    await config_manager.initialize()
-
-    # Init Engine
-    config = {
-        'openai_api_key': openai_key,
-        'anthropic_api_key': anthropic_key
-    }
-    # P2#5: construct core.risk_manager scaffold and thread through to executor.
-    # validate_trade call sites land in the AI->Futures routing follow-up.
-    risk_manager = None
-    try:
-        from core.risk_manager import RiskManager
-        risk_manager = RiskManager(config={}, portfolio_manager=None, config_manager=None)
-    except Exception as e:
-        logger.warning(f"core.risk_manager wiring failed: {e}; AI will run without it")
-    engine = SentimentEngine(config, db_pool, risk_manager=risk_manager)
-
-    try:
-        await engine.initialize()
-        logger.info("✅ Sentiment Engine initialized successfully")
-    except Exception as e:
-        logger.error(f"❌ Engine initialization failed: {e}")
-        import traceback
-        logger.error(traceback.format_exc())
-        return
-
-    # Initialize Telegram controller for remote control (credentials from secrets manager)
-    telegram_controller = None
-    if get_telegram_controller:
+    cfg: dict = {}
+    wanted = {'risk_management', 'portfolio', 'trading', 'position_management'}
+    for config_type in ConfigType:
+        if config_type.value not in wanted:
+            continue
         try:
-            # Wave-11 FIX 2: tag with module_name so start_polling honors TELEGRAM_POLL_OWNER.
-            telegram_controller = get_telegram_controller(db_pool, module_name='ai')
-            if await telegram_controller.initialize():
-                telegram_controller.register_module(
-                    name='ai_analysis',
-                    engine=engine,
-                    start_method='run',
-                    stop_method='stop',
-                    positions_attr='active_signals'
-                )
-                await telegram_controller.start_polling()
-                logger.info("📱 Telegram remote control enabled")
-                await telegram_controller.notify("AI Analysis Module started. Send /help for commands.", priority="normal")
-        except Exception as e:
-            logger.warning(f"Telegram controller failed to initialize: {e}")
+            model = config_manager.get_config(config_type)
+            if model is not None:
+                cfg[config_type.value] = _dump(model)
+        except Exception:
+            continue  # fail-soft: missing section -> RiskManager defaults
 
-    try:
-        await engine.run()
-    except KeyboardInterrupt:
-        if telegram_controller:
-            await telegram_controller.notify("AI Analysis module shutting down...", priority="high")
-            await telegram_controller.stop_polling()
-        await engine.stop()
-    except Exception as e:
-        logger.error(f"❌ Engine error: {e}")
-        import traceback
-        logger.error(traceback.format_exc())
-        if telegram_controller:
-            await telegram_controller.stop_polling()
-        await engine.stop()
+    risk = cfg.get('risk_management') or {}
+    portfolio = cfg.get('portfolio') or {}
+
+    flat_aliases = {
+        'max_position_size_pct': (risk, 'max_position_size_percent'),
+        'max_position_size_usd': (portfolio, 'max_position_size_usd'),
+        'max_positions': (portfolio, 'max_positions'),
+        'breaker.error_rate_max': (risk, 'breaker_error_rate_max'),
+        'breaker.slippage_realized_bps_max': (risk, 'breaker_slippage_realized_bps_max'),
+        'breaker.max_consecutive_losses': (risk, 'breaker_max_consecutive_losses'),
+        'breaker.max_drawdown_pct': (risk, 'breaker_max_drawdown_pct'),
+        'breaker.max_daily_loss_pct': (risk, 'breaker_max_daily_loss_pct'),
+    }
+    for dest, (src, key) in flat_aliases.items():
+        try:
+            val = src.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+                cfg[dest] = val
+        except Exception:
+            continue
+    return cfg
+
+
+class AIApplication:
+    def __init__(self):
+        self.stop = asyncio.Event()
+        self.db_pool = None
+        self.engine = None
+        self.telegram = None
+
+    async def _create_engine(self):
+        from modules.ai_analysis.core.ai_provider import SentimentAnalyst
+        from modules.ai_analysis.core.sentiment_engine import SentimentEngine
+        from security.secrets_manager import secrets as _secrets
+
+        if self.db_pool is None:
+            try:
+                from security.docker_secrets import get_database_url
+                url = get_database_url()
+            except ImportError:
+                url = os.getenv('DATABASE_URL') or os.getenv('DB_URL')
+            if not url:
+                raise RuntimeError("no database URL is configured")
+            self.db_pool = await asyncpg.create_pool(url, min_size=1, max_size=4,
+                                                     command_timeout=60)
+        db_pool = self.db_pool
+        _secrets.initialize(db_pool)
+        from core.dry_run import load_module_dry_run
+        dry_run = await load_module_dry_run(db_pool, 'ai')
+        logger.info(f"Trading mode: {'DRY_RUN' if dry_run else 'LIVE'}")
+
+        async def secret(name):
+            return await _secrets.get_async(name, log_access=False) or os.getenv(name)
+
+        async def credentials(exchange):
+            prefix = exchange.upper()
+            return await secret(f'{prefix}_API_KEY'), await secret(f'{prefix}_API_SECRET')
+
+        keys = {'anthropic_key': await secret('ANTHROPIC_API_KEY'),
+                'openai_key': await secret('OPENAI_API_KEY')}
+        for name, value in keys.items():
+            logger.info(f"{name}: {'configured' if value else 'missing'}")
+
+        engine = SentimentEngine(db_pool, SentimentAnalyst(db_pool, **keys),
+                                 credentials=credentials)
+        try:
+            await engine.initialize()
+        except BaseException:
+            await engine.close()
+            raise
+        engine.risk_manager = await self._create_risk_manager(engine)
+        return engine
+
+    async def _create_risk_manager(self, engine):
+        """None on failure, which makes the engine refuse every live entry."""
+        try:
+            from config.config_manager import ConfigManager
+            from core.allocation_guard import AllocationGuard
+            from core.risk_manager import RiskManager
+
+            async def balance():
+                live = engine.exchange is not None and engine.exchange.live
+                return await engine.exchange.free_balance() if live else 0.0
+
+            config_manager = ConfigManager()
+            await config_manager.initialize()
+            manager = RiskManager(config=_build_risk_config(config_manager),
+                                  config_manager=config_manager, balance_provider=balance)
+            manager.set_allocation_guard(
+                AllocationGuard(self.db_pool, dry_run=False, module='ai'), 'ai')
+            return manager
+        except Exception as e:
+            logger.error(f"RiskManager unavailable, live entries will be refused: "
+                         f"{type(e).__name__}: {e}")
+            return None
+
+    async def _start_telegram(self) -> None:
+        try:
+            from monitoring.telegram_bot import get_telegram_controller
+            controller = get_telegram_controller(self.db_pool, module_name='ai')
+            if await controller.initialize():
+                await controller.start_polling()
+                self.telegram = controller
+        except Exception as e:
+            logger.warning(f"Telegram control not available: {type(e).__name__}")
+
+    async def _start_with_retry(self) -> bool:
+        attempt = 0
+        while not self.stop.is_set():
+            try:
+                self.engine = await self._create_engine()
+                return True
+            except Exception as e:
+                delay = RETRY_SECONDS[min(attempt, len(RETRY_SECONDS) - 1)]
+                attempt += 1
+                logger.error(f"Startup attempt {attempt} failed, retrying in {delay}s: "
+                             f"{type(e).__name__}: {str(e)[:200]}", exc_info=attempt == 1)
+                try:
+                    await asyncio.wait_for(self.stop.wait(), delay)
+                except asyncio.TimeoutError:
+                    pass
+        return False
+
+    async def run(self) -> None:
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(sig, self.stop.set)
+        from core.dry_run import start_killswitch_poller
+        from core.heartbeat import start_heartbeat
+        start_killswitch_poller()
+        start_heartbeat()
+        task = None
+        try:
+            if await self._start_with_retry():
+                await self._start_telegram()
+                task = asyncio.create_task(self.engine.run())
+                stopped = asyncio.create_task(self.stop.wait())
+                await asyncio.wait({task, stopped}, return_when=asyncio.FIRST_COMPLETED)
+                stopped.cancel()
+        finally:
+            logger.info("Shutting down")
+            await self._shutdown(task)
+        if task and not self.stop.is_set() and task.done() and task.exception():
+            raise task.exception()  # non-zero exit, so main.py restarts the module
+
+    async def _shutdown(self, task) -> None:
+        async def step(name, coro, seconds):
+            try:
+                await asyncio.wait_for(coro, seconds)
+            except Exception as e:
+                logger.error(f"Shutdown step '{name}' failed: {type(e).__name__}")
+
+        if self.telegram:
+            await step('telegram', self.telegram.stop_polling(), 2)
+        if self.engine:
+            self.engine.request_stop()
+            if task:
+                await asyncio.wait({task}, timeout=3)
+                # Only an LLM call may be cut off, never an order without its stop yet.
+                await step('orders in progress', self.engine.settle(), 9)
+                task.cancel()
+                await asyncio.wait({task}, timeout=4)
+            await step('engine', self.engine.close(), 2)
+        if self.db_pool:
+            await step('database', self.db_pool.close(), 2)
+        logger.info("Shutdown complete")
+
+
+def main() -> None:
+    setup_logging()
+    asyncio.run(AIApplication().run())
+
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()

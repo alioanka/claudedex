@@ -11,11 +11,11 @@ from datetime import datetime, timedelta
 import pytest
 
 from modules.backtest_replay.core.replay_engine import (
-    ModuleReplayResult, ReplayReport, run_replay,
-    _max_drawdown_pct, _sharpe,
+    run_replay,
+    _drawdown, _sharpe,
 )
 from modules.backtest_replay.core.strategies import (
-    STRATEGY_FUNCS, get_strategy, approve_all, approve_on_confidence,
+    get_strategy, approve_all, approve_on_confidence,
     never_approve, operator_replay,
 )
 from modules.backtest_replay.core.trade_loader import RecRow, TradeRow
@@ -87,12 +87,12 @@ def test_sharpe_basic_math():
 
 def test_max_drawdown_no_decline():
     eq = [0, 1, 2, 3, 4, 5]
-    assert _max_drawdown_pct(eq) == 0
+    assert _drawdown(eq)[1] == 0
 
 
 def test_max_drawdown_simple_decline():
     eq = [0, 10, 5, 7]  # peak at 10, trough at 5 → 50% DD
-    dd = _max_drawdown_pct(eq)
+    dd = _drawdown(eq)[1]
     assert 40 < dd < 60
 
 

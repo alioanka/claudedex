@@ -6,9 +6,8 @@ Designed to be embedded in trading engines for real-time metrics
 
 import logging
 from typing import Dict, List, Optional, Tuple
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from dataclasses import dataclass, field
-from decimal import Decimal
 from collections import deque
 import math
 
@@ -114,6 +113,7 @@ class PnLTracker:
 
     # Risk-free rate (annualized, e.g., 2%)
     RISK_FREE_RATE = 0.02
+    MAX_DAYS = 400
     TRADING_DAYS_PER_YEAR = 365  # Crypto trades 365 days
 
     def __init__(
@@ -201,10 +201,9 @@ class PnLTracker:
             self.peak_capital = self.current_capital
 
         current_dd = self.peak_capital - self.current_capital
-        if current_dd > self.max_drawdown:
-            self.max_drawdown = current_dd
-            if self.peak_capital > 0:
-                self.max_drawdown_pct = (current_dd / self.peak_capital) * 100
+        self.max_drawdown = max(self.max_drawdown, current_dd)
+        if self.peak_capital > 0:
+            self.max_drawdown_pct = max(self.max_drawdown_pct, current_dd / self.peak_capital * 100)
 
         # Win/Loss tracking
         if trade.net_pnl > 0:
@@ -236,7 +235,10 @@ class PnLTracker:
         self._total_duration += trade.duration_seconds
 
         # Daily stats
-        date_str = trade.exit_time.strftime('%Y-%m-%d')
+        exit_time = trade.exit_time
+        if exit_time.tzinfo is not None:
+            exit_time = exit_time.astimezone(timezone.utc)
+        date_str = exit_time.strftime('%Y-%m-%d')
         if date_str not in self.daily_stats:
             self.daily_stats[date_str] = DailyStats(date=date_str)
 
@@ -255,6 +257,11 @@ class PnLTracker:
         if date_str not in self._daily_pnl:
             self._daily_pnl[date_str] = 0.0
         self._daily_pnl[date_str] += trade.net_pnl
+
+        while len(self._daily_pnl) > self.MAX_DAYS:
+            oldest = min(self._daily_pnl)
+            del self._daily_pnl[oldest]
+            self.daily_stats.pop(oldest, None)
 
         logger.debug(f"Trade recorded: {trade.symbol} PnL: {trade.net_pnl:.2f} {self.currency}")
 
@@ -282,7 +289,7 @@ class PnLTracker:
         daily_rf = self.RISK_FREE_RATE / self.TRADING_DAYS_PER_YEAR
 
         # Calculate standard deviation
-        variance = sum((r - mean_return) ** 2 for r in daily_returns) / len(daily_returns)
+        variance = sum((r - mean_return) ** 2 for r in daily_returns) / (len(daily_returns) - 1)
         std_dev = math.sqrt(variance) if variance > 0 else 0
 
         if std_dev == 0:
@@ -315,17 +322,12 @@ class PnLTracker:
         mean_return = sum(daily_returns) / len(daily_returns)
         daily_rf = self.RISK_FREE_RATE / self.TRADING_DAYS_PER_YEAR
 
-        # Calculate downside deviation (only negative returns)
         negative_returns = [r for r in daily_returns if r < 0]
-        if not negative_returns:
-            # No negative returns = infinite Sortino (cap at reasonable value)
-            return 10.0
-
         downside_variance = sum(r ** 2 for r in negative_returns) / len(daily_returns)
         downside_std = math.sqrt(downside_variance) if downside_variance > 0 else 0
 
         if downside_std == 0:
-            return 0.0
+            return 0.0  # undefined without a losing day
 
         # Annualize Sortino ratio
         sortino = (mean_return - daily_rf) / downside_std
@@ -355,7 +357,9 @@ class PnLTracker:
         total_return = sum(daily_returns)
         annualized_return = (total_return / len(daily_returns)) * self.TRADING_DAYS_PER_YEAR
 
-        calmar = annualized_return / self.max_drawdown
+        # Returns are fractions of initial capital, so the drawdown must be too.
+        drawdown = self.max_drawdown / (self.initial_capital if self.initial_capital > 0 else 1)
+        calmar = annualized_return / drawdown
 
         return round(calmar, 2)
 
@@ -462,19 +466,17 @@ class PnLTracker:
             equity_curve=equity_curve[-100:]  # Last 100 points
         )
 
-    def get_daily_stats(self, date: Optional[str] = None) -> Optional[DailyStats]:
+    def get_daily_stats(self, day: Optional[str] = None) -> Optional[DailyStats]:
         """
         Get stats for a specific day
 
         Args:
-            date: Date string (YYYY-MM-DD) or None for today
+            day: Date string (YYYY-MM-DD) or None for today (UTC)
 
         Returns:
             DailyStats or None if no data
         """
-        if date is None:
-            date = datetime.now().strftime('%Y-%m-%d')
-        return self.daily_stats.get(date)
+        return self.daily_stats.get(day or datetime.now(timezone.utc).strftime('%Y-%m-%d'))
 
     def get_recent_trades(self, limit: int = 20) -> List[TradeRecord]:
         """Get most recent trades"""
@@ -482,23 +484,17 @@ class PnLTracker:
         return trades_list[-limit:] if trades_list else []
 
     def _get_daily_returns(self, days: int) -> List[float]:
-        """Get daily returns for last N days as percentages"""
+        """One return per calendar day up to today, as a fraction of initial
+        capital. Days without trades are zeros: leaving them out inflates Sharpe."""
         if not self._daily_pnl:
             return []
-
-        # Sort by date and get last N days
-        sorted_dates = sorted(self._daily_pnl.keys())[-days:]
-
-        returns = []
-        for date in sorted_dates:
-            pnl = self._daily_pnl[date]
-            # Convert to percentage return (relative to initial capital)
-            if self.initial_capital > 0:
-                returns.append(pnl / self.initial_capital)
-            else:
-                returns.append(pnl)
-
-        return returns
+        today = datetime.now(timezone.utc).date()
+        first = date.fromisoformat(min(self._daily_pnl))
+        last = max(today, date.fromisoformat(max(self._daily_pnl)))
+        start = max(first, last - timedelta(days=days - 1))
+        base = self.initial_capital if self.initial_capital > 0 else 1
+        return [self._daily_pnl.get((start + timedelta(days=i)).isoformat(), 0.0) / base
+                for i in range((last - start).days + 1)]
 
     def to_dict(self) -> Dict:
         """Convert to dictionary for JSON serialization"""

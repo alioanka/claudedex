@@ -62,6 +62,10 @@ IDEAL_HOLD_SECONDS = 6 * 3600
 # core/decision_maker.py:712; we mirror that here.
 KELLY_CAP = 0.25
 
+# Score of a leader we know nothing about. Below the 60 that discovery asks
+# for, above the 30 that benches a leader.
+NEUTRAL_SCORE = 0.40
+
 
 @dataclass
 class LeaderMetrics:
@@ -78,6 +82,7 @@ class LeaderMetrics:
     max_drawdown_pct: float = 0.0   # 0..1
     trade_count_30d: int = 0
     avg_trade_size_usd: float = 0.0
+    payoff_ratio: float = 1.0       # average win / average loss, shrunk toward 1
     # Composite score 0..100 — computed by compute_score.
     score: Optional[float] = None
     kelly_fraction: Optional[float] = None
@@ -248,6 +253,21 @@ def _hit_rate(trades: Sequence[Dict]) -> tuple[float, float]:
     return (raw, shrunk)
 
 
+def _payoff_ratio(trades: Sequence[Dict]) -> float:
+    """Average win over average loss, with ``HIT_RATE_PRIOR_N / 2`` pseudo-trades
+    of average size on each side, so one lucky winner does not set the bet size."""
+    pnls = [float(t.get("profit_loss") or 0.0) for t in trades]
+    typical = statistics.fmean([abs(p) for p in pnls]) if pnls else 0.0
+    if typical <= 0:
+        return 1.0
+    prior_n = HIT_RATE_PRIOR_N / 2
+    wins = [p for p in pnls if p > 0]
+    losses = [-p for p in pnls if p < 0]
+    avg_win = (sum(wins) + prior_n * typical) / (len(wins) + prior_n)
+    avg_loss = (sum(losses) + prior_n * typical) / (len(losses) + prior_n)
+    return avg_win / avg_loss
+
+
 def _hold_score(avg_hold_seconds: float) -> float:
     """Bell-curve hold-time score. 1.0 at IDEAL_HOLD_SECONDS, decaying
     log-symmetrically. A 2-second scalp scores ~0.05; a 7-day bag-hold
@@ -310,6 +330,7 @@ def compute_metrics(
         max_drawdown_pct=float(dd),
         trade_count_30d=int(len(window)),
         avg_trade_size_usd=float(avg_size),
+        payoff_ratio=float(_payoff_ratio(window)),
     )
 
 
@@ -352,10 +373,9 @@ def compute_score(
     for k in list(w.keys()):
         w[k] /= total_w
 
-    # Penalise low-sample leaders: shrink composite score toward 0 if
-    # trade_count_30d < HIT_RATE_PRIOR_N. This avoids a 1-trade wallet
-    # outscoring a 100-trade one merely because its single trade won.
-    sample_credit = min(1.0, metrics.trade_count_30d / float(HIT_RATE_PRIOR_N))
+    # Few trades say little either way: pull the score toward "unknown" rather
+    # than toward 0, which would bench a leader for having a short history.
+    evidence = metrics.trade_count_30d / (metrics.trade_count_30d + float(HIT_RATE_PRIOR_N))
 
     components = {
         "pnl": _zscale_component(metrics.realized_pnl_usd_30d, mid=500.0, span=750.0),
@@ -366,7 +386,7 @@ def compute_score(
     }
 
     composite = sum(components[k] * w[k] for k in components)
-    composite *= sample_credit
+    composite = evidence * composite + (1.0 - evidence) * NEUTRAL_SCORE
     score = round(float(max(0.0, min(1.0, composite))) * 100.0, 2)
 
     # Kelly fraction from hit_rate + payoff ratio (avg-win / avg-loss).
@@ -378,8 +398,7 @@ def compute_score(
 
 
 def _kelly_from_metrics(m: LeaderMetrics) -> float:
-    """Capped fractional-Kelly from the shrunk hit-rate and an assumed
-    payoff ratio of 1.5 (a common memecoin take-profit / stop ratio).
+    """Capped fractional Kelly from the shrunk hit rate and payoff ratio.
 
         f* = (p * b - q) / b
         f  = clamp(f* * KELLY_CAP, 0, KELLY_CAP)
@@ -391,7 +410,7 @@ def _kelly_from_metrics(m: LeaderMetrics) -> float:
         return 0.0
     p = float(m.hit_rate_shrunk)
     q = 1.0 - p
-    b = 1.5  # avg-win / avg-loss assumption
+    b = max(1e-9, float(m.payoff_ratio))
     breakeven = 1.0 / (1.0 + b)
     if p <= breakeven:
         return 0.0
@@ -512,34 +531,29 @@ async def upsert_score(
             int(m.sample_window_days),
             _json.dumps(raw_metrics or {}),
         )
-        try:
-            if (
+        if (
                 probation_score_threshold is not None
                 and m.score is not None
                 and float(m.score) < float(probation_score_threshold)
                 and int(m.trade_count_30d) >= 10
-            ):
-                d = max(1.0, min(365.0, float(probation_days)))
-                await conn.execute(
-                    """
-                    UPDATE copy_leader_scores
-                       SET on_probation     = TRUE,
-                           probation_until  = GREATEST(
-                               COALESCE(probation_until, NOW()),
-                               NOW() + ($3 || ' days')::INTERVAL
-                           ),
-                           probation_reason = $4,
-                           probation_set_at = NOW()
-                     WHERE chain = $1
-                       AND lower(wallet_address) = lower($2)
-                    """,
-                    m.chain, m.wallet_address, str(int(d)),
-                    f"score_{float(m.score):.1f}_lt_{float(probation_score_threshold):.0f}",
-                )
-        except Exception:
-            # Fail-soft: score persisted even if the probation flip
-            # didn't take (e.g. older schema without probation columns).
-            pass
+        ):
+            d = max(1.0, min(365.0, float(probation_days)))
+            await conn.execute(
+                """
+                UPDATE copy_leader_scores
+                   SET on_probation     = TRUE,
+                       probation_until  = GREATEST(
+                           COALESCE(probation_until, NOW()),
+                           NOW() + ($3 || ' days')::INTERVAL
+                       ),
+                       probation_reason = $4,
+                       probation_set_at = NOW()
+                 WHERE chain = $1
+                   AND lower(wallet_address) = lower($2)
+                """,
+                m.chain, m.wallet_address, str(int(d)),
+                f"score_{float(m.score):.1f}_lt_{float(probation_score_threshold):.0f}",
+            )
 
 
 async def fetch_top_leaders(

@@ -66,7 +66,7 @@ async function loadPortfolioSummary() {
         if (result.success) {
             const data = result.data;
 
-            // Update summary stats
+            showBook(data.basis);
             updateElement('total-pnl', formatCurrency(data.total_pnl), data.total_pnl >= 0 ? 'pnl-positive' : 'pnl-negative');
             updateElement('total-trades', data.total_trades);
             updateElement('active-modules', data.active_modules);
@@ -123,7 +123,7 @@ async function loadModuleTabs() {
                     : (module.status === 'ENABLED + RUNNING'
                         ? ' <span style="opacity:0.9;font-size:0.7em;color:#10b981;">●</span>'
                         : '');
-                tab.innerHTML = (module.display_name || module.name) + statusBadge;
+                tab.innerHTML = (escHtml(module.display_name || module.name)) + statusBadge;
                 tab.onclick = () => switchModule(module.name);
                 tabsContainer.appendChild(tab);
             });
@@ -287,7 +287,7 @@ function updateEquityChart(data) {
                     beginAtZero: true,
                     ticks: {
                         callback: function(value) {
-                            return '$' + value.toFixed(2);
+                            return '' + formatCurrency(value, 2);
                         }
                     }
                 }
@@ -347,7 +347,7 @@ function updateDailyPnlChart(data) {
                     beginAtZero: true,
                     ticks: {
                         callback: function(value) {
-                            return '$' + value.toFixed(2);
+                            return '' + formatCurrency(value, 2);
                         }
                     }
                 }
@@ -378,13 +378,13 @@ function updateTradesTable(trades) {
 
         row.innerHTML = `
             <td>${formatDateTime(trade.timestamp)}</td>
-            <td>${formatTokenAddress(trade.token || '-')}</td>
-            <td><span class="badge">${trade.side || 'BUY'}</span></td>
-            <td>${formatCurrency(trade.entry_price || 0)}</td>
-            <td>${formatCurrency(trade.exit_price || 0)}</td>
+            <td>${escHtml(formatTokenAddress(trade.token || '-'))}</td>
+            <td><span class="badge">${escHtml(trade.side || 'BUY')}</span></td>
+            <td>${formatPrice(trade.entry_price || 0)}</td>
+            <td>${formatPrice(trade.exit_price || 0)}</td>
             <td>${formatCurrency(trade.size || 0)}</td>
             <td class="${pnlClass}">${formatCurrency(pnl)}</td>
-            <td>${duration}</td>
+            <td>${escHtml(duration)}</td>
         `;
 
         tbody.appendChild(row);
@@ -404,15 +404,6 @@ function updateElement(id, value, className = null) {
     }
 }
 
-function formatCurrency(value) {
-    if (value === null || value === undefined) return '$0.00';
-    const num = parseFloat(value);
-    if (isNaN(num)) return '$0.00';
-
-    const sign = num >= 0 ? '' : '';
-    return `${sign}$${Math.abs(num).toFixed(2)}`;
-}
-
 function formatDateTime(timestamp) {
     if (!timestamp) return '-';
     const date = new Date(timestamp);
@@ -428,38 +419,6 @@ function formatTokenAddress(address) {
     if (!address || address === '-') return '-';
     if (address.length <= 12) return address;
     return `${address.substring(0, 6)}...${address.substring(address.length - 4)}`;
-}
-
-function formatDuration(seconds) {
-    if (!seconds) return '-';
-
-    const hours = Math.floor(seconds / 3600);
-    const minutes = Math.floor((seconds % 3600) / 60);
-
-    if (hours > 0) {
-        return `${hours}h ${minutes}m`;
-    } else if (minutes > 0) {
-        return `${minutes}m`;
-    } else {
-        return `${seconds}s`;
-    }
-}
-
-function showNotification(message, type = 'info') {
-    // Simple notification (could be enhanced with a toast library)
-    console.log(`[${type.toUpperCase()}] ${message}`);
-
-    // Create notification element
-    const notification = document.createElement('div');
-    notification.className = `notification notification-${type}`;
-    notification.textContent = message;
-
-    document.body.appendChild(notification);
-
-    // Remove after 3 seconds
-    setTimeout(() => {
-        notification.remove();
-    }, 3000);
 }
 
 // Cleanup on page unload

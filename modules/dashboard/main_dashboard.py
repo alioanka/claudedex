@@ -16,6 +16,7 @@ This decouples the dashboard from the DEX module so that:
 """
 
 import asyncio
+import json
 import os
 import sys
 import signal
@@ -37,6 +38,9 @@ log_dir.mkdir(parents=True, exist_ok=True)
 
 from logging.handlers import RotatingFileHandler as _RotatingFileHandler
 
+from core.heartbeat import start_heartbeat
+from security.redaction import redact_secrets
+
 _main_handler = _RotatingFileHandler(
     log_dir / 'dashboard.log', maxBytes=10*1024*1024, backupCount=5
 )
@@ -52,17 +56,31 @@ _errors_handler.setLevel(logging.ERROR)
 _console_handler = logging.StreamHandler()
 _console_handler.setLevel(logging.INFO)
 
-_fmt = logging.Formatter(
-    '{"timestamp": "%(asctime)s", "level": "%(levelname)s", "logger": "%(name)s", "message": "%(message)s", "module": "%(module)s", "function": "%(funcName)s", "line": %(lineno)d}'
-)
+
+class _JsonFormatter(logging.Formatter):
+    """One valid JSON object per line. Building the object from a format
+    string let a quote or newline in a message break or forge log lines."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        entry = {
+            'timestamp': self.formatTime(record), 'level': record.levelname, 'logger': record.name,
+            'message': record.getMessage(), 'module': record.module,
+            'function': record.funcName, 'line': record.lineno,
+        }
+        if record.exc_info:
+            entry['exception'] = self.formatException(record.exc_info)
+        return redact_secrets(json.dumps(entry, ensure_ascii=False, default=str))
+
+
 for _h in (_main_handler, _errors_handler, _console_handler):
-    _h.setFormatter(_fmt)
+    _h.setFormatter(_JsonFormatter())
 
 logging.basicConfig(
     level=logging.INFO,
     handlers=[_main_handler, _errors_handler, _console_handler],
 )
 logger = logging.getLogger("Dashboard")
+
 
 
 class StandaloneDashboard:
@@ -82,15 +100,8 @@ class StandaloneDashboard:
         self.config_manager = None
         self.dashboard = None
         self.pool_engine = None
-
-        # Setup signal handlers
-        signal.signal(signal.SIGINT, self._signal_handler)
-        signal.signal(signal.SIGTERM, self._signal_handler)
-
-    def _signal_handler(self, signum, frame):
-        """Handle shutdown signals"""
-        logger.warning(f"Received signal {signum}, initiating shutdown...")
-        self.shutdown_event.set()
+        self.notifications = None
+        self.telegram = None
 
     async def initialize(self):
         """Initialize dashboard with minimal dependencies"""
@@ -128,8 +139,8 @@ class StandaloneDashboard:
             logger.info("Initializing config manager...")
             from config.config_manager import ConfigManager
             self.config_manager = ConfigManager()
-            await self.config_manager.initialize()
-            self.config_manager.set_db_pool(self.db_manager.pool)
+            await self.config_manager.initialize(secrets.encryption_key())
+            await self.config_manager.set_db_pool(self.db_manager.pool)
             logger.info("✅ Config manager initialized")
 
             # Try to initialize Pool Engine (for RPC management)
@@ -143,21 +154,14 @@ class StandaloneDashboard:
                 logger.warning(f"Pool Engine initialization failed (optional): {e}")
                 self.pool_engine = None
 
-            # Get configuration
-            config = {}
-            try:
-                config = self.config_manager.get_all_config()
-            except Exception as e:
-                logger.warning(f"Could not load full config: {e}")
-
             # Initialize dashboard with minimal dependencies
             logger.info("Initializing dashboard endpoints...")
             from monitoring.enhanced_dashboard import DashboardEndpoints
 
             self.dashboard = DashboardEndpoints(
                 host="0.0.0.0",
-                port=8080,
-                config=config,
+                port=int(os.getenv('DASHBOARD_PORT', '8080')),
+                config={},
                 trading_engine=None,  # Will show as "Module Offline"
                 portfolio_manager=None,
                 order_manager=None,
@@ -165,49 +169,72 @@ class StandaloneDashboard:
                 alerts_system=None,
                 config_manager=self.config_manager,
                 db_manager=self.db_manager,
-                analytics_engine=None,
                 pool_engine=self.pool_engine
             )
 
             logger.info("✅ Dashboard initialized")
-            logger.info("=" * 80)
-            logger.info("🖥️  Dashboard ready at http://0.0.0.0:8080")
-            logger.info("=" * 80)
-
             return True
 
         except Exception as e:
             logger.error(f"Failed to initialize dashboard: {e}", exc_info=True)
             return False
 
-    async def run(self):
-        """Run the dashboard"""
+    async def run(self) -> int:
+        """Serve until a signal arrives. Returns the process exit code, so the
+        orchestrator can tell a crash from a requested stop."""
+        server = None
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(sig, self.shutdown_event.set)
         try:
             if not await self.initialize():
-                logger.error("Failed to initialize, exiting...")
-                return
-
-            # Start dashboard
-            dashboard_task = asyncio.create_task(self.dashboard.start())
-
-            # Wait for shutdown signal
-            await self.shutdown_event.wait()
-
-            # Cancel dashboard task
-            dashboard_task.cancel()
-            try:
-                await dashboard_task
-            except asyncio.CancelledError:
-                pass
-
+                return 1
+            start_heartbeat()
+            server = asyncio.create_task(self.dashboard.start(), name='dashboard-server')
+            await self._start_messaging()
+            stopping = asyncio.create_task(self.shutdown_event.wait())
+            await asyncio.wait({server, stopping}, return_when=asyncio.FIRST_COMPLETED)
+            if not stopping.done():
+                stopping.cancel()
+                logger.error("Dashboard server stopped unexpectedly", exc_info=server.exception())
+                return 1
+            return 0
         except Exception as e:
             logger.error(f"Critical error in dashboard: {e}", exc_info=True)
+            return 1
         finally:
             await self.shutdown()
+            if server:
+                server.cancel()
+                await asyncio.gather(server, return_exceptions=True)
+
+    async def _start_messaging(self):
+        """Telegram digests and commands. Optional: the dashboard runs without."""
+        try:
+            from monitoring.notification_engine import get_engine
+            self.notifications = get_engine(db_pool=self.db_manager.pool)
+            await self.notifications.start_periodic_jobs()
+        except Exception as e:
+            logger.warning(f"Telegram digests not started: {type(e).__name__}")
+        try:
+            from monitoring.telegram_bot import get_telegram_controller
+            self.telegram = get_telegram_controller(self.db_manager.pool, module_name='dashboard')
+            if await self.telegram.initialize():
+                await self.telegram.start_polling()
+        except Exception as e:
+            logger.warning(f"Telegram commands not started: {type(e).__name__}")
 
     async def shutdown(self):
         """Graceful shutdown"""
         logger.info("🛑 Initiating dashboard shutdown...")
+
+        for stop in (self.telegram and self.telegram.stop_polling,
+                     self.notifications and self.notifications.stop_periodic_jobs):
+            if stop:
+                try:
+                    await stop()
+                except Exception as e:
+                    logger.warning(f"Error stopping Telegram: {type(e).__name__}")
 
         try:
             if self.dashboard:
@@ -226,22 +253,8 @@ class StandaloneDashboard:
         logger.info("✅ Dashboard shutdown complete")
 
 
-async def main():
-    """Main entry point"""
-    dashboard = StandaloneDashboard()
-
-    try:
-        await dashboard.run()
-    except KeyboardInterrupt:
-        logger.info("\n👋 Dashboard stopped by user")
-    except Exception as e:
-        logger.error(f"❌ Fatal error: {e}", exc_info=True)
-        sys.exit(1)
-
-
 if __name__ == "__main__":
-    if sys.version_info < (3, 9):
-        print("Python 3.9+ required")
-        sys.exit(1)
+    async def main() -> int:
+        return await StandaloneDashboard().run()
 
-    asyncio.run(main())
+    sys.exit(asyncio.run(main()))

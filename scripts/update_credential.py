@@ -50,7 +50,8 @@ async def list_credentials():
             return
 
     pool = await asyncpg.create_pool(
-        host=db_host, port=5432, database='tradingbot',
+        host=db_host, port=int(os.getenv('DB_PORT', '5432')),
+        database=os.getenv('DB_NAME', 'tradingbot'),
         user=db_user, password=db_pass
     )
 
@@ -133,7 +134,8 @@ async def update_credential(key_name: str, value: str):
             return False
 
     pool = await asyncpg.create_pool(
-        host=db_host, port=5432, database='tradingbot',
+        host=db_host, port=int(os.getenv('DB_PORT', '5432')),
+        database=os.getenv('DB_NAME', 'tradingbot'),
         user=db_user, password=db_pass
     )
 

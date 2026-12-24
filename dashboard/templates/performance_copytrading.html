@@ -3,145 +3,26 @@
 {% block title %}Copy Trading - Performance{% endblock %}
 
 {% block extra_head %}
-<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-date-fns"></script>
+<script src="/static/vendor/chartjs-adapter-date-fns.bundle.min.js?v=3.0.0"></script>
 <style>
-    .page-container {
-        padding: 20px;
-        max-width: 1600px;
-        margin: 0 auto;
-    }
-
-    .page-header {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        margin-bottom: 24px;
-        flex-wrap: wrap;
-        gap: 16px;
-    }
-
-    .page-title {
-        font-size: 1.75rem;
-        font-weight: 700;
-        color: var(--text-primary);
-        display: flex;
-        align-items: center;
-        gap: 12px;
-    }
-
-    .page-title i { color: #8b5cf6; }
-
-    .page-subtitle {
-        color: var(--text-secondary);
-        font-size: 0.9rem;
-        margin-top: 4px;
-    }
-
-    .header-actions {
-        display: flex;
-        gap: 10px;
-        flex-wrap: wrap;
-    }
-
-    .btn {
-        display: inline-flex;
-        align-items: center;
-        gap: 6px;
-        padding: 10px 18px;
-        border-radius: 8px;
-        font-size: 0.875rem;
-        font-weight: 500;
-        cursor: pointer;
-        border: none;
-        transition: all 0.2s;
-        text-decoration: none;
-    }
-
-    .btn-primary { background: linear-gradient(135deg, #8b5cf6, #6366f1); color: white; }
-    .btn-secondary { background: var(--metric-bg); color: var(--text-primary); border: 1px solid var(--border-color); }
-    .btn:hover { transform: translateY(-2px); box-shadow: 0 4px 12px rgba(0,0,0,0.15); }
-
     /* Hero Stats */
-    .hero-stats {
-        display: grid;
-        grid-template-columns: repeat(6, 1fr);
-        gap: 14px;
-        margin-bottom: 24px;
-    }
 
-    @media (max-width: 1200px) { .hero-stats { grid-template-columns: repeat(3, 1fr); } }
-    @media (max-width: 768px) { .hero-stats { grid-template-columns: repeat(2, 1fr); } }
-
-    .hero-stat {
-        background: var(--card-bg);
-        border: 1px solid var(--border-color);
-        border-radius: 12px;
-        padding: 18px;
-        position: relative;
-        overflow: hidden;
-    }
-
-    .hero-stat::before {
-        content: '';
-        position: absolute;
-        top: 0;
-        left: 0;
-        right: 0;
-        height: 3px;
-    }
-
-    .hero-stat.purple::before { background: linear-gradient(90deg, #8b5cf6, #a78bfa); }
-    .hero-stat.blue::before { background: linear-gradient(90deg, #3b82f6, #60a5fa); }
-    .hero-stat.green::before { background: linear-gradient(90deg, #10b981, #34d399); }
-    .hero-stat.red::before { background: linear-gradient(90deg, #ef4444, #f87171); }
-    .hero-stat.orange::before { background: linear-gradient(90deg, #f59e0b, #fbbf24); }
-    .hero-stat.cyan::before { background: linear-gradient(90deg, #06b6d4, #22d3ee); }
-
-    .hero-stat-icon {
-        width: 38px;
-        height: 38px;
-        border-radius: 10px;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        font-size: 1rem;
-        margin-bottom: 10px;
-    }
-
-    .hero-stat.purple .hero-stat-icon { background: rgba(139, 92, 246, 0.15); color: #8b5cf6; }
-    .hero-stat.blue .hero-stat-icon { background: rgba(59, 130, 246, 0.15); color: #3b82f6; }
-    .hero-stat.green .hero-stat-icon { background: rgba(16, 185, 129, 0.15); color: #10b981; }
-    .hero-stat.red .hero-stat-icon { background: rgba(239, 68, 68, 0.15); color: #ef4444; }
-    .hero-stat.orange .hero-stat-icon { background: rgba(245, 158, 11, 0.15); color: #f59e0b; }
-    .hero-stat.cyan .hero-stat-icon { background: rgba(6, 182, 212, 0.15); color: #06b6d4; }
-
-    .hero-stat-label {
-        font-size: 0.65rem;
-        color: var(--text-secondary);
-        text-transform: uppercase;
-        letter-spacing: 0.5px;
-        margin-bottom: 4px;
-    }
-
-    .hero-stat-value {
-        font-size: 1.4rem;
-        font-weight: 700;
-        color: var(--text-primary);
-    }
-
-    .hero-stat-value.positive { color: #10b981; }
-    .hero-stat-value.negative { color: #ef4444; }
+    .hero-stat.purple::before { background: var(--solid-primary); }
+    .hero-stat.blue::before { background: var(--solid-primary); }
+    .hero-stat.green::before { background: var(--solid-success); }
+    .hero-stat.red::before { background: var(--solid-danger); }
+    .hero-stat.orange::before { background: var(--accent-warning); }
+    .hero-stat.cyan::before { background: var(--accent-info); }
 
     /* Risk Metrics */
     .risk-metrics {
         display: grid;
-        grid-template-columns: repeat(4, 1fr);
+        grid-template-columns: repeat(4, minmax(0, 1fr));
         gap: 14px;
         margin-bottom: 24px;
     }
 
-    @media (max-width: 900px) { .risk-metrics { grid-template-columns: repeat(2, 1fr); } }
+    @media (max-width: 900px) { .risk-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 
     .risk-card {
         background: var(--card-bg);
@@ -173,35 +54,16 @@
     /* Charts */
     .chart-grid {
         display: grid;
-        grid-template-columns: repeat(2, 1fr);
+        grid-template-columns: repeat(2, minmax(0, 1fr));
         gap: 20px;
         margin-bottom: 24px;
     }
 
     @media (max-width: 1024px) { .chart-grid { grid-template-columns: 1fr; } }
 
-    .chart-card {
-        background: var(--card-bg);
-        border: 1px solid var(--border-color);
-        border-radius: 12px;
-        padding: 20px;
-    }
-
     .chart-card.full-width {
         grid-column: 1 / -1;
     }
-
-    .chart-title {
-        font-size: 1rem;
-        font-weight: 600;
-        color: var(--text-primary);
-        margin-bottom: 16px;
-        display: flex;
-        align-items: center;
-        gap: 8px;
-    }
-
-    .chart-title i { color: #8b5cf6; font-size: 0.9rem; }
 
     .chart-container {
         position: relative;
@@ -213,7 +75,7 @@
     /* Wallet Performance */
     .wallet-performance {
         display: grid;
-        grid-template-columns: repeat(2, 1fr);
+        grid-template-columns: repeat(2, minmax(0, 1fr));
         gap: 20px;
         margin-bottom: 24px;
     }
@@ -238,8 +100,8 @@
     }
 
     .wallet-list-title i { font-size: 0.9rem; }
-    .wallet-list-title.best i { color: #10b981; }
-    .wallet-list-title.worst i { color: #ef4444; }
+    .wallet-list-title.best i { color: var(--accent-success); }
+    .wallet-list-title.worst i { color: var(--accent-danger); }
 
     .wallet-item {
         display: flex;
@@ -270,15 +132,15 @@
         font-weight: 700;
     }
 
-    .wallet-rank.gold { background: rgba(245, 158, 11, 0.2); color: #f59e0b; }
-    .wallet-rank.silver { background: rgba(148, 163, 184, 0.2); color: #94a3b8; }
+    .wallet-rank.gold { background: rgba(245, 158, 11, 0.2); color: var(--accent-warning); }
+    .wallet-rank.silver { background: rgba(148, 163, 184, 0.2); color: var(--text-secondary); }
     .wallet-rank.bronze { background: rgba(180, 83, 9, 0.2); color: #b45309; }
     .wallet-rank.default { background: var(--border-color); color: var(--text-secondary); }
 
     .wallet-address-text {
         font-family: monospace;
         font-size: 0.85rem;
-        color: #8b5cf6;
+        color: var(--accent-primary);
     }
 
     .wallet-stats-mini {
@@ -296,45 +158,20 @@
         color: var(--text-primary);
     }
 
-    .wallet-stats-mini .value.positive { color: #10b981; }
-    .wallet-stats-mini .value.negative { color: #ef4444; }
+    .wallet-stats-mini .value.positive { color: var(--accent-success); }
+    .wallet-stats-mini .value.negative { color: var(--accent-danger); }
 
     /* Empty State */
-    .empty-state {
-        text-align: center;
-        padding: 60px 20px;
-        color: var(--text-secondary);
-    }
-
-    .empty-state i {
-        font-size: 3rem;
-        margin-bottom: 16px;
-        opacity: 0.4;
-    }
-
-    .empty-state h3 {
-        color: var(--text-primary);
-        margin-bottom: 8px;
-    }
-
-    .positive { color: #10b981; }
-    .negative { color: #ef4444; }
 
     [data-theme="dark"] {
-        --card-bg: #1f2937;
-        --border-color: #374151;
-        --text-primary: #f9fafb;
-        --text-secondary: #9ca3af;
-        --metric-bg: #111827;
+        --card-bg: var(--bg-secondary);
+        --border-color: var(--border-color);
+        --text-primary: var(--text-primary);
+        --text-secondary: var(--text-secondary);
+        --metric-bg: var(--bg-primary);
     }
 
-    [data-theme="light"] {
-        --card-bg: #ffffff;
-        --border-color: #e5e7eb;
-        --text-primary: #111827;
-        --text-secondary: #6b7280;
-        --metric-bg: #f3f4f6;
-    }
+
 </style>
 {% endblock %}
 
@@ -356,7 +193,7 @@
         </div>
     </div>
 
-    <div id="perfOverflowWarn" style="padding:8px 12px;font-size:0.85rem;color:#f59e0b;"></div>
+    <div id="perfOverflowWarn" style="padding:8px 12px;font-size:0.85rem;color:var(--accent-warning);"></div>
 
     <!-- Hero Stats -->
     <div class="hero-stats">
@@ -505,7 +342,7 @@ async function loadPerformance() {
                     ? `⚠ Showing the most recent ${PERF_TRADES_LIMIT} trades (cap). Older history is truncated; equity-curve / win-rate stats are bounded to this window.`
                     : '';
             }
-            processPerformance(tradesData.trades);
+            processPerformance(oneBook(tradesData.trades, loadPerformance));
         }
 
         if (walletsData.success && walletsData.wallets) {
@@ -547,9 +384,9 @@ function processPerformance(trades) {
 
     // Update hero stats (Wave-5: show realized + live unrealized)
     const pnlEl = document.getElementById('stat-pnl');
-    let pnlText = (totalPnl >= 0 ? '+' : '') + '$' + Math.abs(totalPnl).toFixed(2);
+    let pnlText = fmtUsd(totalPnl, 2, true);
     if (unrealizedPnl !== 0 && realizedPnl !== 0) {
-        pnlText += ` (R: ${realizedPnl >= 0 ? '+' : ''}$${Math.abs(realizedPnl).toFixed(2)} + Live: ${unrealizedPnl >= 0 ? '+' : ''}$${Math.abs(unrealizedPnl).toFixed(2)})`;
+        pnlText += ` (R: ${realizedPnl >= 0 ? '+' : ''}${formatCurrency(realizedPnl, 2)} + Live: ${unrealizedPnl >= 0 ? '+' : ''}${formatCurrency(unrealizedPnl, 2)})`;
     } else if (unrealizedPnl !== 0) {
         pnlText += ' (live)';
     } else if (realizedPnl !== 0) {
@@ -563,16 +400,16 @@ function processPerformance(trades) {
 
     document.getElementById('stat-trades').textContent = trades.length;
     document.getElementById('stat-winrate').textContent = winRate.toFixed(1) + '%';
-    document.getElementById('stat-best').textContent = '+$' + bestTrade.toFixed(2);
-    document.getElementById('stat-worst').textContent = '-$' + Math.abs(worstTrade).toFixed(2);
+    document.getElementById('stat-best').textContent = '+' + formatCurrency(bestTrade, 2);
+    document.getElementById('stat-worst').textContent = formatCurrency(worstTrade, 2);
 
     const avgEl = document.getElementById('stat-avg');
-    avgEl.textContent = (avgTrade >= 0 ? '+' : '') + '$' + Math.abs(avgTrade).toFixed(2);
+    avgEl.textContent = fmtUsd(avgTrade, 2, true);
     avgEl.className = 'hero-stat-value ' + (avgTrade >= 0 ? 'positive' : 'negative');
 
     // Update risk metrics
     document.getElementById('metric-pf').textContent = profitFactor > 100 ? '>100' : profitFactor.toFixed(2);
-    document.getElementById('metric-avgwin').textContent = '+$' + avgWin.toFixed(2);
+    document.getElementById('metric-avgwin').textContent = '+' + formatCurrency(avgWin, 2);
     document.getElementById('metric-avgloss').textContent = '-$' + avgLoss.toFixed(2);
     document.getElementById('metric-rr').textContent = riskReward > 100 ? '>100' : riskReward.toFixed(2);
 
@@ -622,7 +459,7 @@ function createEquityChart(trades) {
             plugins: { legend: { display: false } },
             scales: {
                 x: { type: 'time', time: { unit: 'day' }, grid: { display: false }, ticks: { color: '#94a3b8' } },
-                y: { grid: { color: 'rgba(148,163,184,0.1)' }, ticks: { color: '#94a3b8', callback: v => '$' + v } }
+                y: { grid: { color: 'rgba(148,163,184,0.1)' }, ticks: { color: '#94a3b8', callback: v => formatCurrency(v, Math.abs(v) < 10 ? 2 : 0) } }
             }
         }
     });
@@ -664,7 +501,7 @@ function createDailyPnlChart(trades) {
             plugins: { legend: { display: false } },
             scales: {
                 x: { grid: { display: false }, ticks: { color: '#94a3b8', maxTicksLimit: 10 } },
-                y: { grid: { color: 'rgba(148,163,184,0.1)' }, ticks: { color: '#94a3b8', callback: v => '$' + v } }
+                y: { grid: { color: 'rgba(148,163,184,0.1)' }, ticks: { color: '#94a3b8', callback: v => formatCurrency(v, Math.abs(v) < 10 ? 2 : 0) } }
             }
         }
     });
@@ -709,7 +546,7 @@ function createPnlDistChart(trades) {
 
     for (let i = 0; i < bucketCount; i++) {
         const start = min + i * bucketSize;
-        labels.push('$' + start.toFixed(0));
+        labels.push(formatCurrency(start, 0));
     }
 
     pnls.forEach(p => {
@@ -769,7 +606,7 @@ function createTimeDistChart(trades) {
             labels: labels,
             datasets: [{
                 data: hourCounts,
-                backgroundColor: '#8b5cf6',
+                backgroundColor: '#5b9bff',
                 borderRadius: 2
             }]
         },
@@ -817,7 +654,7 @@ function createChainCharts(trades) {
             plugins: { legend: { display: false } },
             scales: {
                 x: { grid: { display: false }, ticks: { color: '#94a3b8' } },
-                y: { grid: { color: 'rgba(148,163,184,0.1)' }, ticks: { color: '#94a3b8', callback: v => '$' + v } }
+                y: { grid: { color: 'rgba(148,163,184,0.1)' }, ticks: { color: '#94a3b8', callback: v => formatCurrency(v, Math.abs(v) < 10 ? 2 : 0) } }
             }
         }
     });
@@ -841,7 +678,7 @@ function createChainCharts(trades) {
             cutout: '60%',
             plugins: {
                 legend: { position: 'bottom', labels: { color: '#94a3b8', padding: 12 } },
-                tooltip: { callbacks: { label: ctx => '$' + ctx.raw.toFixed(2) } }
+                tooltip: { callbacks: { label: ctx => formatCurrency(ctx.raw, 2) } }
             }
         }
     });
@@ -877,12 +714,12 @@ function renderWalletList(containerId, wallets, isBest) {
             <div class="wallet-item">
                 <div class="wallet-info">
                     <div class="wallet-rank ${rankClass}">${i + 1}</div>
-                    <span class="wallet-address-text">${w.short_address || (w.address ? w.address.substring(0, 8) + '...' + w.address.slice(-6) : 'Unknown')}</span>
+                    <span class="wallet-address-text">${escHtml(w.short_address || (w.address ? w.address.substring(0, 8) + '...' + w.address.slice(-6) : 'Unknown'))}</span>
                 </div>
                 <div class="wallet-stats-mini">
-                    <span>Trades: <span class="value">${trades}</span></span>
+                    <span>Trades: <span class="value">${escHtml(trades)}</span></span>
                     <span>Win: <span class="value">${winRate}%</span></span>
-                    <span>P&L: <span class="value ${pnlClass}">${pnl >= 0 ? '+' : ''}$${Math.abs(pnl).toFixed(2)}</span></span>
+                    <span>P&L: <span class="value ${pnlClass}">${pnl >= 0 ? '+' : ''}${formatCurrency(pnl, 2)}</span></span>
                 </div>
             </div>
         `;

@@ -30,14 +30,11 @@ Usage:
 """
 
 import os
-import sys
 import logging
 import hashlib
 import asyncio
 from typing import Dict, Any, Optional, List
-from datetime import datetime
 from pathlib import Path
-from functools import lru_cache
 import threading
 
 # Conditional imports for when database isn't available yet
@@ -88,6 +85,7 @@ class SecureSecretsManager:
     def __init__(self):
         self._cache: Dict[str, str] = {}
         self._db_pool = None
+        self._db_pool_id: Optional[int] = None   # id() of the last accepted pool object
         self._fernet: Optional[Fernet] = None
         self._initialized = False
         self._initialization_lock = threading.Lock()
@@ -120,24 +118,43 @@ class SecureSecretsManager:
 
         Returns:
             bool: True if initialization successful
+
+        Idempotency rules (prevents churn when multiple modules call this):
+        - Already initialized with no pool and no pool supplied → no-op.
+        - Already initialized with the SAME pool object → no-op (identity check
+          via id() prevents repeated cache-clearing on every module startup).
+        - Different (new) pool object supplied → upgrade from bootstrap mode;
+          clear stale env-sourced cache entries so DB values take precedence.
+        - Already has DB pool and called with no pool → no-op (don't downgrade).
         """
         with self._initialization_lock:
-            # Clear cache on re-initialization to remove stale encrypted values
-            if db_pool and self._initialized:
-                logger.info("Re-initializing secrets manager with database - clearing cache")
+            new_pool_id = id(db_pool) if db_pool is not None else None
+
+            # Fast-path: nothing changed
+            if self._initialized:
+                if db_pool is None:
+                    # No upgrade requested; already initialized
+                    return True
+                if new_pool_id == self._db_pool_id:
+                    # Same pool object — no work to do
+                    logger.debug("Secrets manager already initialized with this pool (no-op)")
+                    return True
+                # A genuinely different pool was supplied (e.g. reconnect after crash).
+                # Clear stale cache so DB-backed values are re-fetched.
+                logger.info(
+                    "Secrets manager pool upgraded — clearing cache to pick up DB values"
+                )
                 self._cache.clear()
                 self._source_map.clear()
 
-            if self._initialized and not db_pool:
-                return True
-
             try:
-                # Step 1: Initialize encryption
+                # Step 1: Initialize encryption (idempotent internally)
                 self._init_encryption()
 
                 # Step 2: Set up database connection if provided
                 if db_pool:
                     self._db_pool = db_pool
+                    self._db_pool_id = new_pool_id
                     self._bootstrap_mode = False
                     logger.info("Secrets manager initialized with database backend")
                 else:
@@ -204,12 +221,22 @@ class SecureSecretsManager:
         if key:
             try:
                 self._fernet = Fernet(key)
+                self._encryption_key = key.decode()
                 logger.debug(f"Encryption initialized from {key_source}")
             except Exception as e:
                 logger.error(f"Invalid encryption key from {key_source}: {e}")
                 self._fernet = None
         else:
             logger.warning("No encryption key found - encrypted credentials unavailable")
+
+    def encryption_key(self) -> Optional[str]:
+        """The Fernet key in use, for the other encrypting components."""
+        return self._encryption_key if self.encryption_available() else None
+
+    def encryption_available(self) -> bool:
+        if self._fernet is None:
+            self._init_encryption()
+        return self._fernet is not None
 
     def get(self, key: str, default: str = None, log_access: bool = True) -> Optional[str]:
         """
@@ -251,7 +278,9 @@ class SecureSecretsManager:
             source = 'docker'
 
         # Priority 2: Database (if available)
+        db_skipped = False
         if value is None and self._db_pool and not self._bootstrap_mode:
+            db_skipped = self._in_event_loop()
             value = self._get_from_database_sync(key)
             if value:
                 source = 'database'
@@ -294,8 +323,10 @@ class SecureSecretsManager:
                 logger.warning(f"Cannot decrypt {key} - encryption key not loaded (final check)")
                 return default
 
-        # Cache the result (only if not encrypted)
-        if value is not None and not (value and value.startswith('gAAAAAB')):
+        # A default, or an environment value read while the database could not
+        # be asked, must not hide the stored credential from later lookups.
+        definitive = source in ('docker', 'database') or (source == 'env' and not db_skipped)
+        if value is not None and definitive:
             self._cache[key] = value
             self._source_map[key] = source
 
@@ -307,6 +338,14 @@ class SecureSecretsManager:
                 logger.debug(f"Credential accessed: {key}={self._mask_value(value)} (source: {source})")
 
         return value
+
+    @staticmethod
+    def _in_event_loop() -> bool:
+        try:
+            asyncio.get_running_loop()
+            return True
+        except RuntimeError:
+            return False
 
     def _get_from_docker_secret(self, key: str) -> Optional[str]:
         """Get credential from Docker secret"""
@@ -445,15 +484,14 @@ class SecureSecretsManager:
                         logger.debug(f"Decrypted {key} from environment variable (async)")
                     except Exception as e:
                         logger.warning(f"Failed to decrypt {key} from env: {e}")
-                        value = default
                 elif env_value.startswith('gAAAAAB'):
                     # Encrypted but no fernet available
                     logger.warning(f"Cannot decrypt {key} - encryption key not loaded (async)")
-                    value = default
                 else:
                     value = env_value
-            else:
-                value = default
+
+        if value is None:
+            return default  # never cached: the credential may be stored later
 
         # Final safety check - never return encrypted values
         # If value looks encrypted (starts with 'gAAAAAB'), try to decrypt it
@@ -469,9 +507,7 @@ class SecureSecretsManager:
                 logger.warning(f"Cannot decrypt {key} - encryption key not loaded (final check)")
                 return default
 
-        # Cache (only if not encrypted)
-        if value is not None and not (value and value.startswith('gAAAAAB')):
-            self._cache[key] = value
+        self._cache[key] = value
 
         return value
 
@@ -518,15 +554,19 @@ class SecureSecretsManager:
                         category = $4,
                         is_sensitive = $5,
                         is_encrypted = $6,
+                        is_active = TRUE,
                         updated_at = NOW()
                 """, key, encrypted_value, value_hash, category, is_sensitive, is_sensitive)
 
                 # Log the access
+                # $1 must be cast explicitly: it is used both as an inserted
+                # value (text) and in the WHERE against key_name (varchar) —
+                # asyncpg otherwise fails with "inconsistent types deduced".
                 await conn.execute("""
                     INSERT INTO credential_access_log
                     (credential_id, key_name, access_type, accessed_by, success)
-                    SELECT id, $1, 'write', 'secrets_manager', TRUE
-                    FROM secure_credentials WHERE key_name = $1
+                    SELECT id, $1::varchar, 'write', 'secrets_manager', TRUE
+                    FROM secure_credentials WHERE key_name = $1::varchar
                 """, key)
 
             # Update cache

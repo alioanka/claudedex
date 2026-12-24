@@ -4,10 +4,11 @@ Comprehensive performance analytics and structured logging system
 """
 
 import asyncio
+import copy
 import logging
 import json
-from typing import Dict, List, Optional, Any, Tuple
-from dataclasses import dataclass, field, asdict
+from typing import Dict, List, Optional, Any
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, date
 from decimal import Decimal
 from enum import Enum
@@ -15,7 +16,6 @@ import statistics
 import numpy as np
 from collections import defaultdict, deque
 import sqlite3
-import pandas as pd
 from pathlib import Path
 import sys
 import traceback
@@ -1064,6 +1064,8 @@ class ColoredFormatter(logging.Formatter):
     RESET = '\033[0m'
     
     def format(self, record):
+        # The other handlers format the same record: colour a copy.
+        record = copy.copy(record)
         log_color = self.COLORS.get(record.levelname, '')
         record.levelname = f"{log_color}{record.levelname}{self.RESET}"
         return super().format(record)

@@ -5,13 +5,11 @@ Pure-function tests — no DB. Each test pins one decision path.
 
 from __future__ import annotations
 
-import pytest
 
 from modules.portfolio_allocator.core.allocator import (
     AllocationInput,
     DEFAULT_MODULE_CEILING_PCT,
     DEFAULT_MODULE_FLOOR_PCT,
-    DEFAULT_RESERVE_PCT,
     allocate,
 )
 

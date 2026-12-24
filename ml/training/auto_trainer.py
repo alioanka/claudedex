@@ -19,9 +19,9 @@ import asyncio
 import os
 import sys
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Optional, Tuple
 import json
 
 import numpy as np
@@ -100,143 +100,77 @@ class AutoMLTrainer:
         """Initialize database connection"""
         try:
             import asyncpg
+            from core.db_maintenance import db_connect_kwargs
 
-            db_url = os.getenv('DATABASE_URL') or os.getenv('DB_URL')
-            if db_url:
-                self.db_pool = await asyncpg.create_pool(db_url, min_size=1, max_size=5)
-                logger.info("Database connection established for training")
-            else:
-                logger.warning("No DATABASE_URL found, will use synthetic data")
-
+            self.db_pool = await asyncpg.create_pool(**db_connect_kwargs(), min_size=1, max_size=5)
+            logger.info("Database connection established for training")
         except Exception as e:
             logger.error(f"Failed to connect to database: {e}")
 
     async def fetch_training_data(self) -> pd.DataFrame:
-        """Fetch historical trade data for training"""
-        if not self.db_pool:
-            logger.warning("No database connection, generating synthetic data")
-            return self._generate_synthetic_data()
+        """Closed trades with the market data recorded at entry.
 
+        Empty when there are none: a model is never fitted on made-up samples.
+        """
+        if not self.db_pool:
+            logger.warning("No database connection, no training data")
+            return pd.DataFrame()
+
+        cutoff = datetime.now(timezone.utc) - timedelta(days=self.training_lookback_days)
         try:
             async with self.db_pool.acquire() as conn:
-                # Fetch closed trades with their features
-                cutoff_date = datetime.utcnow() - timedelta(days=self.training_lookback_days)
-
                 rows = await conn.fetch("""
-                    SELECT
-                        t.trade_id,
-                        t.symbol,
-                        t.chain,
-                        t.entry_price,
-                        t.exit_price,
-                        t.profit_loss,
-                        t.side,
-                        t.strategy,
-                        t.timestamp as entry_time,
-                        t.exit_timestamp as exit_time,
-                        t.metadata
-                    FROM trades t
-                    WHERE t.status = 'closed'
-                    AND t.timestamp >= $1
-                    ORDER BY t.timestamp DESC
+                    SELECT trade_id, token_address, chain, entry_price, exit_price,
+                           profit_loss, side, strategy, entry_timestamp, exit_timestamp, metadata
+                    FROM trades
+                    WHERE status = 'closed'
+                      AND exit_timestamp >= $1
+                      AND profit_loss IS NOT NULL
+                      AND COALESCE(metadata->>'excluded', 'false') <> 'true'
+                    ORDER BY exit_timestamp DESC
                     LIMIT 10000
-                """, cutoff_date)
-
-                if not rows:
-                    logger.warning("No historical trades found, generating synthetic data")
-                    return self._generate_synthetic_data()
-
-                # Convert to DataFrame
-                data = []
-                for row in rows:
-                    trade = dict(row)
-
-                    # Parse metadata for additional features
-                    metadata = {}
-                    if trade.get('metadata'):
-                        try:
-                            if isinstance(trade['metadata'], str):
-                                metadata = json.loads(trade['metadata'])
-                            else:
-                                metadata = trade['metadata']
-                        except:
-                            pass
-
-                    data.append({
-                        'trade_id': trade['trade_id'],
-                        'symbol': trade['symbol'],
-                        'chain': trade['chain'],
-                        'entry_price': float(trade['entry_price'] or 0),
-                        'exit_price': float(trade['exit_price'] or 0),
-                        'pnl': float(trade['profit_loss'] or 0),
-                        'is_win': float(trade['profit_loss'] or 0) > 0,
-                        'side': trade['side'],
-                        'strategy': trade['strategy'],
-                        'entry_time': trade['entry_time'],
-                        'exit_time': trade['exit_time'],
-                        # Features from metadata
-                        'pump_probability': metadata.get('pump_probability', 0.5),
-                        'volume_24h': metadata.get('volume_24h', 0),
-                        'liquidity': metadata.get('liquidity', 0),
-                        'price_change_24h': metadata.get('price_change_24h', 0),
-                        'holder_count': metadata.get('holder_count', 0),
-                        'volatility': metadata.get('volatility', 0)
-                    })
-
-                df = pd.DataFrame(data)
-                logger.info(f"Fetched {len(df)} trades for training")
-                return df
-
+                """, cutoff)
         except Exception as e:
             logger.error(f"Error fetching training data: {e}")
-            return self._generate_synthetic_data()
+            return pd.DataFrame()
 
-    def _generate_synthetic_data(self, n_samples: int = 500) -> pd.DataFrame:
-        """Generate BALANCED synthetic training data when real data is insufficient"""
-        logger.info(f"Generating {n_samples} synthetic training samples (50% balanced)")
-
-        np.random.seed(42)
-
-        # Generate balanced classes - 50% wins, 50% losses
-        half = n_samples // 2
-
-        # Generate WINNING trades with favorable characteristics
-        wins_data = {
-            'pump_probability': np.random.beta(5, 2, half),  # Higher pump prob for wins
-            'volume_24h': np.random.exponential(200000, half),  # Higher volume
-            'liquidity': np.random.exponential(100000, half),  # Higher liquidity
-            'price_change_24h': np.random.normal(10, 15, half),  # Positive price change
-            'holder_count': np.random.exponential(2000, half).astype(int),
-            'volatility': np.abs(np.random.normal(0.08, 0.03, half)),  # Lower volatility
-            'is_win': np.ones(half, dtype=int),
-            'pnl': np.abs(np.random.normal(15, 8, half))
-        }
-
-        # Generate LOSING trades with unfavorable characteristics
-        losses_data = {
-            'pump_probability': np.random.beta(2, 5, half),  # Lower pump prob for losses
-            'volume_24h': np.random.exponential(50000, half),  # Lower volume
-            'liquidity': np.random.exponential(20000, half),  # Lower liquidity
-            'price_change_24h': np.random.normal(-5, 20, half),  # Negative/neutral price change
-            'holder_count': np.random.exponential(500, half).astype(int),
-            'volatility': np.abs(np.random.normal(0.15, 0.08, half)),  # Higher volatility
-            'is_win': np.zeros(half, dtype=int),
-            'pnl': -np.abs(np.random.normal(10, 5, half))
-        }
-
-        # Combine and shuffle
-        wins_df = pd.DataFrame(wins_data)
-        losses_df = pd.DataFrame(losses_data)
-        df = pd.concat([wins_df, losses_df], ignore_index=True).sample(frac=1, random_state=42).reset_index(drop=True)
-
-        # Add trade IDs and metadata
-        df['trade_id'] = [f'synthetic_{i}' for i in range(len(df))]
-        df['symbol'] = [f'TOKEN{i % 100}' for i in range(len(df))]
-        df['chain'] = np.random.choice(['ETHEREUM', 'BSC', 'BASE', 'SOLANA'], len(df))
-        df['entry_price'] = np.random.uniform(0.0001, 100, len(df))
-
-        logger.info(f"Synthetic data: {df['is_win'].sum()} wins, {(df['is_win'] == 0).sum()} losses")
-        return df
+        data = []
+        for row in rows:
+            metadata = row['metadata'] or {}
+            if isinstance(metadata, str):
+                try:
+                    metadata = json.loads(metadata)
+                except ValueError:
+                    continue
+            if not isinstance(metadata, dict):
+                continue
+            pair = {**metadata, **(metadata.get('pair') or {})}
+            liquidity = pair.get('liquidity_usd') or pair.get('liquidity')
+            if not liquidity or pair.get('volume_24h') is None:
+                continue  # nothing was recorded that a model could learn from
+            data.append({
+                'trade_id': row['trade_id'],
+                'token_address': row['token_address'],
+                'chain': row['chain'],
+                'entry_price': float(row['entry_price'] or 0),
+                'exit_price': float(row['exit_price'] or 0),
+                'pnl': float(row['profit_loss']),
+                'is_win': float(row['profit_loss']) > 0,
+                'side': row['side'],
+                'strategy': row['strategy'],
+                'entry_time': row['entry_timestamp'],
+                'exit_time': row['exit_timestamp'],
+                'pump_probability': (metadata.get('ml') or {}).get('pump_probability')
+                                    or metadata.get('pump_probability') or 0,
+                'volume_24h': pair['volume_24h'],
+                'liquidity': liquidity,
+                'price_change_24h': pair.get('price_change_24h') or 0,
+                'holder_count': pair.get('holder_count')
+                                or (metadata.get('risk_score') or {}).get('unique_holders') or 0,
+                'volatility': pair.get('volatility') or 0,
+            })
+        logger.info(f"Fetched {len(data)} usable trades of {len(rows)} for training")
+        return pd.DataFrame(data)
 
     def prepare_features(self, df: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray]:
         """Prepare features and labels for training"""
@@ -280,8 +214,11 @@ class AutoMLTrainer:
         df = await self.fetch_training_data()
 
         if len(df) < self.min_trades_for_training:
-            logger.warning(f"Insufficient data: {len(df)} trades (need {self.min_trades_for_training})")
-            # Still train on synthetic data for testing
+            logger.warning(f"Not trained: {len(df)} trades (need {self.min_trades_for_training})")
+            return {}
+        if df['is_win'].value_counts().reindex([True, False], fill_value=0).min() < 2:
+            logger.warning("Not trained: the trades are all wins or all losses")
+            return {}
 
         # Prepare features
         X, y = self.prepare_features(df)
@@ -637,6 +574,9 @@ async def main():
     try:
         await trainer.initialize()
         results = await trainer.train_models()
+        if not results:
+            print("Not trained: not enough closed trades with recorded entry data.")
+            return
 
         print("\n" + "="*60)
         print("TRAINING COMPLETE")

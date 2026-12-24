@@ -25,10 +25,8 @@ Usage:
 """
 
 import os
-import asyncio
 import logging
-from typing import Optional, List, Dict, Any
-from functools import lru_cache
+from typing import Optional, List, Dict
 
 logger = logging.getLogger(__name__)
 
@@ -49,12 +47,14 @@ class RPCProvider:
     # =========================================================================
 
     @classmethod
-    async def get_rpc(cls, provider_type: str) -> Optional[str]:
+    async def get_rpc(cls, provider_type: str, priority: Optional[str] = None) -> Optional[str]:
         """
         Get an RPC URL asynchronously
 
         Args:
             provider_type: Type of provider (e.g., 'ETHEREUM_RPC', 'SOLANA_RPC')
+            priority: 'execution' for broadcasts: skips the scan queue and
+                avoids endpoints that are cooling down
 
         Returns:
             str: RPC URL or None if not available
@@ -65,7 +65,7 @@ class RPCProvider:
         """
         pool = await cls._get_pool()
         if pool and pool.initialized:
-            url = await pool.get_endpoint(provider_type)
+            url = await pool.get_endpoint(provider_type, priority=priority)
             if url:
                 return url
 
@@ -187,7 +187,8 @@ class RPCProvider:
             provider = cls._pool_engine.providers.get(provider_type)
             if provider:
                 available = provider.get_available_endpoints()
-                return [e.get_effective_url() for e in available[:max_count]]
+                if available:
+                    return [e.get_effective_url() for e in available[:max_count]]
 
         # Fallback to .env
         multi = cls._get_env_multi_fallback(provider_type)
@@ -197,18 +198,112 @@ class RPCProvider:
         fallback = cls._get_env_fallback(provider_type)
         return [fallback] if fallback else []
 
+    # Env-fallback rotation cursors for get_api_sync (Wave-F5 multi-key).
+    _sync_key_cursors: Dict[str, int] = {}
+
     @classmethod
     def get_api_sync(cls, provider_type: str) -> Optional[str]:
         """
-        Get an API key/URL synchronously
+        Get an API key/URL synchronously — ROTATES across configured keys.
 
-        Args:
-            provider_type: Type of provider
-
-        Returns:
-            str: API key or URL
+        Wave-F5: previously always returned the single base env var, pinning
+        one account for the process lifetime. Now: if the pool engine is
+        initialized, rotate through its healthy endpoints (returns the
+        endpoint's api_key when set, else its URL); otherwise round-robin
+        through numbered env vars (KEY, KEY_2 .. KEY_9). Single-key setups
+        behave exactly as before.
         """
+        # 1) Pool engine (health/rate-limit aware rotation)
+        if cls._pool_engine and cls._pool_engine.initialized:
+            try:
+                provider = cls._pool_engine.providers.get(provider_type)
+                if provider:
+                    endpoint = provider.get_next_endpoint()
+                    if endpoint:
+                        return endpoint.api_key or endpoint.get_effective_url()
+            except Exception as e:
+                logger.debug(f"get_api_sync pool lookup failed: {e}")
+
+        # 2) Numbered env rotation
+        keys = cls._get_env_api_keys(provider_type)
+        if keys:
+            cursor = cls._sync_key_cursors.get(provider_type, 0)
+            cls._sync_key_cursors[provider_type] = (cursor + 1) % len(keys)
+            return keys[cursor % len(keys)]
+
         return cls._get_env_api_fallback(provider_type)
+
+    # =========================================================================
+    # Rotated API keys (Wave-F5 multi-key)
+    # =========================================================================
+
+    @classmethod
+    async def get_api_key(cls, provider_type: str):
+        """CURRENT rotated healthy API key.
+
+        Returns (api_key, endpoint_id) or None. Report the outcome with
+        report_key_success / report_key_rate_limit / report_key_failure so a
+        429 cools this key and the next call hands back a sibling account.
+        endpoint_id -1 == env fallback (reports are no-ops).
+        """
+        pool = await cls._get_pool()
+        if pool:
+            try:
+                result = await pool.get_api_key(provider_type)
+                if result:
+                    return result
+            except Exception as e:
+                logger.debug(f"get_api_key({provider_type}) pool lookup failed: {e}")
+        key = cls.get_api_sync(provider_type)
+        return (key, -1) if key else None
+
+    @classmethod
+    async def report_key_success(cls, ref, latency_ms: int = None) -> None:
+        pool = await cls._get_pool()
+        if pool and pool.initialized:
+            await pool.report_key_success(ref, latency_ms)
+
+    @classmethod
+    async def report_key_rate_limit(cls, ref, duration_seconds: int = None) -> None:
+        pool = await cls._get_pool()
+        if pool and pool.initialized:
+            await pool.report_key_rate_limit(ref, duration_seconds)
+
+    @classmethod
+    async def report_key_failure(cls, ref, error_type: str = None,
+                                 error_message: str = None) -> None:
+        pool = await cls._get_pool()
+        if pool and pool.initialized:
+            await pool.report_key_failure(ref, error_type, error_message)
+
+    # =========================================================================
+    # Wave-F7 — Governor passthroughs (pacing + attribution)
+    # =========================================================================
+
+    @classmethod
+    async def acquire_rate_limit(cls, provider_type: str, tokens: float = 1.0,
+                                 module: str = None, priority: str = None,
+                                 method: str = None) -> None:
+        """Pace an outbound request through the per-(module, provider)
+        governor (AIMD backoff, spam clamp, execution priority). Fail-soft:
+        pool unavailable == no pacing, never raises."""
+        pool = await cls._get_pool()
+        if pool:
+            try:
+                await pool.acquire_rate_limit(
+                    provider_type, tokens, module=module,
+                    priority=priority, method=method,
+                )
+            except Exception as e:
+                logger.debug(f"acquire_rate_limit({provider_type}) no-op: {e}")
+
+    @classmethod
+    async def coalesce(cls, key: str, factory, ttl: float = None):
+        """Share one in-flight result among identical concurrent idempotent
+        reads (governor dedup map). Falls back to calling factory directly."""
+        pool = await cls._get_pool()
+        # An error from the factory is the caller's, not a reason to call again.
+        return await (pool.coalesce(key, factory, ttl) if pool else factory())
 
     # =========================================================================
     # Reporting Methods
@@ -232,7 +327,10 @@ class RPCProvider:
         pool = await cls._get_pool()
         if pool and pool.initialized:
             await pool.report_rate_limit(provider_type, url, duration_seconds)
-            logger.warning(f"Rate limit reported for {provider_type}: {url[:50]}...")
+            # pool.report_rate_limit already logs a THROTTLED warning; this
+            # per-call line fired once per outbound request under a burst and
+            # flooded the logs. Demoted to debug to avoid the duplicate storm.
+            logger.debug(f"Rate limit reported for {provider_type}: {url[:50]}...")
 
     @classmethod
     async def report_success(
@@ -345,7 +443,6 @@ class RPCProvider:
         cls._initialized = True
 
     @staticmethod
-    @lru_cache(maxsize=32)
     def _get_env_fallback(provider_type: str) -> Optional[str]:
         """Get RPC URL fallback from environment variables"""
         env_mappings = {
@@ -398,19 +495,34 @@ class RPCProvider:
                 return [url for url in urls if url and url not in ('null', 'None', '')]
         return []
 
-    @staticmethod
-    @lru_cache(maxsize=16)
-    def _get_env_api_fallback(provider_type: str) -> Optional[str]:
-        """Get API key/URL fallback from environment variables"""
-        env_mappings = {
-            'GOPLUS_API': 'GOPLUS_API_KEY',
-            '1INCH_API': '1INCH_API_KEY',
-            'HELIUS_API': 'HELIUS_API_KEY',
-            'ETHERSCAN_API': 'ETHERSCAN_API_KEY',
-            'JUPITER_API': 'JUPITER_API_URL',
-        }
+    _API_ENV_MAPPINGS = {
+        'GOPLUS_API': 'GOPLUS_API_KEY',
+        '1INCH_API': '1INCH_API_KEY',
+        'HELIUS_API': 'HELIUS_API_KEY',
+        'ETHERSCAN_API': 'ETHERSCAN_API_KEY',
+        'JUPITER_API': 'JUPITER_API_URL',
+        'BIRDEYE_API': 'BIRDEYE_API_KEY',
+    }
 
-        env_var = env_mappings.get(provider_type)
+    @classmethod
+    def _get_env_api_keys(cls, provider_type: str) -> List[str]:
+        """All numbered env values (VAR, VAR_2 .. VAR_9) for a provider."""
+        env_var = cls._API_ENV_MAPPINGS.get(provider_type)
+        if not env_var:
+            return []
+        try:
+            from config.pool_engine import _numbered_env_values
+            return [v for _, v in _numbered_env_values(env_var)]
+        except Exception:
+            value = os.getenv(env_var)
+            if value and value not in ('null', 'None', ''):
+                return [value.strip()]
+            return []
+
+    @classmethod
+    def _get_env_api_fallback(cls, provider_type: str) -> Optional[str]:
+        """Get API key/URL fallback from environment variables"""
+        env_var = cls._API_ENV_MAPPINGS.get(provider_type)
         if env_var:
             value = os.getenv(env_var)
             if value and value not in ('null', 'None', ''):
@@ -426,3 +538,17 @@ get_rpc_sync = RPCProvider.get_rpc_sync
 report_rate_limit = RPCProvider.report_rate_limit
 report_success = RPCProvider.report_success
 report_failure = RPCProvider.report_failure
+
+# Wave-F7 — attribution helpers re-exported for optional explicit tagging
+# (module name is otherwise inferred from the process; see rpc_governor).
+try:
+    from config.rpc_governor import set_calling_module, governed_call  # noqa: F401
+except Exception:  # pragma: no cover — governor absent == no-op helpers
+    def set_calling_module(name):  # type: ignore
+        pass
+
+    import contextlib as _ctx
+
+    @_ctx.contextmanager
+    def governed_call(module=None, priority=None):  # type: ignore
+        yield

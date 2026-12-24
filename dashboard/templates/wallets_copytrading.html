@@ -4,80 +4,9 @@
 
 {% block extra_head %}
 <style>
-    .page-container {
-        padding: 20px;
-    }
-
-    .page-header {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        margin-bottom: 30px;
-        flex-wrap: wrap;
-        gap: 16px;
-    }
-
-    .page-title {
-        font-size: 2rem;
-        font-weight: 700;
-        color: var(--text-primary);
-        margin-bottom: 8px;
-    }
-
-    .page-subtitle {
-        color: var(--text-secondary);
-        font-size: 1rem;
-    }
-
-    .stats-row {
-        display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-        gap: 16px;
-        margin-bottom: 24px;
-    }
-
-    .stat-card {
-        background: var(--card-bg);
-        border: 1px solid var(--border-color);
-        border-radius: 12px;
-        padding: 20px;
-        text-align: center;
-    }
-
-    .stat-label {
-        font-size: 0.75rem;
-        color: var(--text-secondary);
-        text-transform: uppercase;
-        margin-bottom: 8px;
-    }
-
-    .stat-value {
-        font-size: 1.75rem;
-        font-weight: 700;
-        color: var(--text-primary);
-    }
-
-    .section-card {
-        background: var(--card-bg);
-        border: 1px solid var(--border-color);
-        border-radius: 12px;
-        padding: 24px;
-        margin-bottom: 24px;
-    }
-
-    .section-title {
-        font-size: 1.25rem;
-        font-weight: 600;
-        color: var(--text-primary);
-        margin-bottom: 20px;
-        display: flex;
-        align-items: center;
-        gap: 10px;
-    }
-
     .wallet-grid {
         display: grid;
-        grid-template-columns: repeat(auto-fill, minmax(350px, 1fr));
+        grid-template-columns: repeat(auto-fill, minmax(min(100%, 350px), 1fr));
         gap: 16px;
     }
 
@@ -90,7 +19,7 @@
     }
 
     .wallet-card:hover {
-        border-color: #8b5cf6;
+        border-color: var(--accent-primary);
         transform: translateY(-2px);
     }
 
@@ -104,7 +33,7 @@
     .wallet-address {
         font-family: monospace;
         font-size: 0.9rem;
-        color: #8b5cf6;
+        color: var(--accent-primary);
     }
 
     .wallet-status {
@@ -116,17 +45,17 @@
 
     .status-active {
         background: rgba(16, 185, 129, 0.2);
-        color: #10b981;
+        color: var(--accent-success);
     }
 
     .status-inactive {
         background: rgba(107, 114, 128, 0.2);
-        color: #9ca3af;
+        color: var(--text-secondary);
     }
 
     .wallet-stats {
         display: grid;
-        grid-template-columns: repeat(2, 1fr);
+        grid-template-columns: repeat(2, minmax(0, 1fr));
         gap: 12px;
     }
 
@@ -155,62 +84,9 @@
         border-top: 1px solid var(--border-color);
     }
 
-    .btn {
-        display: inline-flex;
-        align-items: center;
-        gap: 6px;
-        padding: 8px 14px;
-        border-radius: 6px;
-        font-size: 0.8rem;
-        font-weight: 500;
-        cursor: pointer;
-        border: none;
-        transition: all 0.2s;
-    }
-
-    .btn-primary {
-        background: linear-gradient(135deg, #8b5cf6, #6366f1);
-        color: white;
-    }
-
-    .btn-secondary {
-        background: #374151;
-        color: #e5e7eb;
-    }
-
-    .btn-danger {
-        background: #dc2626;
-        color: white;
-    }
-
-    .btn:hover {
-        transform: translateY(-1px);
-    }
-
-    .positive { color: #10b981; }
-    .negative { color: #ef4444; }
-
-    .empty-state {
-        text-align: center;
-        padding: 60px 20px;
-        color: var(--text-secondary);
-    }
-
-    .empty-state i {
-        font-size: 3rem;
-        margin-bottom: 16px;
-        opacity: 0.5;
-    }
-
-    .loading-state {
-        text-align: center;
-        padding: 60px 20px;
-        color: var(--text-secondary);
-    }
-
     .loading-spinner {
         border: 3px solid var(--border-color);
-        border-top: 3px solid #8b5cf6;
+        border-top: 3px solid var(--accent-primary);
         border-radius: 50%;
         width: 40px;
         height: 40px;
@@ -245,30 +121,20 @@
     }
 
     [data-theme="dark"] .sort-control select {
-        background-color: #374151;
-        color: #f9fafb;
+        background-color: var(--bg-hover);
+        color: var(--text-primary);
     }
 
-    [data-theme="light"] .sort-control select {
-        background-color: #ffffff;
-        color: #111827;
-    }
 
     [data-theme="dark"] {
-        --card-bg: #1f2937;
-        --border-color: #374151;
-        --text-primary: #f9fafb;
-        --text-secondary: #9ca3af;
-        --metric-bg: #111827;
+        --card-bg: var(--bg-secondary);
+        --border-color: var(--border-color);
+        --text-primary: var(--text-primary);
+        --text-secondary: var(--text-secondary);
+        --metric-bg: var(--bg-primary);
     }
 
-    [data-theme="light"] {
-        --card-bg: #ffffff;
-        --border-color: #e5e7eb;
-        --text-primary: #111827;
-        --text-secondary: #6b7280;
-        --metric-bg: #f3f4f6;
-    }
+
 </style>
 {% endblock %}
 
@@ -441,23 +307,23 @@
                 pnlSuffix = ' <small style="opacity:0.6">(pending live price)</small>';
             }
             const pendingBadge = pendingCount > 0
-                ? `<div style="margin-top:6px;font-size:0.7rem;color:#f59e0b;"><i class="fas fa-info-circle"></i> ${pendingCount} legacy row(s) need backfill</div>`
+                ? `<div style="margin-top:6px;font-size:0.7rem;color:var(--accent-warning);"><i class="fas fa-info-circle"></i> ${pendingCount} legacy row(s) need backfill</div>`
                 : '';
 
             html += `
                 <div class="wallet-card">
                     <div class="wallet-header">
-                        <span class="wallet-address" title="${wallet.address}">
-                            ${wallet.short_address || wallet.address.substring(0, 8) + '...' + wallet.address.slice(-6)}
+                        <span class="wallet-address" title="${escHtml(wallet.address)}">
+                            ${escHtml(wallet.short_address || wallet.address.substring(0, 8) + '...' + wallet.address.slice(-6))}
                         </span>
-                        <span class="wallet-status status-${wallet.status || 'active'}">
+                        <span class="wallet-status status-${escHtml(wallet.status || 'active')}">
                             ${wallet.status === 'active' ? 'Active' : 'Inactive'}
                         </span>
                     </div>
                     <div class="wallet-stats">
                         <div class="wallet-stat">
                             <div class="wallet-stat-label">Trades Copied</div>
-                            <div class="wallet-stat-value">${totalTrades}</div>
+                            <div class="wallet-stat-value">${escHtml(totalTrades)}</div>
                         </div>
                         <div class="wallet-stat">
                             <div class="wallet-stat-label">Win Rate</div>
@@ -465,11 +331,11 @@
                         </div>
                         <div class="wallet-stat">
                             <div class="wallet-stat-label">Total PnL</div>
-                            <div class="wallet-stat-value ${pnlClass}">${pnlSign}$${Math.abs(totalPnl).toFixed(2)}${pnlSuffix}</div>
+                            <div class="wallet-stat-value ${pnlClass}">${pnlSign}${formatCurrency(Math.abs(totalPnl), 2)}${pnlSuffix}</div>
                             ${unrealizedPnl !== 0 && realizedPnl !== 0 ? `
                             <div style="font-size:0.7rem;color:var(--text-secondary);margin-top:4px;">
-                                R: <span class="${realizedClass}">${realizedPnl >= 0 ? '+' : ''}$${Math.abs(realizedPnl).toFixed(2)}</span> |
-                                U: <span class="${unrealizedClass}">${unrealizedPnl >= 0 ? '+' : ''}$${Math.abs(unrealizedPnl).toFixed(2)}</span>
+                                R: <span class="${realizedClass}">${realizedPnl >= 0 ? '+' : ''}${formatCurrency(realizedPnl, 2)}</span> |
+                                U: <span class="${unrealizedClass}">${unrealizedPnl >= 0 ? '+' : ''}${formatCurrency(unrealizedPnl, 2)}</span>
                             </div>` : ''}
                             ${pendingBadge}
                         </div>
@@ -479,10 +345,10 @@
                         </div>
                     </div>
                     <div class="wallet-actions">
-                        <a href="https://solscan.io/account/${wallet.address}" target="_blank" class="btn btn-secondary">
+                        <a href="https://solscan.io/account/${escHtml(wallet.address)}" target="_blank" class="btn btn-secondary">
                             <i class="fas fa-external-link-alt"></i> Solscan
                         </a>
-                        <button class="btn btn-danger" onclick="removeWallet('${wallet.address}')">
+                        <button class="btn btn-danger" onclick="removeWallet('${escJs(wallet.address)}')">
                             <i class="fas fa-trash"></i> Remove
                         </button>
                     </div>
@@ -506,7 +372,7 @@
 
         // Display PnL with proper sign
         const pnlSign = totalPnl >= 0 ? '+' : '';
-        document.getElementById('stat-pnl').textContent = pnlSign + '$' + Math.abs(totalPnl).toFixed(2);
+        document.getElementById('stat-pnl').textContent = pnlSign + formatCurrency(Math.abs(totalPnl), 2);
         document.getElementById('stat-pnl').className = 'stat-value ' + (totalPnl >= 0 ? 'positive' : 'negative');
 
         document.getElementById('stat-winrate').textContent = winRate + '%';
@@ -520,7 +386,7 @@
     }
 
     async function removeWallet(address) {
-        if (!confirm('Are you sure you want to stop tracking this wallet?')) {
+        if (!(await uiConfirm('Are you sure you want to stop tracking this wallet?'))) {
             return;
         }
         // Use the dedicated atomic remove endpoint. Previous GET-then-POST
@@ -532,27 +398,27 @@
         try {
             const r = await fetch('/api/copytrading/wallets/remove', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: window.withCsrfHeaders('POST'),
                 body: JSON.stringify({ wallet: address })
             });
             const data = await r.json();
             if (data.success) {
                 loadWallets();
             } else {
-                alert('Failed to remove wallet: ' + (data.error || 'unknown error'));
+                notify('Failed to remove wallet: ' + (data.error || 'unknown error'));
             }
         } catch (error) {
             console.error('Error removing wallet:', error);
-            alert('Failed to remove wallet');
+            notify('Failed to remove wallet');
         }
     }
 
     function showError(message) {
         document.getElementById('walletsContainer').innerHTML = `
             <div class="empty-state">
-                <i class="fas fa-exclamation-triangle" style="color: #ef4444;"></i>
+                <i class="fas fa-exclamation-triangle" style="color: var(--accent-danger);"></i>
                 <h3>Error</h3>
-                <p>${message}</p>
+                <p>${escHtml(message)}</p>
             </div>
         `;
     }

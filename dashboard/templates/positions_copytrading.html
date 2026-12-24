@@ -4,156 +4,19 @@
 
 {% block extra_head %}
 <style>
-    .page-container {
-        padding: 20px;
-        max-width: 1600px;
-        margin: 0 auto;
-    }
-
-    .page-header {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        margin-bottom: 24px;
-        flex-wrap: wrap;
-        gap: 16px;
-    }
-
-    .page-title {
-        font-size: 1.75rem;
-        font-weight: 700;
-        color: var(--text-primary);
-        display: flex;
-        align-items: center;
-        gap: 12px;
-    }
-
-    .page-title i { color: #8b5cf6; }
-
-    .page-subtitle {
-        color: var(--text-secondary);
-        font-size: 0.9rem;
-        margin-top: 4px;
-    }
-
-    .header-actions {
-        display: flex;
-        gap: 10px;
-        flex-wrap: wrap;
-    }
-
-    .btn {
-        display: inline-flex;
-        align-items: center;
-        gap: 6px;
-        padding: 10px 18px;
-        border-radius: 8px;
-        font-size: 0.875rem;
-        font-weight: 500;
-        cursor: pointer;
-        border: none;
-        transition: all 0.2s;
-        text-decoration: none;
-    }
-
-    .btn-primary {
-        background: linear-gradient(135deg, #8b5cf6, #6366f1);
-        color: white;
-    }
-
-    .btn-secondary {
-        background: var(--metric-bg);
-        color: var(--text-primary);
-        border: 1px solid var(--border-color);
-    }
-
-    .btn:hover { transform: translateY(-2px); box-shadow: 0 4px 12px rgba(0,0,0,0.15); }
-
     /* Summary Stats */
-    .stats-row {
-        display: grid;
-        grid-template-columns: repeat(5, 1fr);
-        gap: 16px;
-        margin-bottom: 24px;
-    }
 
-    @media (max-width: 1200px) {
-        .stats-row { grid-template-columns: repeat(3, 1fr); }
-    }
-    @media (max-width: 768px) {
-        .stats-row { grid-template-columns: repeat(2, 1fr); }
-    }
-
-    .stat-card {
-        background: var(--card-bg);
-        border: 1px solid var(--border-color);
-        border-radius: 12px;
-        padding: 18px;
-        position: relative;
-        overflow: hidden;
-    }
-
-    .stat-card::before {
-        content: '';
-        position: absolute;
-        top: 0;
-        left: 0;
-        right: 0;
-        height: 3px;
-    }
-
-    .stat-card.purple::before { background: linear-gradient(90deg, #8b5cf6, #a78bfa); }
-    .stat-card.blue::before { background: linear-gradient(90deg, #3b82f6, #60a5fa); }
-    .stat-card.green::before { background: linear-gradient(90deg, #10b981, #34d399); }
-    .stat-card.orange::before { background: linear-gradient(90deg, #f59e0b, #fbbf24); }
-    .stat-card.cyan::before { background: linear-gradient(90deg, #06b6d4, #22d3ee); }
-
-    .stat-label {
-        font-size: 0.7rem;
-        color: var(--text-secondary);
-        text-transform: uppercase;
-        letter-spacing: 0.5px;
-        margin-bottom: 6px;
-    }
-
-    .stat-value {
-        font-size: 1.5rem;
-        font-weight: 700;
-        color: var(--text-primary);
-    }
-
-    .stat-value.positive { color: #10b981; }
-    .stat-value.negative { color: #ef4444; }
+    .stat-card.purple::before { background: var(--solid-primary); }
+    .stat-card.blue::before { background: var(--solid-primary); }
+    .stat-card.green::before { background: var(--solid-success); }
+    .stat-card.orange::before { background: var(--accent-warning); }
+    .stat-card.cyan::before { background: var(--accent-info); }
 
     /* Positions Section */
-    .section-card {
-        background: var(--card-bg);
-        border: 1px solid var(--border-color);
-        border-radius: 12px;
-        padding: 20px;
-    }
-
-    .section-header {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        margin-bottom: 16px;
-    }
-
-    .section-title {
-        font-size: 1rem;
-        font-weight: 600;
-        color: var(--text-primary);
-        display: flex;
-        align-items: center;
-        gap: 8px;
-    }
-
-    .section-title i { color: #8b5cf6; }
 
     .position-count {
-        background: rgba(139, 92, 246, 0.15);
-        color: #8b5cf6;
+        background: rgba(91, 155, 255, 0.15);
+        color: var(--accent-primary);
         padding: 4px 10px;
         border-radius: 12px;
         font-size: 0.75rem;
@@ -163,7 +26,7 @@
     /* Positions Grid */
     .positions-grid {
         display: grid;
-        grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+        grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr));
         gap: 16px;
     }
 
@@ -176,7 +39,7 @@
     }
 
     .position-card:hover {
-        border-color: #8b5cf6;
+        border-color: var(--accent-primary);
         transform: translateY(-2px);
         box-shadow: 0 4px 12px rgba(0,0,0,0.1);
     }
@@ -198,7 +61,7 @@
         width: 40px;
         height: 40px;
         border-radius: 10px;
-        background: linear-gradient(135deg, #8b5cf6, #6366f1);
+        background: var(--solid-primary);
         display: flex;
         align-items: center;
         justify-content: center;
@@ -226,32 +89,24 @@
         flex-wrap: wrap;
     }
 
-    .badge {
-        padding: 4px 8px;
-        border-radius: 6px;
-        font-size: 0.65rem;
-        font-weight: 600;
-        text-transform: uppercase;
-    }
-
     .badge-chain {
-        background: rgba(139, 92, 246, 0.15);
-        color: #8b5cf6;
+        background: rgba(91, 155, 255, 0.15);
+        color: var(--accent-primary);
     }
 
     .badge-side-buy {
         background: rgba(16, 185, 129, 0.15);
-        color: #10b981;
+        color: var(--accent-success);
     }
 
     .badge-side-sell {
         background: rgba(239, 68, 68, 0.15);
-        color: #ef4444;
+        color: var(--accent-danger);
     }
 
     .position-stats {
         display: grid;
-        grid-template-columns: repeat(2, 1fr);
+        grid-template-columns: repeat(2, minmax(0, 1fr));
         gap: 12px;
         margin-bottom: 14px;
     }
@@ -276,8 +131,8 @@
         color: var(--text-primary);
     }
 
-    .pos-stat-value.positive { color: #10b981; }
-    .pos-stat-value.negative { color: #ef4444; }
+    .pos-stat-value.positive { color: var(--accent-success); }
+    .pos-stat-value.negative { color: var(--accent-danger); }
 
     .position-footer {
         display: flex;
@@ -289,14 +144,14 @@
         flex-wrap: wrap;
     }
     .btn-close-position {
-        background: #ef4444; color: #fff; border: none; border-radius: 6px;
+        background: var(--solid-danger); color: var(--text-primary); border: none; border-radius: 6px;
         padding: 6px 12px; font-weight: 600; font-size: 0.85em;
         cursor: pointer; transition: all 0.15s;
     }
-    .btn-close-position:hover:not(:disabled) { background: #dc2626; }
+    .btn-close-position:hover:not(:disabled) { background: var(--solid-danger); }
     .btn-close-position:disabled { opacity: 0.5; cursor: not-allowed; }
-    .badge-status-open { background: rgba(16,185,129,0.18); color: #10b981; padding: 3px 9px; border-radius: 8px; font-size: 0.78em; font-weight: 600; }
-    .badge-status-closing { background: rgba(251,191,36,0.18); color: #fbbf24; padding: 3px 9px; border-radius: 8px; font-size: 0.78em; font-weight: 600; }
+    .badge-status-open { background: rgba(16,185,129,0.18); color: var(--accent-success); padding: 3px 9px; border-radius: 8px; font-size: 0.78em; font-weight: 600; }
+    .badge-status-closing { background: rgba(251,191,36,0.18); color: var(--accent-warning); padding: 3px 9px; border-radius: 8px; font-size: 0.78em; font-weight: 600; }
 
     .source-wallet {
         display: flex;
@@ -306,11 +161,11 @@
         color: var(--text-secondary);
     }
 
-    .source-wallet i { color: #8b5cf6; }
+    .source-wallet i { color: var(--accent-primary); }
 
     .source-wallet span {
         font-family: monospace;
-        color: #8b5cf6;
+        color: var(--accent-primary);
     }
 
     .position-time {
@@ -319,59 +174,18 @@
     }
 
     /* Empty State */
-    .empty-state {
-        text-align: center;
-        padding: 60px 20px;
-        color: var(--text-secondary);
-    }
-
-    .empty-state i {
-        font-size: 3rem;
-        margin-bottom: 16px;
-        opacity: 0.4;
-    }
-
-    .empty-state h3 {
-        color: var(--text-primary);
-        margin-bottom: 8px;
-    }
-
-    .positive { color: #10b981; }
-    .negative { color: #ef4444; }
 
     [data-theme="dark"] {
-        --card-bg: #1f2937;
-        --border-color: #374151;
-        --text-primary: #f9fafb;
-        --text-secondary: #9ca3af;
-        --metric-bg: #111827;
+        --card-bg: var(--bg-secondary);
+        --border-color: var(--border-color);
+        --text-primary: var(--text-primary);
+        --text-secondary: var(--text-secondary);
+        --metric-bg: var(--bg-primary);
     }
 
-    [data-theme="light"] {
-        --card-bg: #ffffff;
-        --border-color: #e5e7eb;
-        --text-primary: #111827;
-        --text-secondary: #6b7280;
-        --metric-bg: #f3f4f6;
-    }
 
 /* 2026-05-21 operator-requested action icons. */
 .token-actions { display: inline-flex; gap: 4px; margin-left: 4px; vertical-align: middle; }
-.icon-btn {
-    background: transparent;
-    border: 1px solid var(--border-color, #444);
-    border-radius: 4px;
-    padding: 1px 4px;
-    font-size: 0.7rem;
-    line-height: 1;
-    cursor: pointer;
-    color: var(--text-secondary, #94a3b8);
-    text-decoration: none;
-    display: inline-flex;
-    align-items: center;
-}
-.icon-btn:hover { color: #8b5cf6; border-color: #8b5cf6; background: rgba(139,92,246,0.08); }
-.icon-btn.copied { color: #10b981; border-color: #10b981; }
 
 </style>
 {% endblock %}
@@ -479,10 +293,10 @@ function updatePositions(positions) {
     const avgPnlPct = positions.reduce((a, p) => a + (p.unrealized_pnl_pct || 0), 0) / positions.length;
     const uniqueWallets = [...new Set(positions.map(p => p.source_wallet).filter(Boolean))].length;
 
-    document.getElementById('stat-value').textContent = '$' + totalValue.toFixed(2);
+    document.getElementById('stat-value').textContent = formatCurrency(totalValue, 2);
 
     const pnlEl = document.getElementById('stat-pnl');
-    pnlEl.textContent = (totalPnl >= 0 ? '+' : '') + '$' + Math.abs(totalPnl).toFixed(2);
+    pnlEl.textContent = fmtUsd(totalPnl, 2, true);
     pnlEl.className = 'stat-value ' + (totalPnl >= 0 ? 'positive' : 'negative');
 
     const pnlPctEl = document.getElementById('stat-pnl-pct');
@@ -517,11 +331,11 @@ function updatePositions(positions) {
         const tokenActions = mint
             ? `<span class="token-actions">
                 <button class="icon-btn" title="Copy token address"
-                  onclick="copyTokenAddress(event, '${mint}')">&#128203;</button>
+                  onclick="copyTokenAddress(event, '${escJs(mint)}')">&#128203;</button>
                 <a class="icon-btn" title="Open on Birdeye" target="_blank"
-                   href="https://birdeye.so/token/${mint}?chain=${birdeyeChain}">&#128279;</a>
+                   href="https://birdeye.so/token/${escHtml(mint)}?chain=${birdeyeChain}">&#128279;</a>
                 <a class="icon-btn" title="Open on Solscan/Etherscan" target="_blank"
-                   href="https://${scanHost}/${mint}">&#128269;</a>
+                   href="https://${scanHost}/${escHtml(mint)}">&#128269;</a>
                </span>`
             : '';
 
@@ -529,26 +343,26 @@ function updatePositions(positions) {
             <div class="position-card">
                 <div class="position-header">
                     <div class="position-token">
-                        <div class="token-icon">${tokenInitial}</div>
+                        <div class="token-icon">${escHtml(tokenInitial)}</div>
                         <div class="token-info">
-                            <h4>${tokenSymbol}${tokenActions}</h4>
-                            <div class="token-address">${pos.token_address ? pos.token_address.substring(0, 12) + '...' : 'Unknown'}</div>
+                            <h4>${escHtml(tokenSymbol)}${tokenActions}</h4>
+                            <div class="token-address">${pos.token_address ? escHtml(pos.token_address.substring(0, 12) + '...') : 'Unknown'}</div>
                         </div>
                     </div>
                     <div class="position-badges">
-                        <span class="badge badge-chain">${chain}</span>
-                        <span class="badge ${sideClass}">${side}</span>
+                        <span class="badge badge-chain">${escHtml(chain)}</span>
+                        <span class="badge ${sideClass}">${escHtml(side)}</span>${positionBadge(pos)}
                     </div>
                 </div>
 
                 <div class="position-stats">
                     <div class="pos-stat">
                         <div class="pos-stat-label">Entry Price</div>
-                        <div class="pos-stat-value">$${(pos.entry_price || pos.price || 0).toFixed(6)}</div>
+                        <div class="pos-stat-value">${formatPrice(pos.entry_price || pos.price || 0)}</div>
                     </div>
                     <div class="pos-stat">
                         <div class="pos-stat-label">Current Price</div>
-                        <div class="pos-stat-value">$${(pos.current_price || pos.entry_price || 0).toFixed(6)}</div>
+                        <div class="pos-stat-value">${formatPrice(pos.current_price || pos.entry_price || 0)}</div>
                     </div>
                     <div class="pos-stat">
                         <div class="pos-stat-label">Tokens Held</div>
@@ -556,19 +370,19 @@ function updatePositions(positions) {
                     </div>
                     <div class="pos-stat">
                         <div class="pos-stat-label">Position Size</div>
-                        <div class="pos-stat-value">$${(pos.entry_usd || 0).toFixed(2)}</div>
+                        <div class="pos-stat-value">${formatCurrency(pos.entry_usd || 0, 2)}</div>
                     </div>
                     <div class="pos-stat">
                         <div class="pos-stat-label">Unrealized P&L</div>
                         <div class="pos-stat-value ${pnlClass}">
-                            ${pnl >= 0 ? '+' : ''}$${Math.abs(pnl).toFixed(2)}
+                            ${pnl >= 0 ? '+' : ''}${formatCurrency(pnl, 2)}
                             <small>(${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(1)}%)</small>
                         </div>
                     </div>
                     <div class="pos-stat">
                         <div class="pos-stat-label">Status</div>
                         <div class="pos-stat-value">
-                            <span class="badge badge-status-${statusClass}">${(pos.status || 'open').toUpperCase()}</span>
+                            <span class="badge badge-status-${statusClass}">${escHtml((pos.status || 'open').toUpperCase())}</span>
                         </div>
                     </div>
                 </div>
@@ -576,13 +390,13 @@ function updatePositions(positions) {
                 <div class="position-footer">
                     <div class="source-wallet">
                         <i class="fas fa-user"></i>
-                        <span title="${pos.source_wallet || ''}">${pos.source_wallet ? pos.source_wallet.substring(0, 8) + '...' : 'Unknown'}</span>
+                        <span title="${escHtml(pos.source_wallet || '')}">${pos.source_wallet ? escHtml(pos.source_wallet.substring(0, 8) + '...') : 'Unknown'}</span>
                     </div>
                     <div class="position-time">
-                        ${pos.timestamp ? window.formatTimeAgo(pos.timestamp) : 'Recently'}
+                        ${pos.timestamp ? escHtml(window.formatTimeAgo(pos.timestamp)) : 'Recently'}
                     </div>
-                    <button class="btn-close-position" data-trade-id="${tradeId}"
-                            onclick="closePosition('${tradeId}', this)" ${closeBtnDisabled}>
+                    <button class="btn-close-position" data-trade-id="${escHtml(tradeId)}"
+                            onclick="closePosition('${escJs(tradeId)}', this)" ${closeBtnDisabled}>
                         <i class="fas fa-times-circle"></i> ${closeBtnLabel}
                     </button>
                 </div>
@@ -609,10 +423,10 @@ function showEmpty() {
 
 async function closePosition(tradeId, btn) {
     if (!tradeId) {
-        alert('Trade ID missing — cannot close.');
+        notify('Trade ID missing — cannot close.');
         return;
     }
-    if (!confirm('Close this copy-trading position? It will swap back to SOL/native on the next engine tick (~10s).')) {
+    if (!(await uiConfirm('Close this copy-trading position? It will swap back to SOL/native on the next engine tick (~10s).'))) {
         return;
     }
     const originalLabel = btn.innerHTML;
@@ -636,12 +450,12 @@ async function closePosition(tradeId, btn) {
             // Reload positions after the engine had a chance to execute.
             setTimeout(() => loadPositions(), 12000);
         } else {
-            alert('Failed to queue close: ' + (data.error || `HTTP ${resp.status}`));
+            notify('Failed to queue close: ' + (data.error || `HTTP ${resp.status}`));
             btn.disabled = false;
             btn.innerHTML = originalLabel;
         }
     } catch (e) {
-        alert('Network error: ' + e.message);
+        notify('Network error: ' + e.message);
         btn.disabled = false;
         btn.innerHTML = originalLabel;
     }
@@ -651,33 +465,6 @@ async function closePosition(tradeId, btn) {
 // /static/js/timezone.js (handles naive UTC ISO correctly).
 
 // Load on page load
-
-// 2026-05-21 operator-requested copy-to-clipboard helper.
-function copyTokenAddress(ev, addr) {
-    ev.preventDefault();
-    ev.stopPropagation();
-    const btn = ev.currentTarget;
-    const finish = (ok) => {
-        if (!ok) return;
-        const original = btn.innerHTML;
-        btn.innerHTML = '&#10003;';
-        btn.classList.add('copied');
-        setTimeout(() => { btn.innerHTML = original; btn.classList.remove('copied'); }, 1500);
-    };
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(addr).then(() => finish(true)).catch(() => {
-            const ta = document.createElement('textarea');
-            ta.value = addr; document.body.appendChild(ta); ta.select();
-            try { document.execCommand('copy'); finish(true); } catch (e) {}
-            document.body.removeChild(ta);
-        });
-    } else {
-        const ta = document.createElement('textarea');
-        ta.value = addr; document.body.appendChild(ta); ta.select();
-        try { document.execCommand('copy'); finish(true); } catch (e) {}
-        document.body.removeChild(ta);
-    }
-}
 
 loadPositions();
 

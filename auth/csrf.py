@@ -1,81 +1,61 @@
 """
-CSRF Protection — double-submit-cookie pattern (MB-27).
+CSRF protection: double-submit cookie.
 
-Auth in the dashboard is cookie-based, which makes every POST/PUT/DELETE
-vulnerable to CSRF unless requests prove they have read the cookie. We use
-the stateless double-submit pattern: set a random token in a non-HTTPOnly
-cookie, require the same token in the X-CSRF-Token header on state-changing
-requests, and 403 on any mismatch.
+The dashboard authenticates with a cookie, so a state-changing request must
+also echo the csrf_token cookie in the X-CSRF-Token header, which another
+origin cannot read. 403 bodies carry code='csrf' so the frontend can fetch a
+fresh token from /api/auth/csrf and retry once.
 """
-import os
 import secrets
 from typing import Callable
 
 from aiohttp import web
 
+from .middleware import cookie_secure
+
 CSRF_COOKIE = 'csrf_token'
 CSRF_HEADER = 'X-CSRF-Token'
+CSRF_MAX_AGE = 7 * 24 * 3600
 
-# Methods that mutate state — POST/PUT/DELETE/PATCH always need a token.
 _PROTECTED_METHODS = frozenset(('POST', 'PUT', 'DELETE', 'PATCH'))
-
-# Endpoints exempt from CSRF. /api/auth/login is the entrypoint (no cookie
-# yet); /api/auth/logout is safe to allow either way.
-_EXEMPT_PATHS = frozenset((
-    '/api/auth/login',
-    '/api/auth/logout',
-))
-
-# Path prefixes exempt from CSRF. Socket.IO long-poll uploads POST to
-# /socket.io/?... and don't carry a CSRF token (the protocol manages its
-# own session via sid). Auth middleware still gates these via session_id
-# cookie, so dropping CSRF here doesn't lower the security floor.
-_EXEMPT_PREFIXES = (
-    '/socket.io/',
-)
+_EXEMPT_PATHS = frozenset(('/api/auth/login', '/api/auth/logout'))
 
 
-def _new_token() -> str:
-    return secrets.token_urlsafe(32)
+def csrf_token_for(request: web.Request) -> str:
+    """Current token of the client, or a new one."""
+    if '_csrf_token' not in request:
+        request['_csrf_token'] = request.cookies.get(CSRF_COOKIE) or secrets.token_urlsafe(32)
+    return request['_csrf_token']
 
 
 async def csrf_middleware_factory(app: web.Application, handler: Callable) -> Callable:
     async def middleware(request: web.Request):
-        method = request.method.upper()
         path = request.path
-
-        # State-changing requests must present a matching token unless exempt.
-        is_exempt = (
-            path in _EXEMPT_PATHS
-            or any(path.startswith(p) for p in _EXEMPT_PREFIXES)
-        )
-        if method in _PROTECTED_METHODS and not is_exempt:
-            cookie_token = request.cookies.get(CSRF_COOKIE)
-            header_token = request.headers.get(CSRF_HEADER)
-            if not cookie_token or not header_token or not secrets.compare_digest(
-                cookie_token, header_token
-            ):
+        if request.method.upper() == 'POST' and path in _EXEMPT_PATHS and request.content_type != 'application/json':
+            # Without a token to check: another site's form cannot send JSON,
+            # so it can neither sign a browser in nor out.
+            return web.json_response({'error': 'Send application/json'}, status=415)
+        if (request.method.upper() in _PROTECTED_METHODS
+                and path not in _EXEMPT_PATHS):
+            cookie = request.cookies.get(CSRF_COOKIE, '').encode('utf-8', 'surrogateescape')
+            header = request.headers.get(CSRF_HEADER, '').encode('utf-8', 'surrogateescape')
+            if not cookie or not secrets.compare_digest(cookie, header):
                 return web.json_response(
-                    {'error': 'CSRF token missing or invalid'},
-                    status=403,
+                    {'error': 'CSRF token missing or invalid', 'code': 'csrf'}, status=403,
                 )
 
         response = await handler(request)
 
-        # Make sure the client always has a csrf_token cookie. Reuse the
-        # existing one if present so a single tab keeps one token per session.
-        existing = request.cookies.get(CSRF_COOKIE)
-        if not existing and hasattr(response, 'set_cookie'):
-            secure = os.getenv('DASHBOARD_HTTPS', 'true').lower() not in (
-                'false', '0', 'no'
-            )
+        # Slide the cookie so a tab left open keeps working. Streaming
+        # responses have already sent their headers.
+        if not response.prepared:
             response.set_cookie(
-                CSRF_COOKIE,
-                _new_token(),
-                httponly=False,  # JS must read this to echo it in the header
-                secure=secure,
+                CSRF_COOKIE, csrf_token_for(request),
+                httponly=False,  # JS must read it to echo the header
+                secure=cookie_secure(request),
                 samesite='Lax',
-                max_age=3600,
+                max_age=CSRF_MAX_AGE,
+                path='/',
             )
         return response
 

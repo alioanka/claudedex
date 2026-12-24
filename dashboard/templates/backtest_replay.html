@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 
-{% block title %}Backtest Replay - DexScreener Trading Bot{% endblock %}
+{% block title %}Backtest Replay - ClaudeDex{% endblock %}
 
 {#
   Phase 4A operator surface for counterfactual replay.
@@ -11,23 +11,23 @@
 
 {% block extra_css %}
 <style>
-  .bt-page { color: var(--text-primary, #f1f5f9); }
+  .bt-page { color: var(--text-primary, var(--text-primary)); }
   .bt-form {
     display: flex; gap: 12px; flex-wrap: wrap;
-    background: var(--bg-secondary, #1e293b);
-    border: 1px solid var(--border-color, #334155);
+    background: var(--bg-secondary, var(--bg-secondary));
+    border: 1px solid var(--border-color, var(--border-color));
     border-radius: 10px;
     padding: 14px 16px; margin-bottom: 16px;
   }
   .bt-form label {
     display: flex; flex-direction: column;
-    font-size: 0.75rem; color: var(--text-secondary, #94a3b8);
+    font-size: 0.75rem; color: var(--text-secondary, var(--text-secondary));
     gap: 4px;
   }
   .bt-form input, .bt-form select {
-    background: var(--bg-tertiary, #0f172a);
-    color: var(--text-primary, #f1f5f9);
-    border: 1px solid var(--border-color, #334155);
+    background: var(--bg-tertiary, var(--bg-primary));
+    color: var(--text-primary, var(--text-primary));
+    border: 1px solid var(--border-color, var(--border-color));
     border-radius: 6px;
     padding: 6px 10px;
     font-size: 0.85rem;
@@ -35,38 +35,38 @@
   }
   .bt-run {
     align-self: flex-end;
-    background: var(--accent-primary, #3b82f6);
-    color: #fff; border: none;
+    background: var(--accent-primary, var(--accent-primary));
+    color: var(--text-primary); border: none;
     padding: 8px 16px; border-radius: 6px;
     font-weight: 600; cursor: pointer;
   }
   .bt-run:disabled { opacity: 0.5; cursor: not-allowed; }
   .bt-summary {
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
     gap: 12px; margin-bottom: 16px;
   }
   .bt-summary .stat {
-    background: var(--bg-secondary, #1e293b);
-    border: 1px solid var(--border-color, #334155);
+    background: var(--bg-secondary, var(--bg-secondary));
+    border: 1px solid var(--border-color, var(--border-color));
     border-radius: 10px; padding: 14px 16px;
   }
-  .bt-summary .label { color: var(--text-secondary, #94a3b8); font-size: 0.75rem; }
+  .bt-summary .label { color: var(--text-secondary, var(--text-secondary)); font-size: 0.75rem; }
   .bt-summary .value { font-size: 1.4rem; font-weight: 700; font-family: ui-monospace, Menlo, monospace; }
-  .bt-summary .value.pos { color: #10b981; }
-  .bt-summary .value.neg { color: #ef4444; }
+  .bt-summary .value.pos { color: var(--accent-success); }
+  .bt-summary .value.neg { color: var(--accent-danger); }
   .bt-table {
     width: 100%; border-collapse: collapse;
-    background: var(--bg-secondary, #1e293b);
+    background: var(--bg-secondary, var(--bg-secondary));
     border-radius: 10px; overflow: hidden;
     font-size: 0.8rem;
   }
   .bt-table th, .bt-table td {
     padding: 8px 10px; text-align: left;
-    border-bottom: 1px solid var(--border-color, #334155);
+    border-bottom: 1px solid var(--border-color, var(--border-color));
   }
   .bt-table th {
-    background: var(--bg-tertiary, #0f172a);
-    color: var(--text-secondary, #94a3b8);
+    background: var(--bg-tertiary, var(--bg-primary));
+    color: var(--text-secondary, var(--text-secondary));
     font-weight: 600;
   }
   .bt-table td.num { text-align: right; font-family: ui-monospace, Menlo, monospace; }
@@ -74,7 +74,7 @@
     font-family: ui-monospace, Menlo, monospace; font-size: 1rem;
     letter-spacing: 0;
   }
-  .bt-empty { color: var(--text-secondary, #94a3b8); padding: 24px 0; text-align: center; }
+  .bt-empty { color: var(--text-secondary, var(--text-secondary)); padding: 24px 0; text-align: center; }
 </style>
 {% endblock %}
 
@@ -83,7 +83,7 @@
   <div class="d-flex justify-content-between align-items-center mb-3">
     <div>
       <h1 style="pointer-events:auto;">Backtest Replay</h1>
-      <div style="color: var(--text-secondary, #94a3b8); font-size: 0.9rem;">
+      <div style="color: var(--text-secondary, var(--text-secondary)); font-size: 0.9rem;">
         Counterfactual simulation: pick a strategy + window, see what
         the per-module P&amp;L would have been if you'd followed it.
         Read-only — no live state is touched.
@@ -112,7 +112,7 @@
   <div id="bt-result" style="display:none;">
     <div class="bt-summary" id="bt-summary"></div>
     <h3 style="font-size:1rem;margin-top:8px;">Per-module breakdown</h3>
-    <table class="bt-table">
+    <div class="table-responsive"><table class="bt-table">
       <thead>
         <tr>
           <th>Module</th>
@@ -127,7 +127,7 @@
         </tr>
       </thead>
       <tbody id="bt-rows"></tbody>
-    </table>
+    </table></div>
   </div>
 
   <div id="bt-empty" class="bt-empty">Pick a window + strategy and click Run.</div>
@@ -161,11 +161,7 @@
   function fmtUsd(v) {
     if (v == null) return '—';
     const sign = v >= 0 ? '+' : '-';
-    return sign + '$' + Math.abs(v).toFixed(2);
-  }
-  function esc(s) {
-    if (s == null) return '';
-    return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+    return sign + formatCurrency(Math.abs(v), 2);
   }
   function csrfHeaders() {
     const m = (document.cookie.match(/(?:^|;\s*)csrf_token=([^;]+)/) || [])[1] || '';
@@ -217,12 +213,12 @@
       });
       const data = await r.json();
       if (!r.ok || data.success === false) {
-        alert('Replay failed: ' + (data.error || r.statusText));
+        notify('Replay failed: ' + (data.error || r.statusText));
         return;
       }
       render(data);
     } catch (e) {
-      alert('Replay error: ' + (e.message || e));
+      notify('Replay error: ' + (e.message || e));
     } finally {
       btn.disabled = false; btn.textContent = 'Run replay';
     }
@@ -238,12 +234,12 @@
       <div class="stat">
         <div class="label">Window</div>
         <div class="value" style="font-size:0.9rem;">
-          ${esc(rep.start_ts.slice(0,10))} → ${esc(rep.end_ts.slice(0,10))}
+          ${escHtml(rep.start_ts.slice(0,10))} → ${escHtml(rep.end_ts.slice(0,10))}
         </div>
       </div>
       <div class="stat">
         <div class="label">Strategy</div>
-        <div class="value" style="font-size:0.9rem;">${esc(rep.strategy)}</div>
+        <div class="value" style="font-size:0.9rem;">${escHtml(rep.strategy)}</div>
       </div>
       <div class="stat">
         <div class="label">Actual total P&amp;L</div>
@@ -267,15 +263,15 @@
       const sparkVals = (m.equity_curve || []).map(p => p[1]);
       const d = m.pnl_delta_usd;
       return `<tr>
-        <td>${esc(m.module)}</td>
+        <td>${escHtml(m.module)}</td>
         <td class="num">${fmtUsd(m.actual_pnl_usd)}</td>
         <td class="num">${fmtUsd(m.counterfactual_pnl_usd)}</td>
         <td class="num" style="color:${d>=0?'#10b981':'#ef4444'};">${fmtUsd(d)}</td>
-        <td class="num">${fmt(m.max_drawdown_pct)}%</td>
+        <td class="num">${fmtUsd(m.max_drawdown_usd)}${m.max_drawdown_pct != null ? ` (${fmt(m.max_drawdown_pct)}%)` : ''}</td>
         <td class="num">${m.sharpe != null ? m.sharpe.toFixed(3) : '—'}</td>
-        <td class="num">${m.n_trades}</td>
-        <td class="num">${m.n_recs_approved}/${m.n_recs_seen}</td>
-        <td><span class="spark">${esc(sparkline(sparkVals))}</span></td>
+        <td class="num">${escHtml(m.n_trades)}</td>
+        <td class="num">${escHtml(m.n_recs_approved)}/${escHtml(m.n_recs_seen)}</td>
+        <td><span class="spark">${escHtml(sparkline(sparkVals))}</span></td>
       </tr>`;
     }).join('');
   }

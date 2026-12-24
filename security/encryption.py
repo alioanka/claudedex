@@ -4,12 +4,9 @@ import os
 import logging
 import hashlib
 import secrets
-from typing import Dict, Any, Optional, Union, List
-from datetime import datetime, timedelta
+from typing import Dict, Any, Union, List
+from datetime import datetime
 from cryptography.fernet import Fernet
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
-from cryptography.hazmat.backends import default_backend
 import base64
 import json
 
@@ -22,8 +19,6 @@ class EncryptionManager:
         self.config = config
         self._master_key = self._get_or_create_master_key()
         self._fernet = Fernet(self._master_key)
-        self._key_rotation_days = config.get('key_rotation_days', 30)
-        self._last_rotation = datetime.utcnow()
         
     def _get_or_create_master_key(self) -> bytes:
         """Get or create master encryption key"""
@@ -52,12 +47,15 @@ class EncryptionManager:
             # Generate new key
             key = Fernet.generate_key()
 
-            # Save securely (consider using key management service in production)
-            with open(key_file, 'wb') as f:
+            # O_EXCL: two modules starting together must not end up with
+            # different keys, and the file is never world-readable.
+            try:
+                fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                with open(key_file, 'rb') as f:
+                    return f.read()
+            with os.fdopen(fd, 'wb') as f:
                 f.write(key)
-
-            # Set restrictive permissions
-            os.chmod(key_file, 0o600)
 
             logger.info("New encryption key generated and saved to file")
             return key
@@ -98,8 +96,8 @@ class EncryptionManager:
 
         except Exception as e:
             logger.error(f"Decryption failed: {type(e).__name__}: {e}")
-            logger.error(f"This usually means the ENCRYPTION_KEY has changed since the data was encrypted.")
-            logger.error(f"Solution: Re-run 'python scripts/import_env_secrets.py' to re-encrypt with current key")
+            logger.error("This usually means the ENCRYPTION_KEY has changed since the data was encrypted.")
+            logger.error("Solution: run 'python scripts/force_reimport_credentials.py' to re-encrypt with the current key")
             raise
             
     def encrypt_api_key(self, api_key: str) -> Dict[str, str]:
@@ -142,147 +140,13 @@ class EncryptionManager:
             return private_key
         return decrypted
         
-    def rotate_encryption_key(self) -> bool:
-        """Rotate encryption key periodically"""
-        try:
-            # Check if rotation needed
-            days_since_rotation = (datetime.utcnow() - self._last_rotation).days
-            if days_since_rotation < self._key_rotation_days:
-                return False
-                
-            # Generate new key
-            new_key = Fernet.generate_key()
-            new_fernet = Fernet(new_key)
-            
-            # Re-encrypt all sensitive data (would need database access)
-            # This is a placeholder - implement based on your storage
-            
-            # Update master key
-            self._master_key = new_key
-            self._fernet = new_fernet
-            self._last_rotation = datetime.utcnow()
-            
-            # Save new key
-            key_file = self.config.get('key_file', '.encryption_key')
-            with open(key_file, 'wb') as f:
-                f.write(new_key)
-                
-            logger.info("Encryption key rotated successfully")
-            return True
-            
-        except Exception as e:
-            logger.error(f"Key rotation failed: {e}")
-            return False
-            
     def _generate_key_id(self, key: str) -> str:
         """Generate unique ID for key (for tracking without exposing)"""
         return hashlib.sha256(key.encode()).hexdigest()[:16]
         
-    def secure_delete(self, data: Any) -> None:
-        """Securely overwrite sensitive data in memory"""
-        if isinstance(data, str):
-            # Overwrite string memory
-            data = 'x' * len(data)
-        elif isinstance(data, bytes):
-            # Overwrite bytes
-            data = b'x' * len(data)
-
-
-    # Add these methods to EncryptionManager class:
-
-    def encrypt_data(self, data: str, key: str) -> str:
-        """
-        Encrypt data with provided key
-        Wrapper for documented signature
-        """
-        # Create Fernet instance with provided key
-        if len(key) != 44:  # Fernet keys are 44 chars when base64 encoded
-            # Derive proper key from provided key
-            kdf = PBKDF2HMAC(
-                algorithm=hashes.SHA256(),
-                length=32,
-                salt=b'stable_salt',  # In production, use random salt
-                iterations=100000,
-                backend=default_backend()
-            )
-            derived_key = base64.urlsafe_b64encode(kdf.derive(key.encode()))
-            fernet = Fernet(derived_key)
-        else:
-            fernet = Fernet(key.encode())
-        
-        encrypted = fernet.encrypt(data.encode())
-        return base64.b64encode(encrypted).decode()
-
-    def decrypt_data(self, encrypted: str, key: str) -> str:
-        """
-        Decrypt data with provided key
-        Wrapper for documented signature
-        """
-        # Create Fernet instance with provided key
-        if len(key) != 44:
-            kdf = PBKDF2HMAC(
-                algorithm=hashes.SHA256(),
-                length=32,
-                salt=b'stable_salt',
-                iterations=100000,
-                backend=default_backend()
-            )
-            derived_key = base64.urlsafe_b64encode(kdf.derive(key.encode()))
-            fernet = Fernet(derived_key)
-        else:
-            fernet = Fernet(key.encode())
-        
-        encrypted_bytes = base64.b64decode(encrypted.encode())
-        decrypted = fernet.decrypt(encrypted_bytes)
-        return decrypted.decode()
-
     def generate_key(self) -> str:
         """
         Generate a new encryption key
         """
         return Fernet.generate_key().decode()
 
-    def hash_password(self, password: str) -> str:
-        """
-        Hash password using secure method
-        """
-        # Generate salt
-        salt = secrets.token_bytes(16)
-        
-        # Derive key using PBKDF2
-        kdf = PBKDF2HMAC(
-            algorithm=hashes.SHA256(),
-            length=32,
-            salt=salt,
-            iterations=100000,
-            backend=default_backend()
-        )
-        key = kdf.derive(password.encode())
-        
-        # Return salt + hash
-        return base64.b64encode(salt + key).decode()
-
-    def verify_password(self, password: str, hash: str) -> bool:
-        """
-        Verify password against hash
-        """
-        try:
-            # Decode hash
-            decoded = base64.b64decode(hash.encode())
-            salt = decoded[:16]
-            stored_key = decoded[16:]
-            
-            # Derive key with same salt
-            kdf = PBKDF2HMAC(
-                algorithm=hashes.SHA256(),
-                length=32,
-                salt=salt,
-                iterations=100000,
-                backend=default_backend()
-            )
-            test_key = kdf.derive(password.encode())
-            
-            # Compare
-            return test_key == stored_key
-        except Exception:
-            return False

@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 
-{% block title %}Positions - DexScreener Trading Bot{% endblock %}
+{% block title %}Positions - ClaudeDex{% endblock %}
 
 {% block content %}
 <div class="page-header">
@@ -8,10 +8,6 @@
     <div class="page-actions">
         <button class="btn btn-secondary" onclick="refreshPositions()">
             <i class="fas fa-sync"></i> Refresh
-        </button>
-        <button class="btn btn-danger" onclick="closeAllPositions()"
-                title="Closes positions across ALL trading modules (not just DEX) — uses the global emergency-exit kill switch.">
-            <i class="fas fa-times-circle"></i> Emergency Exit (All Modules)
         </button>
     </div>
 </div>
@@ -73,13 +69,14 @@
                         <th>ROI</th>
                         <th>Stop Loss</th>
                         <th>Take Profit</th>
+                        <th>ML Source</th>
                         <th>Duration</th>
                         <th>Actions</th>
                     </tr>
                 </thead>
                 <tbody id="positionsTableBody">
                     <tr>
-                        <td colspan="11" class="text-center">
+                        <td colspan="12" class="text-center">
                             <div class="spinner"></div>
                         </td>
                     </tr>
@@ -123,28 +120,14 @@
 </div>
 
 <!-- Position Details Modal -->
-<div class="modal" id="positionModal">
-    <div class="modal-content" style="max-width: 800px;">
-        <div class="modal-header">
-            <h3 id="positionModalTitle">Position Details</h3>
-            <button class="close-btn" onclick="closePositionModal()">
-                <i class="fas fa-times"></i>
-            </button>
-        </div>
-        <div class="modal-body" id="positionModalBody">
-            <!-- Position details will be inserted here -->
-        </div>
-        <div class="modal-footer">
-            <button class="btn btn-secondary" onclick="closePositionModal()">Close</button>
-            <button class="btn btn-warning" onclick="modifyCurrentPosition()">
-                <i class="fas fa-edit"></i> Modify
-            </button>
-            <button class="btn btn-danger" onclick="closeCurrentPosition()">
-                <i class="fas fa-times"></i> Close Position
-            </button>
-        </div>
+<dialog class="ui-dialog wide" id="positionModal">
+    <h2>Position details</h2>
+    <div id="positionModalBody"></div>
+    <div class="ui-dialog-actions">
+        <button class="btn btn-secondary" onclick="closePositionModal()">Close</button>
+        <button class="btn btn-danger" onclick="closeCurrentPosition()">Close position</button>
     </div>
-</div>
+</dialog>
 
 <script>
 let currentPositions = [];
@@ -217,22 +200,22 @@ function displayClosedPositions(positions) {
         return `
             <tr>
                 <td>
-                    <strong>${pos.token_symbol || 'Unknown'}</strong><br>
-                    <small class="text-muted">${(pos.token_address || '').substring(0, 10)}...</small>
+                    <strong>${escHtml(pos.token_symbol || 'Unknown')}</strong><br>
+                    <small class="text-muted">${escHtml((pos.token_address || '').substring(0, 10))}...</small>
                 </td>
-                <td>${formatCurrency(pos.entry_price)}</td>
-                <td>${formatCurrency(pos.exit_price)}</td>
+                <td>${formatPrice(pos.entry_price)}</td>
+                <td>${formatPrice(pos.exit_price)}</td>
                 <td class="${pnlClass}">
                     <strong>${formatCurrency(pnl)}</strong>
                 </td>
                 <td class="${pnlClass}">
                     <strong>${roi.toFixed(2)}%</strong>
                 </td>
-                <td>${pos.duration || 'unknown'}</td>
+                <td>${escHtml(pos.duration || 'unknown')}</td>
                 <td>${formatDate(pos.exit_timestamp)}</td>
                 <td>
                     <span class="badge badge-${pos.exit_reason === 'take_profit' ? 'success' : pos.exit_reason === 'stop_loss' ? 'danger' : 'secondary'}">
-                        ${pos.exit_reason || 'manual'}
+                        ${escHtml(pos.exit_reason || 'manual')}
                     </span>
                 </td>
             </tr>
@@ -242,7 +225,6 @@ function displayClosedPositions(positions) {
 
 // Initialize on page load
 document.addEventListener('DOMContentLoaded', function() {
-    loadTheme();
     loadPositions();
     loadClosedPositions();
     
@@ -286,9 +268,9 @@ function displayPositions(positions) {
         return `
             <tr>
                 <td>
-                    <strong>${pos.token_symbol || 'Unknown'}</strong>
+                    <strong>${escHtml(pos.token_symbol || 'Unknown')}</strong>${positionBadge(pos)}
                     <br>
-                    <small class="text-muted">${(pos.token_address || '').substring(0, 10)}...</small>
+                    <small class="text-muted">${escHtml((pos.token_address || '').substring(0, 10))}...</small>
                 </td>
                 <td>${formatPrice(pos.entry_price)}</td>
                 <td>${formatPrice(currentPrice)}</td>
@@ -302,15 +284,21 @@ function displayPositions(positions) {
                 </td>
                 <td>${pos.stop_loss || pos.metadata?.stop_loss ? formatPrice(pos.stop_loss || pos.metadata?.stop_loss) : '-'}</td>
                 <td>${pos.take_profit || pos.metadata?.take_profit ? formatPrice(pos.take_profit || pos.metadata?.take_profit) : '-'}</td>
+                <td>${(() => {
+                    const src = pos.metadata?.ml_source || pos.ml_source || '';
+                    if (!src) return '<span style="color:var(--text-muted,var(--text-muted))">—</span>';
+                    const isEnsemble = src === 'ensemble';
+                    const style = isEnsemble
+                        ? 'background:rgba(16,185,129,0.15);color:#10b981'
+                        : 'background:rgba(107,114,128,0.15);color:#9ca3af';
+                    return '<span style="display:inline-block;padding:2px 7px;border-radius:9px;font-size:0.7rem;font-weight:600;' + style + '">' + escHtml(src) + '</span>';
+                })()}</td>
                 <td>${durationText}</td>
                 <td>
-                    <button class="btn btn-sm btn-icon btn-secondary" onclick="viewPositionDetails('${pos.id}')" title="View Details">
+                    <button class="btn btn-sm btn-icon btn-secondary" onclick="viewPositionDetails('${escJs(pos.id)}')" title="View Details">
                         <i class="fas fa-eye"></i>
                     </button>
-                    <button class="btn btn-sm btn-icon btn-warning" onclick="modifyPosition('${pos.id}')" title="Modify">
-                        <i class="fas fa-edit"></i>
-                    </button>
-                    <button class="btn btn-sm btn-icon btn-danger" onclick="closePosition('${pos.id}')" title="Close">
+                    <button class="btn btn-sm btn-icon btn-danger" onclick="closePosition('${escJs(pos.id)}')" title="Close">
                         <i class="fas fa-times"></i>
                     </button>
                 </td>
@@ -365,11 +353,10 @@ function sortPositions() {
 
 async function viewPositionDetails(positionId) {
     currentPositionId = positionId;
-    const position = currentPositions.find(p => p.id === positionId);
+    const position = currentPositions.find(p => String(p.id) === String(positionId));
     if (!position) return;
     
     const modal = document.getElementById('positionModal');
-    const overlay = document.getElementById('modalOverlay');
     const body = document.getElementById('positionModalBody');
     
     const pnl = parseFloat(position.unrealized_pnl || 0);
@@ -381,11 +368,11 @@ async function viewPositionDetails(positionId) {
                 <h4>Position Info</h4>
                 <div class="metric-row">
                     <span class="metric-label">Token</span>
-                    <span class="metric-value">${position.token_symbol}</span>
+                    <span class="metric-value">${escHtml(position.token_symbol)}</span>
                 </div>
                 <div class="metric-row">
                     <span class="metric-label">Contract</span>
-                    <span class="metric-value">${position.token_address}</span>
+                    <span class="metric-value">${escHtml(position.token_address)}</span>
                 </div>
                 <div class="metric-row">
                     <span class="metric-label">Entry Price</span>
@@ -430,140 +417,31 @@ async function viewPositionDetails(positionId) {
         </div>
     `;
     
-    modal.classList.add('active');
-    overlay.classList.add('active');
+    modal.showModal();
 }
 
 function closePositionModal() {
-    const modal = document.getElementById('positionModal');
-    const overlay = document.getElementById('modalOverlay');
-    modal.classList.remove('active');
-    overlay.classList.remove('active');
+    document.getElementById('positionModal').close();
     currentPositionId = null;
 }
 
-async function modifyPosition(positionId) {
-    const position = currentPositions.find(p => p.id === positionId);
-    if (!position) {
-        showToast('error', 'Position not found');
-        return;
-    }
-    
-    // Create modify modal
-    const modalHtml = `
-        <div class="modal-content">
-            <div class="modal-header">
-                <h3>Modify Position: ${position.token_symbol}</h3>
-                <button class="btn btn-icon" onclick="closeModifyModal()">
-                    <i class="fas fa-times"></i>
-                </button>
-            </div>
-            <div class="modal-body">
-                <div class="form-group">
-                    <label class="form-label">Stop Loss</label>
-                    <input type="number" id="modifyStopLoss" class="form-control" 
-                           value="${position.stop_loss || ''}" 
-                           placeholder="Enter stop loss price"
-                           step="0.00000001">
-                </div>
-                <div class="form-group">
-                    <label class="form-label">Take Profit</label>
-                    <input type="number" id="modifyTakeProfit" class="form-control" 
-                           value="${position.take_profit || ''}" 
-                           placeholder="Enter take profit price"
-                           step="0.00000001">
-                </div>
-                <div class="info-box">
-                    <strong>Current Price:</strong> ${formatCurrency(position.current_price || position.entry_price)}<br>
-                    <strong>Entry Price:</strong> ${formatCurrency(position.entry_price)}<br>
-                    <strong>Amount:</strong> ${formatNumber(position.amount, 4)}
-                </div>
-            </div>
-            <div class="modal-footer">
-                <button class="btn btn-secondary" onclick="closeModifyModal()">Cancel</button>
-                <button class="btn btn-primary" onclick="savePositionModification('${positionId}')">
-                    Save Changes
-                </button>
-            </div>
-        </div>
-    `;
-    
-    const modal = document.createElement('div');
-    modal.id = 'modifyPositionModal';
-    modal.className = 'modal active';
-    modal.innerHTML = modalHtml;
-    
-    const overlay = document.getElementById('modalOverlay');
-    overlay.classList.add('active');
-    document.body.appendChild(modal);
-}
-
-function closeModifyModal() {
-    const modal = document.getElementById('modifyPositionModal');
-    const overlay = document.getElementById('modalOverlay');
-    
-    if (modal) modal.remove();
-    if (overlay) overlay.classList.remove('active');
-}
-
-async function savePositionModification(positionId) {
-    const stopLoss = parseFloat(document.getElementById('modifyStopLoss').value) || null;
-    const takeProfit = parseFloat(document.getElementById('modifyTakeProfit').value) || null;
-    
+async function closePosition(positionId) {
+    if (!(await uiConfirm('Close this position?\nThe bot sells it at the current market price.'))) return;
     try {
-        const result = await apiPost('/api/position/modify', {
-            position_id: positionId,
-            stop_loss: stopLoss,
-            take_profit: takeProfit
-        });
-        
-        if (result.success) {
-            showToast('success', 'Position modified successfully');
-            closeModifyModal();
-            loadPositions(); // Refresh positions
-        } else {
-            showToast('error', result.error || 'Failed to modify position');
-        }
-    } catch (error) {
-        console.error('Error modifying position:', error);
-        showToast('error', 'Failed to modify position');
-    }
-}
-
-async function modifyCurrentPosition() {
-    if (currentPositionId) {
-        await modifyPosition(currentPositionId);
+        const r = await apiPost('/api/position/close', { position_id: positionId });
+        showToast(r.success ? 'success' : 'error', r.message || r.error || 'Failed to close position');
+        loadPositions();
+    } catch (e) {
+        showToast('error', 'Failed to close position: ' + e.message);
     }
 }
 
 async function closeCurrentPosition() {
-    if (currentPositionId) {
-        closePositionModal();
-        await closePosition(currentPositionId);
-    }
+    const id = currentPositionId;
+    closePositionModal();
+    if (id) await closePosition(id);
 }
 
-async function closeAllPositions() {
-    const confirmed = await showConfirmation(
-        'Emergency Exit — ALL Modules',
-        `This triggers the global emergency-exit kill switch, closing ` +
-        `positions across ALL enabled modules (DEX, Futures, Solana, Sniper, ` +
-        `Arbitrage, Copy Trading, AI), not just the ${currentPositions.length} ` +
-        `DEX positions shown on this page. Continue?`
-    );
-    
-    if (!confirmed) return;
-    
-    try {
-        const response = await apiPost('/api/bot/emergency-exit', {});
-        if (response.success) {
-            showToast('success', response.message);
-            await loadPositions();
-        }
-    } catch (error) {
-        showToast('error', 'Failed to close all positions');
-    }
-}
 
 function refreshPositions() {
     loadPositions();

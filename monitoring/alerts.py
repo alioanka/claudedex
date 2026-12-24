@@ -5,7 +5,7 @@ Multi-channel notification system for critical events and performance updates
 
 import asyncio
 import logging
-from typing import Dict, List, Optional, Any, Callable, Set
+from typing import Dict, List, Optional, Any, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -15,6 +15,8 @@ import aiohttp
 from collections import deque, defaultdict
 import hashlib
 import hmac
+from monitoring.module_stats import usd
+from security.redaction import redact_secrets
 from utils.helpers import retry_async
 
 logger = logging.getLogger(__name__)
@@ -132,8 +134,16 @@ class AlertsSystem:
     Comprehensive alerts and notification system
     """
     
-    def __init__(self, config: Optional[Dict] = None):
-        """Initialize alerts system"""
+    def __init__(self, config: Optional[Dict] = None, module: str = 'system'):
+        """Initialize alerts system.
+
+        ``module`` tags every Telegram alert so it routes through the
+        Wave-19 ``TelegramNotificationEngine`` to the correct per-module
+        forum topic (instead of the legacy single chat_id channel). The
+        DEX subprocess and ``AlertManager`` both construct this with their
+        own module name; default ``'system'`` keeps old callers working.
+        """
+        self.module: str = (module or 'system').lower()
         self.config = config or self._default_config()
         self.alerts_queue: asyncio.Queue = asyncio.Queue()
         self.alerts_history: deque = deque(maxlen=1000)
@@ -788,7 +798,47 @@ class AlertsSystem:
 
     @retry_async(max_retries=3, delay=5, exponential_backoff=True)
     async def _send_telegram(self, alert: Alert) -> bool:
-        """Send alert via Telegram"""
+        """Send alert via Telegram.
+
+        Wave-19/notification-engine: route through the topic-aware
+        ``TelegramNotificationEngine`` first so the alert lands in this
+        module's forum topic (keyed by ``self.module``) instead of the
+        legacy single chat_id channel. Falls back to the direct
+        per-channel send below when the engine is not configured
+        (empty ``telegram_group_id``) or the send is suppressed/fails.
+        """
+        try:
+            from monitoring.notification_engine import (
+                get_engine, format_header, escape_mdv2,
+            )
+            engine = get_engine()
+            cfg = await engine._load_config()
+            if cfg.notifications_enabled and cfg.telegram_group_id:
+                # Map AlertPriority -> notification level + category.
+                category = 'error' if alert.priority in (
+                    AlertPriority.HIGH, AlertPriority.CRITICAL
+                ) else 'trade'
+                level = {
+                    AlertPriority.LOW: 'info',
+                    AlertPriority.MEDIUM: 'info',
+                    AlertPriority.HIGH: 'warning',
+                    AlertPriority.CRITICAL: 'critical',
+                }.get(alert.priority, 'info')
+                title = 'Error' if category == 'error' else 'Alert'
+                header = format_header(self.module, title)
+                body = escape_mdv2(f"{alert.title}\n{alert.message}"[:1500])
+                text = f"{header}\n{body}"
+                sent = await engine.notify(self.module, category, text, level=level)
+                if sent:
+                    return True
+                # Suppressed (verbosity/throttle/de-dup) or routing failed.
+                # Do NOT double-send via the legacy channel when the engine
+                # is configured — the suppression was intentional.
+                return False
+        except Exception:
+            # Fall through to the legacy direct send below.
+            pass
+
         try:
             config = self.channel_configs.get(NotificationChannel.TELEGRAM)
             if not config or not config.enabled:
@@ -839,7 +889,7 @@ class AlertsSystem:
                 'parse_mode': 'MarkdownV2'  # Changed to MarkdownV2
             }
             
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
                 async with session.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=10)) as response:
                     if response.status == 200:
                         return True
@@ -886,7 +936,7 @@ class AlertsSystem:
             
             payload = {"embeds": [embed]}
             
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
                 async with session.post(webhook_url, json=payload) as response:
                     return response.status == 204
                     
@@ -921,17 +971,18 @@ class AlertsSystem:
             }
             
             # Add signature if secret provided
-            headers = {}
+            body = json.dumps(payload, default=str).encode()
+            headers = {"Content-Type": "application/json"}
             if secret:
                 signature = hmac.new(
                     secret.encode(),
-                    json.dumps(payload).encode(),
+                    body,
                     hashlib.sha256
                 ).hexdigest()
                 headers["X-Signature"] = signature
             
-            async with aiohttp.ClientSession() as session:
-                async with session.post(url, json=payload, headers=headers) as response:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+                async with session.post(url, data=body, headers=headers) as response:
                     return response.status in [200, 201, 202, 204]
                     
         except Exception as e:
@@ -1005,7 +1056,7 @@ class AlertsSystem:
             
             # If it's a list (misconfigured), return empty
             if isinstance(channel_priorities, list):
-                logger.warning(f"channel_priorities is a list, expected dict. Returning empty channels.")
+                logger.warning("channel_priorities is a list, expected dict. Returning empty channels.")
                 return []
             
             # If it's not a dict, return empty
@@ -1098,7 +1149,7 @@ class AlertsSystem:
     
     def _format_position_closed(self, position: Dict, pnl: Optional[Decimal]) -> str:
         """Format position closed message"""
-        pnl_str = f"${pnl:.2f}" if pnl else "Unknown"
+        pnl_str = usd(pnl) if pnl is not None else "Unknown"
         pnl_emoji = "🟢" if pnl and pnl > 0 else "🔴"
         
         return (
@@ -1142,7 +1193,7 @@ class AlertsSystem:
             f"**Spread:** {data.get('spread', 0):.2%}\n"
             f"**Est. Profit:** ${data.get('estimated_profit', 0):.2f}\n"
             f"**Gas Cost:** ${data.get('gas_cost', 0):.2f}\n"
-            f"**Net Profit:** ${data.get('net_profit', 0):.2f}"
+            f"**Net Profit:** {usd(data.get('net_profit', 0))}"
         )
     
     def _format_whale_movement(self, data: Dict) -> str:
@@ -1241,11 +1292,11 @@ class AlertsSystem:
         return (
             f"📊 **DAILY SUMMARY** 📊\n"
             f"_{datetime.utcnow().strftime('%Y-%m-%d')}_\n\n"
-            f"**P&L:** {pnl_emoji} ${pnl:+,.2f} ({metrics.get('roi', 0):+.2%})\n"
+            f"**P&L:** {pnl_emoji} {usd(pnl)} ({metrics.get('roi', 0):+.2%})\n"
             f"**Trades:** {metrics.get('total_trades', 0)}\n"
             f"**Win Rate:** {metrics.get('win_rate', 0):.1%}\n"
-            f"**Best Trade:** ${metrics.get('best_trade', 0):+,.2f}\n"
-            f"**Worst Trade:** ${metrics.get('worst_trade', 0):+,.2f}\n"
+            f"**Best Trade:** {usd(metrics.get('best_trade', 0))}\n"
+            f"**Worst Trade:** {usd(metrics.get('worst_trade', 0))}\n"
             f"**Open Positions:** {metrics.get('open_positions', 0)}\n"
             f"**Portfolio Value:** ${metrics.get('portfolio_value', 0):,.2f}\n"
             f"**Daily Volume:** ${metrics.get('volume', 0):,.2f}\n"
@@ -1258,14 +1309,14 @@ class AlertsSystem:
             f"📈 **WEEKLY REPORT** 📈\n"
             f"_Week of {(datetime.utcnow() - timedelta(days=7)).strftime('%Y-%m-%d')}_\n\n"
             f"**Performance**\n"
-            f"• Total P&L: ${metrics.get('weekly_pnl', 0):+,.2f}\n"
+            f"• Total P&L: {usd(metrics.get('weekly_pnl', 0))}\n"
             f"• ROI: {metrics.get('weekly_roi', 0):+.2%}\n"
             f"• Sharpe: {metrics.get('sharpe', 0):.2f}\n\n"
             f"**Trading Stats**\n"
             f"• Total Trades: {metrics.get('total_trades', 0)}\n"
             f"• Win Rate: {metrics.get('win_rate', 0):.1%}\n"
             f"• Avg Win: ${metrics.get('avg_win', 0):.2f}\n"
-            f"• Avg Loss: ${metrics.get('avg_loss', 0):.2f}\n"
+            f"• Avg Loss: {usd(metrics.get('avg_loss', 0))}\n"
             f"• Profit Factor: {metrics.get('profit_factor', 0):.2f}\n\n"
             f"**Risk Metrics**\n"
             f"• Max Drawdown: {metrics.get('max_drawdown', 0):.2%}\n"
@@ -1449,18 +1500,32 @@ class AlertsSystem:
 # (Replace the existing incomplete AlertManager at the end of the file)
 
 class AlertManager:
-    """Alert manager wrapper"""
-    
-    def __init__(self, config: Dict = None):
-        """Initialize with optional config"""
+    """Alert manager wrapper.
+
+    Wave-19: accepts an optional ``module`` name so that trade/error
+    notifications are routed through the central TelegramNotificationEngine
+    with a consistent module caption and topic-thread routing.  Falls back
+    to the existing AlertsSystem path when the engine is not available.
+    """
+
+    def __init__(self, config: Dict = None, module: str = 'system'):
+        """Initialize with optional config and module name."""
         self.config = config or {}
-        self.alerts_system = AlertsSystem(config)
-    
+        # Module name used for notification_engine routing (e.g. 'dex')
+        self.module: str = module.lower()
+        # Propagate the module label into AlertsSystem so its _send_telegram
+        # routes through the engine with the correct header + topic.
+        self.alerts_system = AlertsSystem(config, module=self.module)
+
+    def set_notification_engine_module(self, module: str):
+        """Override the module name used for topic routing."""
+        self.module = module.lower()
+
     async def initialize(self):
         """Initialize alert manager"""
         # Any initialization needed
         pass
-        
+
     async def send_alert(self, alert_type: str, message: str, priority: str = 'medium'):
         """Send generic alert"""
         priority_map = {
@@ -1469,7 +1534,7 @@ class AlertManager:
             'high': AlertPriority.HIGH,
             'critical': AlertPriority.CRITICAL
         }
-        
+
         await self.alerts_system.send_alert_internal(
             alert_type=AlertType.SYSTEM_ERROR,
             title=message[:50],
@@ -1477,30 +1542,52 @@ class AlertManager:
             priority=priority_map.get(priority, AlertPriority.MEDIUM),
             data={}
         )
-    
+
     async def send_critical(self, message: str):
         """Send critical alert"""
         await self.send_alert('critical', message, 'critical')
-    
+
     async def send_error(self, message: str):
-        """Send error alert"""
+        """Send error alert — also routed to NotificationEngine error topic."""
+        message = redact_secrets(str(message))
         await self.send_alert('error', message, 'high')
-    
+        # Route to notification engine (error topic with de-dup)
+        try:
+            from monitoring.notification_engine import get_engine, format_header, escape_mdv2
+            engine = get_engine()
+            header = format_header(self.module, 'Error')
+            body = escape_mdv2(message[:800])
+            text = f"{header}\n{body}"
+            await engine.notify(self.module, 'error', text, level='error')
+        except Exception:
+            pass
+
     async def send_warning(self, message: str):
         """Send warning alert"""
         await self.send_alert('warning', message, 'medium')
-    
+
     async def send_info(self, message: str):
         """Send info alert"""
         await self.send_alert('info', message, 'low')
-    
+
     async def send_trade_alert(self, message: str):
-        """Send trade alert"""
+        """Send trade alert — also routed to NotificationEngine module topic."""
         await self.alerts_system.send_trading_alert(
             event_type="position_opened",
             position={'message': message}
         )
-    
+        # Route to notification engine (trade topic with rate-limit / verbosity)
+        try:
+            from monitoring.notification_engine import get_engine, format_header, escape_mdv2
+            engine = get_engine()
+            header = format_header(self.module, 'Trade')
+            body = escape_mdv2(str(message)[:800])
+            sep = "\\-\\-\\-\\-\\-\\-\\-\\-\\-\\-\\-\\-\\-\\-\\-\\-"
+            text = f"{header}\n{sep}\n{body}"
+            await engine.notify(self.module, 'trade', text, level='info')
+        except Exception:
+            pass
+
     async def send_performance_summary(self, period: str, metrics: Dict):
         """Send performance summary"""
         await self.alerts_system.send_performance_summary(period, metrics)

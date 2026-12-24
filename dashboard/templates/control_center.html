@@ -1,0 +1,280 @@
+{% extends "base.html" %}
+
+{% block title %}Control Center - ClaudeDex{% endblock %}
+
+{% block extra_css %}
+  <style>
+  .cc-badge { padding: 2px 8px; border-radius: 10px; font-size: 0.7rem; font-weight: 700;
+              background: var(--bg-hover); color: var(--text-primary); }
+  .cc-b-live { background: var(--solid-success); } .cc-b-dry { background: var(--solid-primary); }
+  .cc-b-paused { background: var(--accent-warning); color: #1a1a1a; } .cc-b-off { background: var(--bg-hover); }
+  .cc-b-dis { background: var(--bg-hover); } .cc-b-kill { background: var(--solid-danger); }
+  </style>
+
+<style>
+  .cc-page { color: var(--text-primary, var(--text-primary)); }
+  .cc-header {
+    display: flex; flex-wrap: wrap; gap: 12px;
+    align-items: center; justify-content: space-between;
+    margin-bottom: 14px;
+  }
+  .cc-header h1 { margin: 0; font-size: 1.4rem; }
+  .cc-sub { color: var(--text-secondary, var(--text-secondary)); font-size: 0.85rem; }
+  .cc-killswitch-banner {
+    display: none; background: var(--soft-danger); border: 1px solid var(--accent-danger);
+    color: var(--accent-danger); padding: 10px 14px; border-radius: 8px;
+    margin-bottom: 14px; font-weight: 600;
+  }
+  .cc-state {
+    padding: 18px; text-align: center; border-radius: 10px;
+    background: var(--bg-secondary, var(--bg-secondary));
+    border: 1px solid var(--border-color, var(--border-color));
+    color: var(--text-secondary, var(--text-secondary)); margin-bottom: 14px;
+  }
+  .cc-state.error { border-color: var(--accent-danger); color: var(--accent-danger); }
+  .cc-state button {
+    margin-left: 10px; background: var(--accent-primary, var(--accent-primary));
+    color: var(--text-primary); border: none; border-radius: 6px;
+    padding: 4px 12px; cursor: pointer;
+  }
+  .cc-grid {
+    display: grid; gap: 14px; margin-bottom: 20px;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 290px), 1fr));
+  }
+  .cc-card {
+    background: var(--bg-secondary, var(--bg-secondary));
+    border: 1px solid var(--border-color, var(--border-color));
+    border-radius: 10px; padding: 14px;
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .cc-card-head {
+    display: flex; align-items: center;
+    justify-content: space-between; gap: 8px;
+  }
+  .cc-card-head .name { font-weight: 700; font-size: 1rem; }
+  .cc-badges { display: flex; gap: 6px; flex-wrap: wrap; }
+  .cc-badge {
+    font-size: 0.68rem; font-weight: 700; letter-spacing: 0.04em;
+    padding: 3px 8px; border-radius: 999px; text-transform: uppercase;
+    border: 1px solid transparent;
+  }
+  .cc-badge.running   { background: var(--soft-success); color: var(--accent-success); border-color: transparent; }
+  .cc-badge.live      { background: var(--solid-danger); color: #fff; border-color: transparent; }
+  .cc-badge.dry_run   { background: rgba(59,130,246,.15); color: var(--accent-primary); border-color: var(--accent-primary); }
+  .cc-badge.paused    { background: rgba(245,158,11,.15); color: var(--accent-warning); border-color: var(--accent-warning); }
+  .cc-badge.offline   { background: rgba(148,163,184,.15); color: var(--text-secondary); border-color: var(--border-color); }
+  .cc-badge.disabled  { background: rgba(148,163,184,.10); color: var(--text-muted); border-color: var(--border-color); }
+  .cc-badge.killswitch{ background: rgba(220,38,38,.18); color: var(--accent-danger); border-color: var(--accent-danger); }
+  .cc-badge.unknown   { background: rgba(148,163,184,.10); color: var(--text-secondary); border-color: var(--border-color); }
+  .cc-metrics {
+    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px;
+  }
+  .cc-metric {
+    background: var(--bg-tertiary, var(--bg-primary)); border-radius: 6px;
+    padding: 6px 8px; text-align: center;
+  }
+  .cc-metric .lbl {
+    display: block; font-size: 0.62rem; text-transform: uppercase;
+    letter-spacing: 0.05em; color: var(--text-secondary, var(--text-secondary));
+  }
+  .cc-metric .val {
+    font-family: ui-monospace, Menlo, monospace;
+    font-size: 0.85rem; font-weight: 600;
+  }
+  .cc-metric .val.pos { color: var(--accent-success); }
+  .cc-metric .val.neg { color: var(--accent-danger); }
+  .cc-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+  .cc-actions button {
+    border: 1px solid var(--border-color, var(--border-color));
+    background: var(--bg-tertiary, var(--bg-primary));
+    color: var(--text-primary, var(--text-primary));
+    border-radius: 6px; padding: 5px 10px; font-size: 0.75rem;
+    cursor: pointer; display: inline-flex; align-items: center; gap: 5px;
+  }
+  .cc-actions button:hover { border-color: var(--accent-primary, var(--accent-primary)); }
+  .cc-actions button:disabled { opacity: 0.45; cursor: not-allowed; }
+  .cc-actions button.warn { color: var(--accent-warning); }
+  .cc-actions button.ok { color: var(--accent-success); }
+  .cc-section {
+    background: var(--bg-secondary, var(--bg-secondary));
+    border: 1px solid var(--border-color, var(--border-color));
+    border-radius: 10px; padding: 16px; margin-bottom: 20px;
+  }
+  .cc-section h2 { font-size: 1.05rem; margin: 0 0 4px 0; }
+  .cc-section .hint { color: var(--text-secondary, var(--text-secondary)); font-size: 0.78rem; margin-bottom: 12px; }
+  .cc-range { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
+  .cc-range button {
+    border: 1px solid var(--border-color, var(--border-color));
+    background: var(--bg-tertiary, var(--bg-primary));
+    color: var(--text-secondary, var(--text-secondary));
+    border-radius: 6px; padding: 5px 14px; font-size: 0.8rem; cursor: pointer;
+  }
+  .cc-range button.active {
+    background: var(--accent-primary, var(--accent-primary)); color: var(--text-primary);
+    border-color: var(--accent-primary, var(--accent-primary));
+  }
+  .cc-table-wrap { overflow-x: auto; }
+  .cc-table { width: 100%; border-collapse: collapse; font-size: 0.82rem; }
+  .cc-table th, .cc-table td {
+    padding: 7px 10px; text-align: right;
+    border-bottom: 1px solid var(--border-color, var(--border-color));
+    white-space: nowrap;
+  }
+  .cc-table th:first-child, .cc-table td:first-child { text-align: left; }
+  .cc-table th {
+    background: var(--bg-tertiary, var(--bg-primary)); font-weight: 600;
+    color: var(--text-secondary, var(--text-secondary));
+  }
+  .cc-table td.num { font-family: ui-monospace, Menlo, monospace; }
+  .cc-table td.pos { color: var(--accent-success); }
+  .cc-table td.neg { color: var(--accent-danger); }
+  .cc-chart-wrap { position: relative; height: 300px; margin-top: 14px; }
+  .cc-meta-decision {
+    font-size: 0.7rem; font-weight: 700; padding: 2px 8px;
+    border-radius: 999px; text-transform: uppercase;
+  }
+  .cc-meta-decision.activate, .cc-meta-decision.keep { background: rgba(16,185,129,.15); color: var(--accent-success); }
+  .cc-meta-decision.pause, .cc-meta-decision.deactivate { background: rgba(245,158,11,.15); color: var(--accent-warning); }
+  .cc-meta-decision.other { background: rgba(148,163,184,.15); color: var(--text-secondary); }
+  @media (max-width: 600px) {
+    .cc-grid { grid-template-columns: 1fr; }
+    .cc-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="cc-page">
+  <div class="cc-header">
+    <div>
+      <h1><i class="fas fa-satellite-dish"></i> Control Center</h1>
+      <div class="cc-sub">
+        Runtime state, P&amp;L in USD and controls of every module. Each P&amp;L is either real or paper, as marked; the two are never added up.
+      </div>
+    </div>
+  </div>
+
+  <div id="cc-killswitch" class="cc-killswitch-banner" role="alert">
+    <i class="fas fa-skull-crossbones"></i>
+    KILL SWITCH ACTIVE — all live execution is blocked (logs/.killswitch).
+  </div>
+
+  <!-- 1. Unified module overview -->
+  <div id="cc-overview-state" class="cc-state">Loading modules…</div>
+  <div id="cc-grid" class="cc-grid" style="display:none;"></div>
+
+  <!-- 2. Cross-module performance -->
+  <div class="cc-section">
+    <h2><i class="fas fa-chart-line"></i> Cross-Module Performance</h2>
+    <div class="hint">
+      Closed trades only, in USD. Each row uses one kind of result, real or paper, as marked:
+      real once the module has real trades, paper before that.
+    </div>
+    <div class="cc-range" id="cc-range" role="group" aria-label="Time range">
+      <button data-days="1">Today</button>
+      <button data-days="7" class="active">7D</button>
+      <button data-days="30">30D</button>
+      <button data-days="90">90D</button>
+      <button data-days="0">All</button>
+    </div>
+    <div id="cc-perf-state" class="cc-state">Loading performance…</div>
+    <div id="cc-perf-body" style="display:none;">
+      <div class="cc-table-wrap">
+        <table class="cc-table" id="cc-perf-table">
+          <thead>
+            <tr>
+              <th>Module</th><th>Mode</th><th>Trades</th><th>PnL</th>
+              <th>Win rate</th><th>Expectancy</th><th>Profit factor</th>
+              <th>Max DD</th><th>Sharpe/trade</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <div class="cc-chart-wrap">
+        <canvas id="cc-perf-chart" aria-label="Cumulative PnL per module"></canvas>
+      </div>
+    </div>
+  </div>
+
+  <!-- 2b. Intelligence & Ops modules (Waves 26+) -->
+  <div class="cc-section" id="cc-aux-section" style="display:none;">
+    <h2><i class="fas fa-brain"></i> Intelligence &amp; Ops Modules</h2>
+    <div class="hint">
+      Advisory / data / control-plane modules. Status comes from the same
+      honest probes as the trading grid; 24h activity is rows written to the
+      module's primary output table. Click a name for its data panel.
+    </div>
+    <div class="cc-table-wrap">
+      <table class="cc-table" id="cc-aux-table">
+        <thead>
+          <tr>
+            <th>Module</th><th>Category</th><th>Status</th>
+            <th>24h activity</th><th>Total rows</th><th>Port</th><th></th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </div>
+  <script>
+  (function () {
+      'use strict';
+      const STATUS_CLS = { live: 'cc-b-live', dry_run: 'cc-b-dry', paused: 'cc-b-paused',
+                           offline: 'cc-b-off', disabled: 'cc-b-dis', killswitch: 'cc-b-kill' };
+      async function loadAux() {
+          let data;
+          try {
+              const r = await fetch('/api/aux-modules/overview');
+              data = await r.json();
+          } catch (e) { return; } // fail-soft: section stays hidden
+          const mods = (data && data.data) || [];
+          if (!mods.length) return;
+          const tbody = document.querySelector('#cc-aux-table tbody');
+          tbody.innerHTML = mods.map(m => {
+              const st = escHtml((m.status || 'unknown').replace('_', ' ').toUpperCase());
+              return '<tr>'
+                  + '<td><a href="/module/' + escHtml(m.key) + '">' + escHtml(m.name) + '</a></td>'
+                  + '<td>' + escHtml(m.category) + '</td>'
+                  + '<td><span class="cc-badge ' + (STATUS_CLS[m.status] || '') + '">' + st + '</span></td>'
+                  + '<td>' + (m.rows_24h == null ? '—' : escHtml(m.rows_24h)) + '</td>'
+                  + '<td>' + (m.rows_total == null ? '—' : escHtml(m.rows_total)) + '</td>'
+                  + '<td>' + escHtml(m.health_port) + '</td>'
+                  + '<td>' + (m.config_type
+                      ? '<a href="/config/' + escHtml(m.config_type) + '" title="Settings"><i class="fas fa-sliders-h"></i></a>'
+                      : '') + '</td>'
+                  + '</tr>';
+          }).join('');
+          document.getElementById('cc-aux-section').style.display = '';
+      }
+      document.addEventListener('DOMContentLoaded', loadAux);
+      setInterval(loadAux, 60000);
+  })();
+  </script>
+
+  <!-- 3. Meta controller surface (read-only; hidden when absent) -->
+  <div class="cc-section" id="cc-meta-section" style="display:none;">
+    <h2><i class="fas fa-robot"></i> Meta Controller Decisions</h2>
+    <div class="hint">
+      Read-only view of the meta controller's self-decisions
+      (activate / keep / pause) with per-module health scores. The
+      dashboard never acts on these — they are surfaced for transparency.
+    </div>
+    <div class="cc-table-wrap">
+      <table class="cc-table" id="cc-meta-table">
+        <thead>
+          <tr>
+            <th>Module</th><th>Decision</th><th>Health</th>
+            <th>Confidence</th><th>Rationale</th><th>When</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script src="/static/js/control_center.js?v={{ asset_version or 'dev' }}"></script>
+{% endblock %}

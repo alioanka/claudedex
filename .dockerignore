@@ -1,63 +1,56 @@
-# Python
-venv/
-venv3.*/
-env/
-ENV/
-__pycache__/
-*.py[cod]
-*$py.class
-*.so
-.Python
-*.egg-info/
-dist/
-build/
+# Never in an image layer: mounted at run time instead.
+.env
+.env.*
+**/.env
+**/.env.*
+**/.encryption_key*
+**/*.key
+**/*.pem
+**/*.pfx
+**/*.p12
+**/*.fernet
+**/*.secret
+**/private_key.txt
+**/secret_key.txt
+**/wallet_keys.json
+**/mnemonic.txt
+**/seed_phrase.txt
+**/wallet_backups/
+**/deployment_keys/
+secrets/
+backup/
+backups/
 
-# Git
 .git/
+.github/
+.claude/
 .gitignore
-
-# IDE
-.vscode/
-.idea/
-*.swp
-*.swo
-
-# Logs
-logs/
-*.log
-
-# Data
-*.db
-*.sqlite
-*.sqlite3
-
-# Temp
-*.tmp
-*.temp
-.cache/
-
-# Large files
-*.tar
-*.zip
-*.gz
-
-# Docker
+docs/
+**/*.md
+kubernetes/
 Dockerfile*
-docker-compose*.yml
+docker-compose*
 .dockerignore
 
-# Docs
-docs/
-*.md
-README.md
+venv/
+.venv/
+**/__pycache__/
+**/*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.benchmarks/
+.cache/
 
-# Tests — we DO ship tests/ into the image so preflight.sh and CI can
-# run them inside the container. The footprint is small (a few hundred
-# KB of .py) and operators rely on `docker compose exec trading-bot
-# pytest tests/unit/...` for fast validation. Re-exclude only the
-# heavyweight test fixtures / data if needed.
-
-# Backups
-*.backup
-*.bak
-*.old
+logs/
+data/kronos/
+**/*.log
+**/*.dump
+**/*.db
+**/*.sqlite*
+**/*.tar
+**/*.zip
+**/*.gz
+**/*.bak
+**/*.backup
+**/*.old
+**/*.tmp

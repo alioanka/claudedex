@@ -1,181 +1,81 @@
 <!DOCTYPE html>
-<html lang="en">
+<!-- Sent as a file, not rendered by Jinja. -->
+<html lang="en" data-bs-theme="dark">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Login - ClaudeDex Trading Bot</title>
-    <link rel="stylesheet" href="/static/css/login.css">
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css">
+    <title>Log in - ClaudeDex</title>
+    <link rel="stylesheet" href="/static/vendor/bootstrap.min.css">
+    <link rel="stylesheet" href="/static/css/ui.css">
 </head>
-<body>
-    <div class="login-container">
-        <div class="login-card">
-            <div class="login-header">
-                <i class="fas fa-robot"></i>
-                <h1>ClaudeDex Bot</h1>
-                <p>Secure Trading Dashboard</p>
+<body class="login-page">
+    <main class="login-card">
+        <h1>ClaudeDex</h1>
+        <p class="text-muted">Trading console</p>
+        <form id="loginForm">
+            <div class="form-group">
+                <label class="form-label" for="username">Username</label>
+                <input class="form-control" id="username" name="username" required autocomplete="username" autofocus>
             </div>
-
-            <form id="loginForm" class="login-form">
-                <div class="form-group">
-                    <label for="username">
-                        <i class="fas fa-user"></i>
-                        Username
-                    </label>
-                    <input
-                        type="text"
-                        id="username"
-                        name="username"
-                        required
-                        autocomplete="username"
-                        placeholder="Enter your username"
-                        autofocus
-                    >
+            <div class="form-group">
+                <label class="form-label" for="password">Password</label>
+                <div class="login-password">
+                    <input class="form-control" type="password" id="password" name="password" required autocomplete="current-password">
+                    <button class="btn btn-secondary" type="button" id="togglePassword">Show</button>
                 </div>
-
-                <div class="form-group">
-                    <label for="password">
-                        <i class="fas fa-lock"></i>
-                        Password
-                    </label>
-                    <div class="password-input">
-                        <input
-                            type="password"
-                            id="password"
-                            name="password"
-                            required
-                            autocomplete="current-password"
-                            placeholder="Enter your password"
-                        >
-                        <button type="button" class="toggle-password" onclick="togglePassword()">
-                            <i class="fas fa-eye" id="toggleIcon"></i>
-                        </button>
-                    </div>
-                </div>
-
-                <div class="form-group" id="totpGroup" style="display: none;">
-                    <label for="totp_code">
-                        <i class="fas fa-key"></i>
-                        2FA Code
-                    </label>
-                    <input
-                        type="text"
-                        id="totp_code"
-                        name="totp_code"
-                        placeholder="Enter 6-digit code"
-                        maxlength="6"
-                        pattern="[0-9]{6}"
-                        autocomplete="one-time-code"
-                    >
-                    <small>Enter the 6-digit code from your authenticator app</small>
-                </div>
-
-                <div id="errorMessage" class="error-message" style="display: none;"></div>
-
-                <button type="submit" class="login-button" id="loginButton">
-                    <i class="fas fa-sign-in-alt"></i>
-                    Log In
-                </button>
-
-                <div class="login-footer">
-                    <small>
-                        <i class="fas fa-shield-alt"></i>
-                        Secured with end-to-end encryption
-                    </small>
-                </div>
-            </form>
-        </div>
-    </div>
+            </div>
+            <div class="form-group" id="totpGroup" hidden>
+                <label class="form-label" for="totp_code">Authenticator code</label>
+                <input class="form-control" id="totp_code" name="totp_code" inputmode="numeric" maxlength="6" pattern="[0-9]{6}" autocomplete="one-time-code">
+            </div>
+            <div id="errorMessage" class="alert alert-danger" role="alert" hidden></div>
+            <button type="submit" class="btn btn-primary w-100" id="loginButton">Log in</button>
+        </form>
+    </main>
 
     <script>
-        const loginForm = document.getElementById('loginForm');
-        const errorMessage = document.getElementById('errorMessage');
-        const loginButton = document.getElementById('loginButton');
-        const totpGroup = document.getElementById('totpGroup');
-        let requires2FA = false;
+    const $ = id => document.getElementById(id);
 
-        loginForm.addEventListener('submit', async (e) => {
-            e.preventDefault();
+    function showError(message) {
+        $('errorMessage').textContent = message;
+        $('errorMessage').hidden = false;
+    }
 
-            const username = document.getElementById('username').value;
-            const password = document.getElementById('password').value;
-            const totp_code = document.getElementById('totp_code').value;
+    $('togglePassword').onclick = e => {
+        const show = $('password').type === 'password';
+        $('password').type = show ? 'text' : 'password';
+        e.target.textContent = show ? 'Hide' : 'Show';
+    };
 
-            // Disable button and show loading
-            loginButton.disabled = true;
-            loginButton.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Logging in...';
-            errorMessage.style.display = 'none';
-
-            try {
-                const response = await fetch('/api/auth/login', {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json'
-                    },
-                    body: JSON.stringify({
-                        username,
-                        password,
-                        totp_code: totp_code || null
-                    })
-                });
-
-                const data = await response.json();
-
-                if (response.ok && data.success) {
-                    // Success - redirect to dashboard
-                    window.location.href = '/';
-                } else {
-                    // Check if 2FA is required
-                    if (data.error === '2FA code required') {
-                        requires2FA = true;
-                        totpGroup.style.display = 'block';
-                        document.getElementById('totp_code').focus();
-                        showError('Please enter your 2FA code');
-                    } else {
-                        showError(data.error || 'Login failed');
-                    }
-
-                    // Re-enable button
-                    loginButton.disabled = false;
-                    loginButton.innerHTML = '<i class="fas fa-sign-in-alt"></i> Log In';
-                }
-            } catch (error) {
-                console.error('Login error:', error);
-                showError('Network error. Please try again.');
-
-                // Re-enable button
-                loginButton.disabled = false;
-                loginButton.innerHTML = '<i class="fas fa-sign-in-alt"></i> Log In';
+    $('loginForm').onsubmit = async e => {
+        e.preventDefault();
+        $('loginButton').disabled = true;
+        $('errorMessage').hidden = true;
+        try {
+            const r = await fetch('/api/auth/login', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    username: $('username').value, password: $('password').value, totp_code: $('totp_code').value || null,
+                }),
+            });
+            const d = await r.json();
+            if (r.ok && d.success) {
+                location.href = '/';
+                return;
             }
-        });
-
-        function showError(message) {
-            errorMessage.textContent = message;
-            errorMessage.style.display = 'block';
-
-            // Auto-hide after 5 seconds
-            setTimeout(() => {
-                errorMessage.style.display = 'none';
-            }, 5000);
-        }
-
-        function togglePassword() {
-            const passwordInput = document.getElementById('password');
-            const toggleIcon = document.getElementById('toggleIcon');
-
-            if (passwordInput.type === 'password') {
-                passwordInput.type = 'text';
-                toggleIcon.className = 'fas fa-eye-slash';
+            if (d.error === '2FA code required') {
+                $('totpGroup').hidden = false;
+                $('totp_code').focus();
+                showError('Enter the 6-digit code from your authenticator app.');
             } else {
-                passwordInput.type = 'password';
-                toggleIcon.className = 'fas fa-eye';
+                showError(d.error || 'Login failed.');
             }
+        } catch (err) {
+            showError('The dashboard did not answer. Try again.');
         }
-
-        // Focus on username on load
-        window.addEventListener('load', () => {
-            document.getElementById('username').focus();
-        });
+        $('loginButton').disabled = false;
+    };
     </script>
 </body>
 </html>

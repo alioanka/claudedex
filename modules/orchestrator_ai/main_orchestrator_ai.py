@@ -51,17 +51,37 @@ for h in logger.handlers:
     engine_logger.addHandler(h)
 
 
+async def _start_health_server(port: int, status: dict) -> None:
+    """/health for liveness, /status for the last tick. A busy port is not fatal."""
+    from aiohttp import web
+
+    async def health(_req):
+        return web.json_response({"status": "ok", "module": status["module"]})
+
+    async def full_status(_req):
+        return web.json_response({"status": "ok", **status})
+
+    app = web.Application()
+    app.add_routes([web.get('/health', health), web.get('/status', full_status)])
+    runner = web.AppRunner(app)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, '0.0.0.0', port).start()
+        logger.info("   Health server on :%d", port)
+    except OSError as exc:
+        logger.warning("health server cannot bind :%d: %s", port, exc)
+
+
 async def main() -> None:
-    logger.info("🤖 Orchestrator AI Module Starting...")
+    logger.info("Orchestrator AI Module Starting...")
     logger.info(f"   Working dir: {Path.cwd()}")
     logger.info(f"   Log dir: {log_dir.absolute()}")
     # This module never trades — DRY_RUN is irrelevant. But honor the
     # kill-switch poll so the dashboard can stop it cleanly.
     from core.dry_run import start_killswitch_poller
-    try:
-        start_killswitch_poller()
-    except Exception:
-        pass
+    from core.heartbeat import start_heartbeat
+    start_killswitch_poller()
+    start_heartbeat()
 
     # DB pool reuse: connect via the same path every other module uses.
     import asyncpg
@@ -96,7 +116,7 @@ async def main() -> None:
     # operator sees one recommendation per module per tick. Default 5.
     min_trades_for_score = int(os.getenv('ORCHESTRATOR_MIN_TRADES_FOR_SCORE', '5'))
 
-    from modules.orchestrator_ai.core.orchestrator_engine import run_loop
+    from modules.orchestrator_ai.core.orchestrator_engine import STATUS, run_loop
     from modules.orchestrator_ai.core.market_state import MarketStateCache
 
     # 5-minute cache matches the default tick interval, so we hit
@@ -108,6 +128,8 @@ async def main() -> None:
     async def market_state_getter():
         state = await market_cache.get()
         return state.btc_24h_change_pct
+
+    await _start_health_server(int(os.getenv('ORCHESTRATOR_AI_HEALTH_PORT', '8106')), STATUS)
 
     try:
         await run_loop(
@@ -123,4 +145,7 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:  # how main.py stops a module; main() has cleaned up
+        pass

@@ -1,27 +1,28 @@
-# ⚠️  IMPORTANT: Database Persistence
-# - Use: docker-compose up -d --build           (REBUILDS code, KEEPS data ✅)
-# - Avoid: docker-compose down -v               (WIPES ALL DATA including admin user & secrets ❌)
+# First start:
+#   ./scripts/setup_secrets.sh && ./scripts/setup_encryption_key.sh
+#   cp .env.example .env        # DRY_RUN=true is the default
+#   docker compose up -d --build
 #
-# 🔐 SECURITY SETUP (run once before first start):
-#   1. Create secrets directory: mkdir -p ./secrets && chmod 700 ./secrets
-#   2. Create secret files:
-#      echo "your_db_user" > ./secrets/db_user
-#      echo "your_strong_db_password" > ./secrets/db_password
-#      echo "your_strong_redis_password" > ./secrets/redis_password
-#   3. Set permissions: chmod 600 ./secrets/*
-#   4. Add to .gitignore: echo "secrets/" >> .gitignore
-#
-# 🏗️  MODULAR ARCHITECTURE:
-# - main.py: Orchestrator that manages all trading modules
-# - main_dex.py: DEX Trading Module (EVM chains)
-# - futures_trading/main_futures.py: Futures Trading Module
-# - solana_trading/main_solana.py: Solana Trading Module
+# Update:   git pull && docker compose up -d --build   (keeps all data)
+# Settings: edit .env, then docker compose restart trading-bot
+# NEVER:    docker compose down -v                     (deletes the database)
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "3"
 
 services:
   postgres:
-    image: timescale/timescaledb:latest-pg14
+    # A volume written by a newer TimescaleDB cannot be opened by an older one.
+    # Before pinning, read the version in use:
+    #   docker exec trading-postgres psql -U <db_user> tradingbot -c '\dx timescaledb'
+    image: ${POSTGRES_IMAGE:-timescale/timescaledb:latest-pg14}
     container_name: trading-postgres
     restart: unless-stopped
+    command: ["postgres", "-c", "max_connections=200"]
+    stop_grace_period: 60s
     environment:
       POSTGRES_DB: tradingbot
       POSTGRES_USER_FILE: /run/secrets/db_user
@@ -37,27 +38,18 @@ services:
     networks:
       - trading-network
     healthcheck:
-      # -U avoids the FATAL: role "root" log spam (~8.6k lines/day at
-      # 10s interval) when pg_isready defaults to the in-container OS
-      # user (root). Auth failure didn't break the health check —
-      # pg_isready returns OK on connection-refused — but the log
-      # noise hid real errors. Reads the same secret the app uses.
       test: ["CMD-SHELL", "pg_isready -U $$(cat /run/secrets/db_user) -d tradingbot"]
       interval: 10s
       timeout: 5s
       retries: 5
-    logging:
-      driver: json-file
-      options:
-        max-size: "100m"
-        max-file: "3"
+    logging: *logging
 
   redis:
     image: redis:7-alpine
     container_name: trading-redis
     restart: unless-stopped
     command: >
-      sh -c "redis-server --appendonly yes --requirepass $$(cat /run/secrets/redis_password)"
+      sh -c "exec redis-server --appendonly yes --requirepass $$(cat /run/secrets/redis_password)"
     secrets:
       - redis_password
     volumes:
@@ -66,68 +58,64 @@ services:
       - "127.0.0.1:6379:6379"
     networks:
       - trading-network
-    logging:
-      driver: json-file
-      options:
-        max-size: "100m"
-        max-file: "3"
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=$$(cat /run/secrets/redis_password) redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    logging: *logging
 
   trading-bot:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    build: .
     container_name: trading-bot
-    restart: "no"
-    # Resource ceiling — even if a Python subprocess leaks badly, the
-    # kernel OOM-killer reaps the container instead of taking the
-    # whole VPS down. 4 GB / 3 CPUs is generous for the current
-    # SNIPER+ARBITRAGE workload (steady-state ~1.3 GB total).
-    mem_limit: 4g
-    memswap_limit: 4g
+    # Survives crashes and host reboots; `docker compose stop` still keeps it down.
+    restart: unless-stopped
+    init: true
+    # The orchestrator gives modules 25s to finish, then stops the stragglers.
+    stop_grace_period: 60s
+    # The kernel kills the largest module here instead of freezing the host.
+    mem_limit: ${BOT_MEM_LIMIT:-6g}
+    memswap_limit: ${BOT_MEM_LIMIT:-6g}
     cpus: 3.0
+    pids_limit: 2048
+    security_opt:
+      - no-new-privileges:true
+    # For the entrypoint's root step, and KILL so that docker's init may pass
+    # SIGTERM on to the unprivileged bot. The bot itself runs without any.
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, KILL, SETGID, SETUID, SETPCAP]
     ports:
-      - "8080:8080"
+      # The dashboard controls trading, so it listens on this machine only. Reach
+      # it with `ssh -L 8080:127.0.0.1:8080 <server>`, a VPN, or a TLS proxy.
+      # DASHBOARD_BIND=0.0.0.0 in .env publishes it without TLS: firewall it then.
+      - "${DASHBOARD_BIND:-127.0.0.1}:8080:8080"
     environment:
-      # Non-sensitive configuration
       DB_HOST: postgres
       DB_PORT: 5432
       DB_NAME: tradingbot
       LOG_LEVEL: INFO
-      PYTHONUNBUFFERED: "1"
-      # Module Enable/Disable Flags
-      DEX_MODULE_ENABLED: ${DEX_MODULE_ENABLED:-true}
-      FUTURES_MODULE_ENABLED: ${FUTURES_MODULE_ENABLED:-false}
-      SOLANA_MODULE_ENABLED: ${SOLANA_MODULE_ENABLED:-false}
+      # No module flags here: values are fixed when the container is created and
+      # win over .env, so `docker compose restart` would ignore a changed flag.
+    # The entrypoint copies /run/host to the places the bot reads.
     secrets:
-      - db_user
-      - db_password
-      - redis_password
+      - {source: db_user, target: /run/host/secrets/db_user}
+      - {source: db_password, target: /run/host/secrets/db_password}
+      - {source: redis_password, target: /run/host/secrets/redis_password}
     volumes:
+      - ./.env:/run/host/.env:ro
+      - ./.encryption_key:/run/host/.encryption_key:ro
       - ./logs:/app/logs
       - ./data:/app/data
-      - ./config:/app/config
       - ./models:/app/models
-      - ./.encryption_key:/app/.encryption_key:ro
-      # Mounting .env as a volume overrides the version baked into the
-      # image at build time. Edit .env on host then either:
-      #   - `docker compose restart trading-bot` (re-runs Python with new env)
-      #   - `docker compose down && docker compose up -d` (clean recycle)
-      # NOT required: rebuild (`--build`). Only needed for Python code changes.
-      - ./.env:/app/.env:ro
     depends_on:
       postgres:
         condition: service_healthy
       redis:
-        condition: service_started
+        condition: service_healthy
     networks:
       - trading-network
-    logging:
-      driver: json-file
-      options:
-        max-size: "100m"
-        max-file: "3"
+    logging: *logging
 
-# Docker secrets - stored in files, not in git
 secrets:
   db_user:
     file: ./secrets/db_user

@@ -1,0 +1,172 @@
+{% extends "base.html" %}
+{% block title %}Advisor — KAP Disclosures{% endblock %}
+
+{% block extra_css %}
+<style>
+  .adv-filter-bar {
+    display: flex; flex-wrap: wrap; gap: .6rem; margin-bottom: 1rem; align-items: center;
+  }
+
+  .pol-badge { font-size:.66rem; font-weight:700; padding:.18rem .55rem; border-radius:20px; white-space:nowrap; }
+  .pol-strong_positive { background:rgba(0,227,150,.22); color:var(--accent-success); }
+  .pol-positive        { background:rgba(0,227,150,.13); color:var(--accent-success); }
+  .pol-neutral         { background:rgba(254,176,25,.15); color:var(--accent-warning); }
+  .pol-negative        { background:rgba(255,69,96,.13);  color:var(--accent-danger); }
+  .pol-very_negative   { background:rgba(255,69,96,.25);  color:var(--accent-danger); }
+  .pol-unclassified    { background:rgba(136,136,136,.15); color:var(--text-muted); }
+
+  .stage-rule { color:var(--accent-success); }
+  .stage-llm  { color:var(--accent-warning); }
+  .stage-unclassified, .stage-none { color:var(--text-muted); }
+
+  .kap-subject {
+    max-width: 360px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    font-size: .8rem; color:var(--text-secondary);
+  }
+  .kap-subject:hover { color:var(--text-primary); white-space: normal; max-width:none; }
+
+  .kap-table td, .kap-table th { vertical-align:middle; font-size:.82rem; }
+  .kap-table th { text-transform:uppercase; letter-spacing:.05em; font-size:.7rem; color:var(--text-muted); }
+
+  .kap-disclaimer {
+    background:rgba(254,176,25,.08); border:1px solid rgba(254,176,25,.3);
+    border-radius:8px; padding:.7rem 1rem; margin-bottom:1rem; font-size:.82rem; color:var(--accent-warning);
+  }
+  .kap-note {
+    background:rgba(0,143,255,.06); border:1px solid rgba(0,143,255,.25);
+    border-radius:8px; padding:.6rem 1rem; margin-bottom:1.25rem; font-size:.78rem; color:#7fb4ff;
+  }
+</style>
+{% endblock %}
+
+{% block content %}
+
+<div class="container-fluid py-3">
+  <div class="d-flex justify-content-between align-items-center mb-3">
+    <h5 class="mb-0"><i class="fas fa-bullhorn me-2 text-warning"></i>KAP Disclosures (Borsa İstanbul)</h5>
+    <a href="/advisor/dashboard" class="btn btn-sm btn-outline-secondary">
+      <i class="fas fa-arrow-left me-1"></i>Overview
+    </a>
+  </div>
+
+  <!-- Polarity-prior disclaimer (prominent) -->
+  <div class="kap-disclaimer">
+    <i class="fas fa-exclamation-triangle me-1"></i>
+    <strong>Polarity-prior only.</strong> The polarity shown is a documented qualitative
+    PRIOR drawn from event-study literature — it is <strong>NOT</strong> a price prediction
+    and <strong>NOT</strong> a market-impact score. This is advice-only context.
+  </div>
+
+  <!-- Needs-time note -->
+  <div class="kap-note">
+    <i class="fas fa-hourglass-half me-1"></i>
+    Forward-return impact statistics accumulate over months in the background.
+    Quantitative impact estimates are not available until adequate sample sizes
+    are collected — only the qualitative polarity prior is shown today.
+  </div>
+
+  <!-- Filters -->
+  <div class="adv-filter-bar">
+    <input type="text" class="form-control form-control-sm" id="fTicker" placeholder="Ticker (e.g. THYAO)…" style="width:200px">
+    <button class="btn btn-primary btn-sm" onclick="loadKap()">
+      <i class="fas fa-filter me-1"></i>Apply
+    </button>
+    <span class="text-muted ms-auto" id="resultCount" style="font-size:.8rem"></span>
+  </div>
+
+  <!-- Table -->
+  <div class="table-responsive">
+    <table class="table table-dark table-hover kap-table mb-0">
+      <thead>
+        <tr>
+          <th>Ticker</th>
+          <th>Company</th>
+          <th>Time</th>
+          <th>Event Type</th>
+          <th>Polarity Prior</th>
+          <th>Stage</th>
+          <th>Confidence</th>
+          <th class="d-none d-md-table-cell">Subject</th>
+        </tr>
+      </thead>
+      <tbody id="kapBody">
+        <tr><td colspan="8" class="text-center text-muted py-4">Loading…</td></tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<script>
+const POL_GLYPH = {
+  strong_positive: '⬆️', positive: '▲', neutral: '~', negative: '▼', very_negative: '⬇️'
+};
+function polClass(p) { return 'pol-' + (p ? p.toLowerCase() : 'unclassified'); }
+function polLabel(p) {
+  if (!p) return 'UNCLASSIFIED';
+  const g = POL_GLYPH[p.toLowerCase()] || '';
+  return (g ? g + ' ' : '') + p.replace(/_/g, ' ');
+}
+function stageClass(s) { return 'stage-' + (s || 'none'); }
+
+async function loadKap() {
+  const tbody = document.getElementById('kapBody');
+  tbody.innerHTML = '<tr><td colspan="8" class="text-center text-muted py-4"><i class="fas fa-circle-notch fa-spin"></i></td></tr>';
+  const ticker = document.getElementById('fTicker').value.trim();
+  let url = '/api/advisor/kap/disclosures?limit=200';
+  if (ticker) url += `&ticker=${encodeURIComponent(ticker)}`;
+
+  try {
+    const res = await fetch(url);
+    const data = await res.json();
+    if (!data.success) throw new Error(data.error);
+
+    document.getElementById('resultCount').textContent =
+      `${data.rows.length.toLocaleString()} disclosure${data.rows.length !== 1 ? 's' : ''}`;
+
+    tbody.innerHTML = '';
+    if (data.rows.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="8" class="text-center text-muted py-4">No disclosures found. Enable advisor_kap_enabled and let the listener ingest data.</td></tr>';
+      return;
+    }
+
+    for (const r of data.rows) {
+      const tr = document.createElement('tr');
+      const ts = r.disclosed_at ? new Date(r.disclosed_at).toLocaleString() : '—';
+      const conf = r.confidence;
+      const confHtml = (conf != null)
+        ? `${(conf * 100).toFixed(0)}%`
+        : '<span style="color:var(--text-muted)">—</span>';
+      const evt = r.event_type ? escHtml(r.event_type.replace(/_/g, ' ')) : '<span style="color:var(--text-muted)">—</span>';
+      const tickerHtml = r.ticker ? escHtml(r.ticker) : '—';
+      // Only allow http(s) links; escape for attribute context (quotes too).
+      const safeUrl = (r.url && /^https?:\/\//i.test(r.url)) ? escHtml(r.url) : '';
+      const linkSubject = safeUrl
+        ? `<a href="${safeUrl}" target="_blank" rel="noopener noreferrer" style="color:inherit;text-decoration:none">${escHtml(r.subject || '')}</a>`
+        : escHtml(r.subject || '');
+
+      tr.innerHTML = `
+        <td><strong>${tickerHtml}</strong></td>
+        <td style="font-size:.76rem;color:var(--text-secondary)">${escHtml(r.company_name || '')}</td>
+        <td style="white-space:nowrap;font-size:.75rem">${ts}</td>
+        <td>${evt}</td>
+        <td><span class="pol-badge ${escHtml(polClass(r.base_polarity))}">${escHtml(polLabel(r.base_polarity))}</span></td>
+        <td class="${escHtml(stageClass(r.classifier_stage))}" style="font-size:.75rem">${escHtml(r.classifier_stage || '—')}</td>
+        <td>${confHtml}</td>
+        <td class="kap-subject d-none d-md-table-cell" title="${escHtml(r.subject || '')}">${linkSubject}</td>
+      `;
+      tbody.appendChild(tr);
+    }
+  } catch(e) {
+    tbody.innerHTML = `<tr><td colspan="8" class="text-center text-danger py-4">Error: ${escHtml(e.message)}</td></tr>`;
+  }
+}
+
+// Attribute context also needs quotes escaped.
+
+document.getElementById('fTicker').addEventListener('keydown', e => {
+  if (e.key === 'Enter') loadKap();
+});
+
+loadKap();
+</script>
+{% endblock %}

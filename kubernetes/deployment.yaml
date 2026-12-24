@@ -1,11 +1,27 @@
 # kubernetes/deployment.yaml
+# Needs Postgres (TimescaleDB optional) and Redis in the cluster, the Secret from
+# secret.yaml.template, and the PersistentVolumeClaim below.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: trading-bot-state
+  namespace: trading
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 20Gi
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: trading-bot
   namespace: trading
 spec:
+  # Two instances would trade the same wallets twice.
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: trading-bot
@@ -14,66 +30,62 @@ spec:
       labels:
         app: trading-bot
     spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
       - name: trading-bot
-        image: your-registry/trading-bot:latest
-        imagePullPolicy: Always
+        image: your-registry/trading-bot:CHANGE_ME  # a release tag or digest, never :latest
+        imagePullPolicy: IfNotPresent
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
         resources:
           limits:
-            cpu: "2"
-            memory: "4Gi"
+            cpu: "3"
+            memory: 6Gi
           requests:
             cpu: "1"
-            memory: "2Gi"
+            memory: 2Gi
+        ports:
+        - containerPort: 8080
         env:
-        - name: ENVIRONMENT
-          value: "production"
-        - name: DATABASE_URL
-          valueFrom:
-            secretKeyRef:
-              name: trading-secrets
-              key: database-url
+        - {name: DRY_RUN, value: "true"}
+        - {name: DB_HOST, value: postgres}
+        - {name: DB_PORT, value: "5432"}
+        - {name: DB_NAME, value: tradingbot}
         - name: REDIS_URL
           valueFrom:
-            secretKeyRef:
-              name: trading-secrets
-              key: redis-url
-        - name: API_KEYS
-          valueFrom:
-            secretKeyRef:
-              name: trading-secrets
-              key: api-keys
+            secretKeyRef: {name: trading-secrets, key: redis-url}
         volumeMounts:
-        - name: config
-          mountPath: /app/config
-        - name: logs
-          mountPath: /app/logs
-        - name: encryption-key
-          mountPath: /secure
-          readOnly: true
-        livenessProbe:
-          httpGet:
-            path: /health
-            port: 8080
-          initialDelaySeconds: 30
+        - {name: state, mountPath: /app/logs, subPath: logs}
+        - {name: state, mountPath: /app/models, subPath: models}
+        - {name: state, mountPath: /app/data/kronos, subPath: kronos}
+        - {name: secrets, mountPath: /run/secrets, readOnly: true}
+        startupProbe:   # migrations and the first module starts
+          httpGet: {path: /health, port: 8080}
           periodSeconds: 10
-        readinessProbe:
-          httpGet:
-            path: /ready
-            port: 8080
-          initialDelaySeconds: 10
-          periodSeconds: 5
+          failureThreshold: 60
+        livenessProbe:
+          httpGet: {path: /health, port: 8080}
+          periodSeconds: 30
+          timeoutSeconds: 10
       volumes:
-      - name: config
-        configMap:
-          name: trading-config
-      - name: logs
+      - name: state
         persistentVolumeClaim:
-          claimName: trading-logs-pvc
-      - name: encryption-key
+          claimName: trading-bot-state
+      - name: secrets
         secret:
           secretName: trading-secrets
+          defaultMode: 0440
           items:
-          - key: encryption-key
-            path: encryption.key
-            mode: 0400
+          - {key: db-user, path: db_user}
+          - {key: db-password, path: db_password}
+          - {key: encryption-key, path: encryption_key}

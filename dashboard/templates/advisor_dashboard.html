@@ -1,0 +1,737 @@
+{% extends "base.html" %}
+{% block title %}Financial Advisor — Overview{% endblock %}
+
+{% block extra_css %}
+<style>
+  /* ── Advisor brand colours ── */
+  :root {
+    --adv-green:  var(--accent-success);
+    --adv-red:    var(--accent-danger);
+    --adv-amber:  var(--accent-warning);
+    --adv-blue:   var(--accent-primary);
+    --adv-purple: var(--accent-primary);
+    --adv-card-bg: rgba(255,255,255,0.04);
+  }
+
+  /* Summary band */
+  .adv-summary-band {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr));
+    gap: 1rem;
+    margin-bottom: 1.5rem;
+  }
+  .adv-stat-card {
+    background: var(--adv-card-bg);
+    border: 1px solid rgba(255,255,255,0.08);
+    border-radius: 12px;
+    padding: 1rem 1.2rem;
+    text-align: center;
+  }
+  .adv-stat-card .adv-value {
+    font-size: 1.6rem;
+    font-weight: 700;
+    line-height: 1.1;
+  }
+  .adv-stat-card .adv-label {
+    font-size: 0.72rem;
+    text-transform: uppercase;
+    letter-spacing: .06em;
+    opacity: .6;
+    margin-top: .3rem;
+  }
+
+  /* Market section headers */
+  .market-header {
+    display: flex;
+    align-items: center;
+    gap: .6rem;
+    font-size: 1rem;
+    font-weight: 600;
+    letter-spacing: .04em;
+    text-transform: uppercase;
+    margin: 1.5rem 0 .75rem;
+    padding-bottom: .4rem;
+    border-bottom: 2px solid rgba(255,255,255,0.1);
+  }
+  .market-badge {
+    font-size: .65rem;
+    font-weight: 700;
+    padding: .2rem .55rem;
+    border-radius: 20px;
+  }
+  .badge-available   { background: rgba(0,227,150,.2); color: var(--accent-success); }
+  .badge-degraded    { background: rgba(254,176,25,.2); color: var(--accent-warning); }
+  .badge-not_configured { background: rgba(255,255,255,.1); color: var(--text-secondary); }
+  .badge-error       { background: rgba(255,69,96,.2); color: var(--accent-danger); }
+
+  /* Advice card grid */
+  .advice-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 240px), 1fr));
+    gap: .85rem;
+  }
+  .advice-card {
+    background: var(--adv-card-bg);
+    border: 1px solid rgba(255,255,255,0.08);
+    border-radius: 12px;
+    padding: 1rem 1.1rem;
+    position: relative;
+    overflow: hidden;
+    transition: border-color .2s, transform .1s;
+  }
+  .advice-card:hover { border-color: rgba(255,255,255,.2); transform: translateY(-2px); }
+  .advice-card::before {
+    content: '';
+    position: absolute; top: 0; left: 0; right: 0;
+    height: 3px;
+  }
+  .advice-card.long  ::before, .advice-card.long  { border-top: 3px solid var(--adv-green); }
+  .advice-card.short { border-top: 3px solid var(--adv-red); }
+  .advice-card.neutral { border-top: 3px solid var(--adv-amber); }
+
+  .card-symbol {
+    font-size: 1rem;
+    font-weight: 700;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: .5rem;
+  }
+
+  .horizon-tabs {
+    display: flex; gap: .3rem; margin-bottom: .75rem;
+  }
+  .htab {
+    font-size: .65rem;
+    padding: .2rem .5rem;
+    border-radius: 8px;
+    cursor: pointer;
+    background: rgba(255,255,255,.06);
+    border: 1px solid transparent;
+    color: var(--text-secondary);
+    white-space: nowrap;
+    transition: all .15s;
+  }
+  .htab.active {
+    background: rgba(0,143,251,.18);
+    border-color: var(--adv-blue);
+    color: var(--text-primary);
+  }
+
+  .price-row {
+    font-size: .78rem;
+    display: flex;
+    justify-content: space-between;
+    gap: .5rem;
+    margin-bottom: .25rem;
+    color: var(--text-secondary);
+  }
+  .price-row span:first-child { opacity: .6; }
+
+  /* Confidence bar */
+  .conf-wrap {
+    margin-top: .6rem;
+    display: flex;
+    align-items: center;
+    gap: .5rem;
+  }
+  .conf-bar-bg {
+    flex: 1;
+    height: 4px;
+    background: rgba(255,255,255,.1);
+    border-radius: 2px;
+    overflow: hidden;
+  }
+  .conf-bar-fill {
+    height: 100%;
+    border-radius: 2px;
+    transition: width .4s;
+  }
+  .conf-pct { font-size: .7rem; color: var(--text-secondary); min-width: 32px; text-align: right; }
+
+  /* Advice only notice */
+  .advice-only-notice {
+    background: rgba(119,93,208,.12);
+    border: 1px solid rgba(119,93,208,.3);
+    border-radius: 8px;
+    padding: .5rem 1rem;
+    font-size: .8rem;
+    color: #b8a9f0;
+    display: flex;
+    align-items: center;
+    gap: .5rem;
+    margin-bottom: 1rem;
+  }
+
+  /* Empty state */
+  .adv-empty {
+    text-align: center; padding: 3rem 1rem; color: var(--text-muted);
+  }
+
+  @media (max-width: 576px) {
+    .advice-grid { grid-template-columns: 1fr; }
+    .adv-summary-band { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+</style>
+{% endblock %}
+
+{% block content %}
+
+<div class="container-fluid py-3">
+
+  <!-- Advice-only notice -->
+  <div class="advice-only-notice">
+    <i class="fas fa-info-circle"></i>
+    <span><strong>Advice-only module.</strong> All signals are for your manual review on Midas. No trades are executed automatically.</span>
+  </div>
+
+  <!-- Summary band -->
+  <div class="adv-summary-band" id="summaryBand">
+    <div class="adv-stat-card">
+      <div class="adv-value text-success" id="statPortfolioValue">—</div>
+      <div class="adv-label">Portfolio Value</div>
+    </div>
+    <div class="adv-stat-card">
+      <div class="adv-value text-info" id="statOpenSims">—</div>
+      <div class="adv-label">Open Sims</div>
+    </div>
+    <div class="adv-stat-card">
+      <div class="adv-value text-success" id="statSimPnl">—</div>
+      <div class="adv-label">Sim P&amp;L (closed)</div>
+    </div>
+    <div class="adv-stat-card">
+      <div class="adv-value text-warning" id="statWinRate">—</div>
+      <div class="adv-label">Sim Win Rate</div>
+    </div>
+    <div class="adv-stat-card">
+      <div class="adv-value text-primary" id="statTotalAdvice">—</div>
+      <div class="adv-label">Advice (24h)</div>
+    </div>
+    <div class="adv-stat-card">
+      <div class="adv-value" id="statBestAdvice" style="font-size:1rem">—</div>
+      <div class="adv-label">Best Signal</div>
+    </div>
+  </div>
+
+  <!-- KAP high-confidence summary (Borsa Istanbul disclosures) -->
+  <div id="kapSummaryWrap" style="display:none;margin-bottom:1.5rem">
+    <div class="market-header">
+      <span>🇹🇷</span><span>KAP — Recent High-Confidence Disclosures</span>
+      <a href="/advisor/kap" class="market-badge badge-available" style="text-decoration:none">VIEW ALL</a>
+    </div>
+    <div style="font-size:.72rem;color:#b8a9f0;background:rgba(119,93,208,.10);
+                border:1px solid rgba(119,93,208,.28);border-radius:8px;
+                padding:.4rem .8rem;margin-bottom:.6rem">
+      <i class="fas fa-info-circle me-1"></i>
+      Polarity prior only — a qualitative event prior, <strong>not</strong> a
+      price prediction or market-impact score. Advice-only context.
+    </div>
+    <div class="table-responsive">
+      <table class="table table-dark table-hover mb-0" style="font-size:.8rem">
+        <thead>
+          <tr style="font-size:.68rem;text-transform:uppercase;letter-spacing:.05em;color:var(--text-muted)">
+            <th>Ticker</th><th>Event Type</th><th>Polarity</th><th>Conf</th>
+            <th class="d-none d-md-table-cell">Time</th><th></th>
+          </tr>
+        </thead>
+        <tbody id="kapSummaryBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- 🔎 New Gems (Discovery) — tickers surfaced beyond the watchlist -->
+  <div id="discoveryWrap" style="display:none;margin-bottom:1.5rem">
+    <div class="market-header">
+      <span>🔎</span><span>New Gems (Discovery)</span>
+      <span class="market-badge" style="background:rgba(255,69,96,.18);color:#ff7b8c;border:1px solid rgba(255,69,96,.35)">DISCOVERY · HIGHER RISK</span>
+    </div>
+    <div style="font-size:.72rem;color:#ffb3bd;background:rgba(255,69,96,.08);
+                border:1px solid rgba(255,69,96,.28);border-radius:8px;
+                padding:.45rem .8rem;margin-bottom:.6rem">
+      <i class="fas fa-triangle-exclamation me-1"></i>
+      <strong>Discovery candidates — advice-only, higher-risk.</strong>
+      These are trending / high-volume movers surfaced <em>beyond</em> your
+      watchlists by free screeners. Trending is <strong>not</strong> the same as
+      good — do your own review. No trades are executed automatically.
+    </div>
+    <!-- Market filter chips (newest first within the selection) -->
+    <div id="discoveryFilter" style="display:flex;gap:.35rem;flex-wrap:wrap;margin-bottom:.6rem"></div>
+    <div class="table-responsive">
+      <table class="table table-dark table-hover mb-0" style="font-size:.8rem">
+        <thead>
+          <tr style="font-size:.68rem;text-transform:uppercase;letter-spacing:.05em;color:var(--text-muted)">
+            <th>Ticker</th><th>Market</th><th>Dir</th><th>Horizon</th>
+            <th>Entry</th><th>Target</th><th>Stop</th><th>Conf</th>
+            <th class="d-none d-md-table-cell">24h</th>
+            <th class="d-none d-md-table-cell">Time</th>
+          </tr>
+        </thead>
+        <tbody id="discoveryBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- Market Advice Cards -->
+  <div id="marketSections">
+    <!-- Populated by JS -->
+    <div class="adv-empty" id="loadingState">
+      <i class="fas fa-circle-notch fa-spin fa-2x mb-3"></i>
+      <div>Loading advice data…</div>
+    </div>
+  </div>
+
+</div>
+
+<script>
+const MARKETS = [
+  { id: 'crypto',      label: 'Crypto',        icon: '₿' },
+  { id: 'us_equities', label: 'US Equities',   icon: '📈' },
+  { id: 'bist',        label: 'BIST (Borsa Istanbul)', icon: '🇹🇷' },
+  { id: 'fx',          label: 'FX & Metals',   icon: '💱' },
+  { id: 'midas_funds', label: 'Midas Funds',   icon: '🏦' },
+];
+
+const HORIZON_LABEL = { short: 'Short (1d–1w)', mid: 'Mid (1w–3mo)', long: 'Long (3mo–2y)' };
+const DIR_COLOR = { long: '#00e396', short: '#ff4560', neutral: '#feb019' };
+
+// advice by [market][symbol][horizon]
+let adviceData = {};
+// /api/advisor/market-status payload: real per-market source status + WHY.
+let marketStatus = {};
+let fonolojiKeyPresent = false;
+
+async function loadMarketStatus() {
+  try {
+    const res = await fetch('/api/advisor/market-status');
+    const data = await res.json();
+    if (data.success && data.markets) {
+      marketStatus = data.markets;
+      fonolojiKeyPresent = !!data.fonoloji_key_present;
+      renderMarkets();   // re-render with the authoritative statuses
+    }
+  } catch(e) { console.warn('market status load error', e); }
+}
+
+// Fonoloji PNG embed helper — hides itself cleanly on 404/503/no-key.
+function fonoImg(kind, code, label) {
+  const q = 'kind=' + encodeURIComponent(kind)
+          + (code ? '&code=' + encodeURIComponent(code) : '');
+  return `<div class="fono-img-wrap" style="margin-top:.6rem">
+    <img src="/api/advisor/fonoloji-image?${q}" alt="${escHtml(label)}"
+         loading="lazy"
+         style="max-width:100%;border-radius:8px;border:1px solid rgba(255,255,255,.08)"
+         onerror="this.closest('.fono-img-wrap').style.display='none'">
+    <div style="font-size:.6rem;color:var(--text-muted);margin-top:.15rem">${escHtml(label)} — Fonoloji</div>
+  </div>`;
+}
+
+// The sim tiles and the portfolio tile load INDEPENDENTLY: the old
+// Promise.all coupling meant one failing endpoint blanked all four tiles
+// (operator saw em-dashes here while /advisor/simulations showed live data).
+async function loadSummary() {
+  try {
+    const r = await fetch('/api/advisor/simulations?status=all&limit=500');
+    const simRes = await r.json();
+    if (simRes.success && simRes.summary) {
+      const s = simRes.summary;
+      const openEl = document.getElementById('statOpenSims');
+      openEl.textContent = (s.total_open != null) ? s.total_open : '—';
+      // Per-channel breakdown (migration 077: sim cap is enforced per channel).
+      const byCh = s.open_by_channel || s.open_by_market || {};
+      const parts = Object.keys(byCh).map(k => `${k}: ${byCh[k]}`);
+      if (parts.length) {
+        openEl.title = 'Open sims per channel — ' + parts.join(', ');
+        const lbl = openEl.parentElement.querySelector('.adv-label');
+        if (lbl) lbl.innerHTML = 'Open Sims <span style="opacity:.7;font-size:.62rem">('
+          + escHtml(parts.join(' · ')) + ')</span>';
+      }
+      const pnl = Number(s.total_pnl_usd || 0);
+      const el = document.getElementById('statSimPnl');
+      el.textContent = (pnl >= 0 ? '+' : '-') + '$' + Math.abs(pnl).toLocaleString(undefined,{maximumFractionDigits:0});
+      el.className = 'adv-value ' + (pnl >= 0 ? 'text-success' : 'text-danger');
+      document.getElementById('statWinRate').textContent =
+        (s.win_rate != null ? s.win_rate : 0) + '%';
+    } else {
+      console.warn('sim summary failed', simRes && simRes.error);
+    }
+  } catch(e) { console.warn('sim summary load error', e); }
+
+  try {
+    const r = await fetch('/api/advisor/portfolio');
+    const portRes = await r.json();
+    if (portRes.success) {
+      const el = document.getElementById('statPortfolioValue');
+      const n = (portRes.rows || []).length;
+      if (portRes.total_value > 0) {
+        el.textContent = '$' + portRes.total_value.toLocaleString(undefined,{maximumFractionDigits:0});
+        el.title = n + ' holding(s)';
+      } else {
+        // Honest empty state instead of an ambiguous em-dash.
+        el.textContent = '$0';
+        el.title = n === 0
+          ? 'No holdings entered yet — add them on the Portfolio page'
+          : 'Holdings have no current price yet';
+      }
+    }
+  } catch(e) { console.warn('portfolio summary load error', e); }
+}
+
+async function loadAdvice() {
+  try {
+    const res = await fetch('/api/advisor/advice?limit=200');
+    const data = await res.json();
+    if (!data.success) return;
+    const rows = data.rows;
+
+    // Count 24h advice
+    const cutoff = Date.now() - 86400*1000;
+    const recent = rows.filter(r => new Date(r.created_at).getTime() > cutoff);
+    document.getElementById('statTotalAdvice').textContent = recent.length;
+
+    // Best signal = highest confidence LONG
+    const best = rows.filter(r=>r.direction==='long').sort((a,b)=>b.confidence-a.confidence)[0];
+    if (best) {
+      document.getElementById('statBestAdvice').textContent = best.symbol + ' (' + (best.confidence*100).toFixed(0) + '%)';
+      document.getElementById('statBestAdvice').style.color = '#00e396';
+    }
+
+    // Group by market→symbol→horizon (latest row)
+    adviceData = {};
+    for (const r of rows) {
+      if (!adviceData[r.market]) adviceData[r.market] = {};
+      if (!adviceData[r.market][r.symbol]) adviceData[r.market][r.symbol] = {};
+      // keep latest per horizon
+      const existing = adviceData[r.market][r.symbol][r.horizon];
+      if (!existing || new Date(r.created_at) > new Date(existing.created_at)) {
+        adviceData[r.market][r.symbol][r.horizon] = r;
+      }
+    }
+    renderMarkets();
+  } catch(e) {
+    console.error('advice load error', e);
+    document.getElementById('loadingState').innerHTML =
+      '<i class="fas fa-exclamation-triangle fa-2x mb-2 text-warning"></i><div>Failed to load advice data</div>';
+  }
+}
+
+function renderMarkets() {
+  const container = document.getElementById('marketSections');
+  container.innerHTML = '';
+
+  for (const mkt of MARKETS) {
+    const symbols = adviceData[mkt.id] || {};
+    const symbolKeys = Object.keys(symbols);
+    const ms = marketStatus[mkt.id] || null;
+
+    // Status: prefer the analyzer's REAL latest data_source_status from
+    // /api/advisor/market-status; fall back to the latest advice row.
+    let dsStatus = (ms && ms.latest_status) ? ms.latest_status : 'not_configured';
+    if ((!ms || !ms.latest_status)) {
+      for (const sym of symbolKeys) {
+        for (const h of ['short','mid','long']) {
+          if (symbols[sym] && symbols[sym][h]) {
+            dsStatus = symbols[sym][h].data_source_status || 'available';
+            break;
+          }
+        }
+        if (dsStatus !== 'not_configured') break;
+      }
+    }
+
+    const section = document.createElement('div');
+    section.className = 'mb-4';
+
+    const header = document.createElement('div');
+    header.className = 'market-header';
+    const badgeTitle = ms ? escHtml(ms.reason || '') : '';
+    header.innerHTML = `<span>${escHtml(mkt.icon)}</span><span>${escHtml(mkt.label)}</span>
+      <span class="market-badge badge-${escHtml(dsStatus)}" title="${badgeTitle}">${escHtml(dsStatus.replace('_',' ').toUpperCase())}</span>
+      ${ms && ms.source ? `<span style="font-size:.62rem;color:var(--text-muted);font-weight:500;text-transform:none">src: ${escHtml(ms.source)}</span>` : ''}`;
+    section.appendChild(header);
+
+    // BIST market heatmap (Fonoloji) — only attempted when a key is present.
+    if (mkt.id === 'bist' && fonolojiKeyPresent) {
+      const hm = document.createElement('div');
+      hm.style.maxWidth = '520px';
+      hm.innerHTML = fonoImg('heatmap', '', 'BIST market heatmap');
+      section.appendChild(hm);
+    }
+
+    if (symbolKeys.length === 0) {
+      const empty = document.createElement('div');
+      empty.style.cssText = 'color:#888;font-size:.8rem;padding:.5rem 0;max-width:760px';
+      // Show the REAL reason (e.g. "fonoloji key missing ...") instead of a
+      // generic 'not configured' hint.
+      empty.textContent = (ms && ms.reason)
+        ? ms.reason + (ms.advice_rows_7d === 0 ? ' (0 advice rows in the last 7 days)' : '')
+        : (dsStatus === 'not_configured'
+            ? 'No data source configured for this market. Configure via Advisor Settings.'
+            : 'No advice generated yet.');
+      section.appendChild(empty);
+      container.appendChild(section);
+      continue;
+    }
+
+    const grid = document.createElement('div');
+    grid.className = 'advice-grid';
+
+    for (const sym of symbolKeys) {
+      const horizons = symbols[sym];
+      // default show: first available horizon
+      const defaultH = ['short','mid','long'].find(h => horizons[h]) || 'short';
+      const card = buildCard(sym, horizons, defaultH, mkt.id);
+      grid.appendChild(card);
+    }
+    section.appendChild(grid);
+    container.appendChild(section);
+  }
+}
+
+function buildCard(symbol, horizons, activeH, marketId) {
+  const card = document.createElement('div');
+  const row = horizons[activeH] || {};
+  const dir = row.direction || 'neutral';
+  card.className = `advice-card ${dir}`;
+  card.setAttribute('data-symbol', symbol);
+
+  const tabs = ['short','mid','long'].map(h => {
+    const cls = h === activeH ? 'htab active' : 'htab';
+    const dis = horizons[h] ? '' : 'style="opacity:.35;cursor:default"';
+    return `<span class="${cls}" data-h="${escHtml(h)}" ${dis}>${escHtml(h.charAt(0).toUpperCase()+h.slice(1))}</span>`;
+  }).join('');
+
+  const dirLabel = {long:'LONG ▲', short:'SHORT ▼', neutral:'HOLD ~'}[dir] || dir.toUpperCase();
+  const conf = row.confidence || 0;
+  const confColor = conf >= .7 ? '#00e396' : conf >= .45 ? '#feb019' : '#ff4560';
+
+  let priceHtml = '';
+  if (row.entry_low && row.entry_high) {
+    priceHtml += `<div class="price-row"><span>Entry</span><span>${fmtNum(row.entry_low)} – ${fmtNum(row.entry_high)}</span></div>`;
+  }
+  if (row.target_price) {
+    priceHtml += `<div class="price-row"><span>Target</span><span style="color:var(--adv-green)">${fmtNum(row.target_price)}</span></div>`;
+  }
+  if (row.stop_price) {
+    priceHtml += `<div class="price-row"><span>Stop</span><span style="color:var(--adv-red)">${fmtNum(row.stop_price)}</span></div>`;
+  }
+
+  let kronosHtml = '';
+  if (row.kronos_signal != null) {
+    const kb = row.kronos_signal > 0 ? 'Bullish' : 'Bearish';
+    const kc = row.kronos_signal > 0 ? '#00e396' : '#ff4560';
+    kronosHtml = `<div class="price-row" style="margin-top:.4rem">
+      <span>Kronos</span><span style="color:${kc}">${kb} (${row.kronos_signal > 0 ? '+':''}${row.kronos_signal.toFixed(3)})</span>
+    </div>`;
+  }
+
+  const ts = row.created_at ? new Date(row.created_at).toLocaleString() : '—';
+
+  card.innerHTML = `
+    <div class="card-symbol">
+      <span>${escHtml(symbol)}</span>
+      <span class="dir-badge dir-${escHtml(dir)}">${escHtml(dirLabel)}</span>
+    </div>
+    <div class="horizon-tabs">${tabs}</div>
+    ${priceHtml || '<div style="font-size:.75rem;color:var(--text-muted);margin-bottom:.4rem">No price targets</div>'}
+    ${kronosHtml}
+    <div class="conf-wrap">
+      <div class="conf-bar-bg">
+        <div class="conf-bar-fill" style="width:${(conf*100).toFixed(0)}%;background:${confColor}"></div>
+      </div>
+      <span class="conf-pct">${(conf*100).toFixed(0)}%</span>
+    </div>
+    <div style="font-size:.68rem;color:var(--text-muted);margin-top:.5rem;overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical">
+      ${row.rationale ? escHtml(row.rationale.substring(0,120)) + (row.rationale.length > 120 ? '…' : '') : 'No rationale available'}
+    </div>
+    ${marketId === 'midas_funds' && fonolojiKeyPresent
+        ? fonoImg('fund_holdings', symbol, symbol + ' holdings') : ''}
+    <div style="font-size:.65rem;color:var(--text-muted);margin-top:.5rem">${ts}</div>
+  `;
+
+  // Horizon tab click
+  card.querySelectorAll('.htab').forEach(tab => {
+    tab.addEventListener('click', e => {
+      e.stopPropagation();
+      const h = tab.dataset.h;
+      if (!horizons[h]) return;
+      const newCard = buildCard(symbol, horizons, h, marketId);
+      card.replaceWith(newCard);
+    });
+  });
+
+  return card;
+}
+
+function fmtNum(n) {
+  if (n == null) return '—';
+  const f = parseFloat(n);
+  if (f >= 1000) return f.toLocaleString(undefined,{maximumFractionDigits:2});
+  if (f >= 1) return f.toFixed(4);
+  return f.toFixed(6);
+}
+
+
+// ── KAP high-confidence summary ──────────────────────────────────────────
+const KAP_POL = {
+  strong_positive: { glyph: '⬆️', color: '#00e396', label: 'STRONG POSITIVE' },
+  positive:        { glyph: '▲',  color: '#00e396', label: 'POSITIVE' },
+  neutral:         { glyph: '~',  color: '#feb019', label: 'NEUTRAL' },
+  negative:        { glyph: '▼',  color: '#ff4560', label: 'NEGATIVE' },
+  very_negative:   { glyph: '⬇️', color: '#ff4560', label: 'VERY NEGATIVE' },
+};
+const KAP_SUMMARY_MIN_CONF = 0.5;   // mirrors advisor_kap_alert_min_confidence default
+const KAP_SUMMARY_LIMIT = 6;
+
+async function loadKapSummary() {
+  const wrap = document.getElementById('kapSummaryWrap');
+  const body = document.getElementById('kapSummaryBody');
+  try {
+    const res = await fetch('/api/advisor/kap/disclosures?limit=200');
+    const data = await res.json();
+    if (!data.success || !Array.isArray(data.rows)) { wrap.style.display = 'none'; return; }
+
+    // High-confidence = rule-classified OR confidence >= threshold, non-neutral preferred.
+    const hi = data.rows.filter(r => {
+      const c = (r.confidence != null) ? r.confidence : 0;
+      const ruleClf = r.classifier_stage === 'rule';
+      return r.event_type && (ruleClf || c >= KAP_SUMMARY_MIN_CONF);
+    }).slice(0, KAP_SUMMARY_LIMIT);
+
+    if (hi.length === 0) { wrap.style.display = 'none'; return; }
+
+    body.innerHTML = '';
+    for (const r of hi) {
+      const pol = KAP_POL[(r.base_polarity || '').toLowerCase()] || { glyph:'', color:'#888', label:'—' };
+      const conf = (r.confidence != null) ? (r.confidence * 100).toFixed(0) + '%' : '—';
+      const ts = r.disclosed_at ? new Date(r.disclosed_at).toLocaleString() : '—';
+      const evt = r.event_type ? escHtml(r.event_type.replace(/_/g, ' ')) : '—';
+      const link = r.url
+        ? `<a href="${safeUrl(r.url)}" target="_blank" rel="noopener" style="color:var(--adv-blue);text-decoration:none">View on KAP</a>`
+        : '';
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td><strong>${r.ticker ? escHtml(r.ticker) : '—'}</strong>
+            <span style="color:var(--text-muted);font-size:.7rem">${escHtml((r.company_name || '').substring(0,28))}</span></td>
+        <td>${evt}</td>
+        <td style="color:${escHtml(pol.color)};font-weight:700;white-space:nowrap">${escHtml(pol.glyph)} ${escHtml(pol.label)}</td>
+        <td>${conf}</td>
+        <td class="d-none d-md-table-cell" style="font-size:.72rem;color:var(--text-muted);white-space:nowrap">${ts}</td>
+        <td style="font-size:.72rem">${link}</td>`;
+      body.appendChild(tr);
+    }
+    wrap.style.display = 'block';
+  } catch(e) {
+    console.warn('kap summary load error', e);
+    wrap.style.display = 'none';
+  }
+}
+
+const DISC_MKT_LABEL = {
+  crypto: '₿ Crypto', us_equities: '📈 US', bist: '🇹🇷 BIST',
+  fx: '💱 FX', midas_funds: '🏦 Midas',
+};
+
+function fmtPx(v) {
+  if (v == null) return '—';
+  const n = Number(v);
+  if (!isFinite(n)) return '—';
+  if (n >= 1000) return n.toLocaleString(undefined,{maximumFractionDigits:2});
+  if (n >= 1) return n.toFixed(2);
+  return n.toPrecision(4);
+}
+
+let discoveryRows = [];
+let discoveryMarketFilter = 'all';
+
+async function loadDiscovery() {
+  const wrap = document.getElementById('discoveryWrap');
+  try {
+    const res = await fetch('/api/advisor/discovery?limit=40');
+    const data = await res.json();
+    // Hidden when discovery is disabled or has no rows.
+    if (!data.success || !data.enabled || !Array.isArray(data.rows) || data.rows.length === 0) {
+      wrap.style.display = 'none';
+      return;
+    }
+    // Newest first (explicit — do not rely on server ordering).
+    discoveryRows = data.rows.slice().sort((a, b) =>
+      new Date(b.created_at || 0) - new Date(a.created_at || 0));
+    renderDiscoveryFilter();
+    renderDiscovery();
+    wrap.style.display = 'block';
+  } catch(e) {
+    console.warn('discovery load error', e);
+    wrap.style.display = 'none';
+  }
+}
+
+function renderDiscoveryFilter() {
+  const bar = document.getElementById('discoveryFilter');
+  if (!bar) return;
+  const present = [...new Set(discoveryRows.map(r => r.market).filter(Boolean))];
+  const opts = [['all', 'All (' + discoveryRows.length + ')']].concat(
+    present.map(m => [m, (DISC_MKT_LABEL[m] || m) + ' ('
+      + discoveryRows.filter(r => r.market === m).length + ')']));
+  bar.innerHTML = opts.map(([id, label]) => {
+    const active = id === discoveryMarketFilter;
+    return `<span class="htab${active ? ' active' : ''}" data-mkt="${escHtml(id)}"
+                  style="user-select:none">${escHtml(label)}</span>`;
+  }).join('');
+  bar.querySelectorAll('[data-mkt]').forEach(chip => {
+    chip.addEventListener('click', () => {
+      discoveryMarketFilter = chip.dataset.mkt;
+      renderDiscoveryFilter();
+      renderDiscovery();
+    });
+  });
+}
+
+function renderDiscovery() {
+  const body = document.getElementById('discoveryBody');
+  if (!body) return;
+  const rows = discoveryMarketFilter === 'all'
+    ? discoveryRows
+    : discoveryRows.filter(r => r.market === discoveryMarketFilter);
+  body.innerHTML = '';
+  if (rows.length === 0) {
+    body.innerHTML = '<tr><td colspan="10" style="color:var(--text-muted);font-style:italic;text-align:center;padding:.8rem 0">No gems for this market filter.</td></tr>';
+    return;
+  }
+  for (const r of rows) {
+      const dir = (r.direction || 'neutral').toLowerCase();
+      const dirColor = DIR_COLOR[dir] || '#888';
+      const conf = (r.confidence != null) ? (r.confidence * 100).toFixed(0) + '%' : '—';
+      const ts = r.created_at ? new Date(r.created_at).toLocaleString() : '—';
+      const chg = (r.change_pct_24h != null)
+        ? `<span style="color:${r.change_pct_24h >= 0 ? '#00e396' : '#ff4560'}">`
+          + (r.change_pct_24h >= 0 ? '+' : '') + Number(r.change_pct_24h).toFixed(1) + '%</span>'
+        : '—';
+      const entry = (r.entry_low != null && r.entry_high != null)
+        ? `${fmtPx(r.entry_low)}–${fmtPx(r.entry_high)}` : fmtPx(r.entry_low);
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td><strong>${escHtml(r.symbol || '—')}</strong></td>
+        <td style="font-size:.72rem;color:var(--text-secondary);white-space:nowrap">${escHtml(DISC_MKT_LABEL[r.market] || r.market || '—')}</td>
+        <td style="color:${dirColor};font-weight:700;text-transform:uppercase">${escHtml(dir)}</td>
+        <td style="font-size:.72rem;color:var(--text-secondary)">${escHtml(HORIZON_LABEL[r.horizon] || r.horizon || '—')}</td>
+        <td>${escHtml(entry)}</td>
+        <td>${escHtml(fmtPx(r.target_price))}</td>
+        <td>${escHtml(fmtPx(r.stop_price))}</td>
+        <td>${conf}</td>
+        <td class="d-none d-md-table-cell">${chg}</td>
+        <td class="d-none d-md-table-cell" style="font-size:.72rem;color:var(--text-muted);white-space:nowrap">${ts}</td>`;
+      body.appendChild(tr);
+  }
+}
+
+// Init
+loadSummary();
+loadMarketStatus();
+loadAdvice();
+loadKapSummary();
+loadDiscovery();
+
+// Auto-refresh every 5 minutes
+setInterval(() => { loadSummary(); loadMarketStatus(); loadAdvice(); loadKapSummary(); loadDiscovery(); }, 300000);
+</script>
+{% endblock %}

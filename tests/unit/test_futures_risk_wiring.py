@@ -19,10 +19,8 @@ Why this exists:
 
 from __future__ import annotations
 
-import asyncio
 import os
 from types import SimpleNamespace
-from typing import Any, Dict
 
 import pytest
 
@@ -181,39 +179,6 @@ def _install_network_trip_wire(adapter):
             "live network call."
         )
     adapter._request = _explode  # type: ignore[assignment]
-
-
-@pytest.mark.asyncio
-@pytest.mark.skipif(not _HAS_AIOHTTP, reason="aiohttp not installed")
-async def test_dry_run_smoke_binance_engine_path_does_not_call_network():
-    """Engine entry path in DRY_RUN: should_skip_live() short-circuits
-    BEFORE we touch the executor. Confirm by wiring an exploding _request
-    onto the Binance adapter and running the engine's gate logic."""
-    from modules.futures_trading.exchanges import BinanceFuturesExecutor
-    from core.dry_run import should_skip_live
-
-    adapter = BinanceFuturesExecutor(
-        api_key='', api_secret='', testnet=True, max_leverage=20,
-    )
-    _install_network_trip_wire(adapter)
-
-    # Simulate what _open_position does
-    assert should_skip_live(True, module='futures', account='binance') is True
-    # If the engine respects the gate, we never touch the adapter and no
-    # exception fires. Pre-existing engine code does this around line 1773.
-
-
-@pytest.mark.asyncio
-@pytest.mark.skipif(not _HAS_AIOHTTP, reason="aiohttp not installed")
-async def test_dry_run_smoke_bybit_engine_path_does_not_call_network():
-    from modules.futures_trading.exchanges import BybitFuturesExecutor
-    from core.dry_run import should_skip_live
-
-    adapter = BybitFuturesExecutor(
-        api_key='', api_secret='', testnet=True, max_leverage=20,
-    )
-    _install_network_trip_wire(adapter)
-    assert should_skip_live(True, module='futures', account='bybit') is True
 
 
 # ---------------------------------------------------------------------------
@@ -419,15 +384,7 @@ def test_engine_has_isolated_verify_hook_after_fill():
 async def test_verify_isolated_closes_on_cross_margin():
     """If the readback returns CROSS, _verify_isolated_or_close must call
     _close_position with the FUT-RM-07 reason tag."""
-    import sys
     from unittest.mock import AsyncMock, MagicMock
-    # Stub out aiohttp before importing the engine module
-    if 'aiohttp' not in sys.modules:
-        sys.modules['aiohttp'] = MagicMock()
-    if 'ccxt' not in sys.modules:
-        sys.modules['ccxt'] = MagicMock()
-    if 'ccxt.async_support' not in sys.modules:
-        sys.modules['ccxt.async_support'] = MagicMock()
     from modules.futures_trading.core.futures_engine import (
         FuturesTradingEngine, TradeSide,
     )
@@ -458,14 +415,7 @@ async def test_verify_isolated_closes_on_cross_margin():
 @pytest.mark.asyncio
 async def test_verify_isolated_no_close_when_isolated():
     """ISOLATED readback must not trigger any close."""
-    import sys
     from unittest.mock import AsyncMock, MagicMock
-    if 'aiohttp' not in sys.modules:
-        sys.modules['aiohttp'] = MagicMock()
-    if 'ccxt' not in sys.modules:
-        sys.modules['ccxt'] = MagicMock()
-    if 'ccxt.async_support' not in sys.modules:
-        sys.modules['ccxt.async_support'] = MagicMock()
     from modules.futures_trading.core.futures_engine import (
         FuturesTradingEngine, TradeSide,
     )

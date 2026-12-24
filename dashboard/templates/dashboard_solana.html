@@ -3,96 +3,7 @@
 {% block title %}Solana Strategies - Dashboard{% endblock %}
 
 {% block extra_head %}
-<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 <style>
-    .dashboard-container {
-        padding: 20px;
-    }
-
-    .dashboard-header {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        margin-bottom: 30px;
-    }
-
-    .dashboard-title {
-        font-size: 2rem;
-        font-weight: 700;
-        color: var(--text-primary);
-    }
-
-    .dashboard-subtitle {
-        color: var(--text-secondary);
-        font-size: 1rem;
-        margin-top: 4px;
-    }
-
-    .stats-grid {
-        display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
-        gap: 20px;
-        margin-bottom: 30px;
-    }
-
-    .stat-card {
-        background: var(--card-bg);
-        border: 1px solid var(--border-color);
-        border-radius: 12px;
-        padding: 20px;
-        transition: all 0.3s;
-    }
-
-    .stat-card:hover {
-        transform: translateY(-4px);
-        box-shadow: 0 8px 16px rgba(0,0,0,0.1);
-    }
-
-    .stat-label {
-        font-size: 0.875rem;
-        color: var(--text-secondary);
-        margin-bottom: 8px;
-        font-weight: 500;
-    }
-
-    .stat-value {
-        font-size: 2rem;
-        font-weight: 700;
-        color: var(--text-primary);
-        margin-bottom: 4px;
-    }
-
-    .stat-change {
-        font-size: 0.875rem;
-        color: var(--text-tertiary);
-    }
-
-    .positive {
-        color: #10b981;
-    }
-
-    .negative {
-        color: #ef4444;
-    }
-
-    .section-card {
-        background: var(--card-bg);
-        border: 1px solid var(--border-color);
-        border-radius: 12px;
-        padding: 24px;
-        margin-bottom: 24px;
-    }
-
-    .section-title {
-        font-size: 1.25rem;
-        font-weight: 600;
-        color: var(--text-primary);
-        margin-bottom: 20px;
-        display: flex;
-        align-items: center;
-        gap: 10px;
-    }
-
     .chart-container {
         position: relative;
         height: 300px;
@@ -101,7 +12,7 @@
 
     .strategy-grid {
         display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+        grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
         gap: 20px;
     }
 
@@ -125,175 +36,43 @@
         border-radius: 12px;
         font-size: 0.75rem;
         font-weight: 600;
-        background: #d1fae5;
-        color: #065f46;
+        background: var(--soft-success);
+        color: var(--accent-success);
         margin-bottom: 12px;
     }
 
     .strategy-metrics {
         display: grid;
-        grid-template-columns: repeat(2, 1fr);
+        grid-template-columns: repeat(2, minmax(0, 1fr));
         gap: 12px;
     }
 
-    .metric-box {
-        text-align: center;
-        padding: 10px;
-        background: var(--card-bg);
-        border-radius: 8px;
-    }
-
-    .metric-label {
-        font-size: 0.75rem;
-        color: var(--text-secondary);
-        margin-bottom: 4px;
-    }
-
-    .metric-value {
-        font-size: 1.125rem;
-        font-weight: 700;
-        color: var(--text-primary);
-    }
-
-    .empty-state {
-        text-align: center;
-        padding: 40px;
-        color: var(--text-secondary);
-    }
-
     /* Dark mode - use direct values instead of CSS variables */
-    .stat-card, .section-card {
-        background: #1f2937 !important;
-        border-color: #374151 !important;
+
+    .strategy-name {
+        color: var(--text-primary) !important;
     }
 
-    .stat-label, .section-title, .strategy-name {
-        color: #f9fafb !important;
-    }
-
-    .stat-value {
-        color: #f9fafb !important;
-    }
-
-    .stat-change {
-        color: #9ca3af !important;
-    }
-
-    .strategy-card, .metric-box {
-        background: #111827 !important;
-        border-color: #374151 !important;
-    }
-
-    .metric-label {
-        color: #9ca3af !important;
-    }
-
-    .metric-value {
-        color: #f9fafb !important;
-    }
-
-    .empty-state {
-        color: #9ca3af !important;
-    }
-
-    .dashboard-title {
-        color: #f9fafb !important;
-    }
-
-    .dashboard-subtitle {
-        color: #9ca3af !important;
+    .strategy-card {
+        background: var(--bg-primary) !important;
+        border-color: var(--border-color) !important;
     }
 
     /* Strategy status badges */
     .strategy-status {
         background: rgba(107, 114, 128, 0.2) !important;
-        color: #9ca3af !important;
+        color: var(--text-secondary) !important;
     }
 
     .strategy-status.enabled {
         background: rgba(16, 185, 129, 0.2) !important;
-        color: #10b981 !important;
-    }
-
-    /* Table styles */
-    .table-container {
-        overflow-x: auto;
-    }
-
-    table {
-        width: 100%;
-        border-collapse: collapse;
-    }
-
-    th, td {
-        padding: 12px;
-        text-align: left;
-        border-bottom: 1px solid #374151;
-    }
-
-    th {
-        background: #111827;
-        color: #9ca3af;
-        font-weight: 600;
-        text-transform: uppercase;
-        font-size: 0.75rem;
-    }
-
-    td {
-        color: #f9fafb;
-    }
-
-    tr:hover {
-        background: rgba(55, 65, 81, 0.3);
+        color: var(--accent-success) !important;
     }
 
     /* Badges */
-    .badge {
-        padding: 4px 8px;
-        border-radius: 4px;
-        font-size: 0.75rem;
-        font-weight: 600;
-        text-transform: uppercase;
-    }
 
     .badge-jupiter { background: #312e81; color: #a5b4fc; }
-    .badge-drift { background: #831843; color: #f9a8d4; }
     .badge-pumpfun { background: #134e4a; color: #5eead4; }
-
-    /* Buttons */
-    .btn {
-        padding: 8px 16px;
-        border-radius: 8px;
-        font-weight: 600;
-        cursor: pointer;
-        border: none;
-        display: inline-flex;
-        align-items: center;
-        gap: 8px;
-    }
-
-    .btn-secondary {
-        background: #4b5563;
-        color: white;
-    }
-
-    .btn-secondary:hover {
-        background: #374151;
-    }
-
-    .btn-danger {
-        background: #ef4444;
-        color: white;
-    }
-
-    .btn-danger:hover {
-        background: #dc2626;
-    }
-
-    .btn-sm {
-        padding: 6px 12px;
-        font-size: 0.875rem;
-    }
 
     /* Trading Status Card Styles */
     .block-status-container {
@@ -337,12 +116,12 @@
 
     .status-icon.success {
         background: rgba(16, 185, 129, 0.2);
-        color: #10b981;
+        color: var(--accent-success);
     }
 
     .status-icon.danger {
         background: rgba(239, 68, 68, 0.2);
-        color: #ef4444;
+        color: var(--accent-danger);
     }
 
     .status-text {
@@ -352,7 +131,7 @@
 
     .status-label {
         font-size: 0.875rem;
-        color: #9ca3af;
+        color: var(--text-secondary);
         margin-bottom: 2px;
     }
 
@@ -362,15 +141,15 @@
     }
 
     .status-value.success {
-        color: #10b981;
+        color: var(--accent-success);
     }
 
     .status-value.danger {
-        color: #ef4444;
+        color: var(--accent-danger);
     }
 
     .reset-block-btn {
-        background: linear-gradient(135deg, #f59e0b, #d97706);
+        background: var(--accent-warning);
         color: white;
         border: none;
         padding: 10px 20px;
@@ -398,7 +177,7 @@
 
     .block-reasons-title {
         font-weight: 600;
-        color: #ef4444;
+        color: var(--accent-danger);
         margin-bottom: 10px;
         display: flex;
         align-items: center;
@@ -412,7 +191,7 @@
     }
 
     .block-reasons-list li {
-        color: #f87171;
+        color: var(--accent-danger);
         padding: 6px 0;
         display: flex;
         align-items: center;
@@ -422,13 +201,13 @@
 
     .block-details {
         display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+        grid-template-columns: repeat(auto-fit, minmax(min(100%, 140px), 1fr));
         gap: 12px;
     }
 
     .block-detail-item {
-        background: #111827;
-        border: 1px solid #374151;
+        background: var(--bg-primary);
+        border: 1px solid var(--border-color);
         border-radius: 8px;
         padding: 14px;
         text-align: center;
@@ -436,7 +215,7 @@
 
     .block-detail-label {
         font-size: 0.75rem;
-        color: #9ca3af;
+        color: var(--text-secondary);
         text-transform: uppercase;
         margin-bottom: 6px;
     }
@@ -444,15 +223,15 @@
     .block-detail-value {
         font-size: 1.125rem;
         font-weight: 700;
-        color: #f9fafb;
+        color: var(--text-primary);
     }
 
     .block-detail-value.positive {
-        color: #10b981;
+        color: var(--accent-success);
     }
 
     .block-detail-value.negative {
-        color: #ef4444;
+        color: var(--accent-danger);
     }
 
     .block-duration-box {
@@ -465,26 +244,19 @@
 
     .block-duration-title {
         font-weight: 600;
-        color: #fbbf24;
+        color: var(--accent-warning);
         display: flex;
         align-items: center;
         gap: 8px;
         margin-bottom: 8px;
     }
 
-    .section-header {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        margin-bottom: 20px;
-    }
-
     .text-muted {
-        color: #9ca3af;
+        color: var(--text-secondary);
     }
 
     .text-danger {
-        color: #ef4444;
+        color: var(--accent-danger);
     }
 </style>
 {% endblock %}
@@ -497,8 +269,9 @@
             <h1 class="dashboard-title">
                 <i class="fas fa-coins"></i>
                 Solana Strategies Dashboard
+                <span id="module-runtime-badge" style="display:none; margin-left:10px; vertical-align:middle; font-size:0.7rem; font-weight:600; padding:4px 10px; border-radius:12px; letter-spacing:0.5px;"></span>
             </h1>
-            <p class="dashboard-subtitle">Solana DeFi strategies: Pump.fun, Jupiter, Drift</p>
+            <p class="dashboard-subtitle">Spot trading on Solana: Jupiter momentum and pump.fun</p>
         </div>
         <div>
             <button class="btn btn-secondary" onclick="location.reload()">
@@ -512,8 +285,8 @@
     <div class="stats-grid">
         <div class="stat-card">
             <div class="stat-label">Capital Allocated</div>
-            <div class="stat-value" id="capital-value">$0.00</div>
-            <div class="stat-change" id="capital-used">Used: $0.00 (0%)</div>
+            <div class="stat-value" id="capital-value">-</div>
+            <div class="stat-change" id="capital-usd">-</div>
         </div>
 
         <div class="stat-card">
@@ -542,7 +315,7 @@
 
         <div class="stat-card">
             <div class="stat-label">Active Strategies</div>
-            <div class="stat-value" id="active-strategies">0/3</div>
+            <div class="stat-value" id="active-strategies">0/2</div>
             <div class="stat-change">Enabled strategies</div>
         </div>
     </div>
@@ -574,7 +347,7 @@
         <div class="strategy-grid">
             <!-- Pump.fun Strategy -->
             <div class="strategy-card" id="pumpfun-card">
-                <div class="strategy-name">Pump.fun Sniper</div>
+                <div class="strategy-name">Pump.fun</div>
                 <span class="strategy-status" id="pumpfun-status">DISABLED</span>
                 <div class="strategy-metrics">
                     <div class="metric-box">
@@ -598,7 +371,7 @@
 
             <!-- Jupiter Strategy -->
             <div class="strategy-card" id="jupiter-card">
-                <div class="strategy-name">Jupiter Arb</div>
+                <div class="strategy-name">Jupiter momentum</div>
                 <span class="strategy-status" id="jupiter-status">DISABLED</span>
                 <div class="strategy-metrics">
                     <div class="metric-box">
@@ -614,32 +387,8 @@
                         <div class="metric-value" id="jupiter-winrate">0%</div>
                     </div>
                     <div class="metric-box">
-                        <div class="metric-label">Swaps</div>
-                        <div class="metric-value" id="jupiter-swaps">0</div>
-                    </div>
-                </div>
-            </div>
-
-            <!-- Drift Strategy -->
-            <div class="strategy-card" id="drift-card">
-                <div class="strategy-name">Drift Perps</div>
-                <span class="strategy-status" id="drift-status">DISABLED</span>
-                <div class="strategy-metrics">
-                    <div class="metric-box">
-                        <div class="metric-label">P&L</div>
-                        <div class="metric-value" id="drift-pnl">$0.00</div>
-                    </div>
-                    <div class="metric-box">
-                        <div class="metric-label">Trades</div>
-                        <div class="metric-value" id="drift-trades">0</div>
-                    </div>
-                    <div class="metric-box">
-                        <div class="metric-label">Win Rate</div>
-                        <div class="metric-value" id="drift-winrate">0%</div>
-                    </div>
-                    <div class="metric-box">
                         <div class="metric-label">Positions</div>
-                        <div class="metric-value" id="drift-positions">0</div>
+                        <div class="metric-value" id="jupiter-positions">0</div>
                     </div>
                 </div>
             </div>
@@ -755,48 +504,27 @@ async function loadDashboardData() {
     }
 }
 
+const usdOf = sol => (solPrice > 0 ? formatCurrency(sol * solPrice, 2) : '-');
+let solPrice = 0;    // 0 = not known yet: no USD value is shown
+
 function updateStatsDisplay(data) {
-    console.log('Solana stats data received:', data);
     const stats = data.stats || data || {};
     const health = data.health || {};
-    console.log('Parsed stats:', stats);
-    console.log('Positions array:', stats.positions);
+    solPrice = Number(stats.sol_price_usd) || 0;
 
-    // Update SOL balance
-    document.getElementById('sol-balance').textContent = (health.wallet_balance_sol || 0).toFixed(4);
-
-    // Update total PnL
-    const totalPnl = stats.total_pnl || '0.0000 SOL';
-    const pnlValue = parseFloat(totalPnl.toString().replace(' SOL', '').replace('$', '')) || 0;
-    const solPrice = stats.sol_price_usd || 200;
-    const pnlUsd = pnlValue * solPrice;
-    const pnlEl = document.getElementById('total-pnl');
-    pnlEl.textContent = `$${pnlUsd.toFixed(2)}`;
-    pnlEl.className = pnlUsd >= 0 ? 'stat-value positive' : 'stat-value negative';
-
-    // Update ROI
-    const roiEl = document.getElementById('roi-value');
-    const roi = ((pnlUsd / (10 * solPrice)) * 100) || 0;
-    roiEl.textContent = `${roi.toFixed(2)}% ROI`;
-    roiEl.className = roi >= 0 ? 'stat-change positive' : 'stat-change negative';
+    document.getElementById('capital-usd').textContent = usdOf(capitalSol);
+    const balance = health.wallet_balance_sol;
+    document.getElementById('sol-balance').textContent = balance === null || balance === undefined ? '-' : balance.toFixed(4);
 
     // Update active positions count
     document.getElementById('active-positions').textContent = stats.active_positions || 0;
-
-    // Update win rate
-    const totalTrades = stats.total_trades || 0;
-    const winningTrades = stats.winning_trades || 0;
-    const losingTrades = stats.losing_trades || 0;
-    const winRate = totalTrades > 0 ? ((winningTrades / totalTrades) * 100).toFixed(0) : 0;
-    document.getElementById('win-rate').textContent = `${winRate}%`;
-    document.getElementById('win-loss').textContent = `${winningTrades} wins / ${losingTrades} losses`;
 
     // Update positions table
     const positions = stats.positions || [];
     updatePositionsTable(positions);
 
     // Update strategy metrics (from positions list)
-    const strategyCounts = {jupiter: 0, drift: 0, pumpfun: 0};
+    const strategyCounts = {jupiter: 0, pumpfun: 0};
     positions.forEach(pos => {
         const strategy = (pos.strategy || '').toLowerCase();
         if (strategyCounts.hasOwnProperty(strategy)) {
@@ -804,9 +532,8 @@ function updateStatsDisplay(data) {
         }
     });
 
-    ['jupiter', 'drift', 'pumpfun'].forEach(s => {
-        const posEl = document.getElementById(`${s}-positions`) || document.getElementById(`${s}-swaps`);
-        if (posEl) posEl.textContent = strategyCounts[s];
+    ['jupiter', 'pumpfun'].forEach(s => {
+        document.getElementById(`${s}-positions`).textContent = strategyCounts[s];
     });
 
     // Update module status
@@ -852,13 +579,13 @@ function updatePositionsTable(positions) {
 
         return `
             <tr>
-                <td><strong>${symbol}</strong><br><small style="color: #6b7280;">${displayMint}</small></td>
-                <td><span class="badge badge-${strategy.toLowerCase()}">${strategy.toUpperCase()}</span></td>
+                <td><strong>${escHtml(symbol)}</strong><br><small style="color: var(--text-muted);">${escHtml(displayMint)}</small></td>
+                <td><span class="badge badge-${escHtml(strategy.toLowerCase())}">${escHtml(strategy.toUpperCase())}</span></td>
                 <td>$${entryFormatted}</td>
                 <td>$${currentFormatted}</td>
                 <td class="${pnlClass}">${pnlSign}${pnlPct.toFixed(2)}%</td>
                 <td>
-                    <button class="btn btn-sm btn-danger" onclick="closeSolanaPosition('${mint}', '${symbol}')">
+                    <button class="btn btn-sm btn-danger" onclick="closeSolanaPosition('${escJs(mint)}', '${escJs(symbol)}')">
                         <i class="fas fa-times"></i>
                     </button>
                 </td>
@@ -869,72 +596,75 @@ function updatePositionsTable(positions) {
 
 async function closeSolanaPosition(mint, symbol) {
     if (!mint) {
-        alert('Error: No mint address available for this position');
+        notify('Error: No mint address available for this position');
         return;
     }
 
     const tokenName = symbol || mint.slice(0, 8) + '...';
-    if (!confirm(`Are you sure you want to close the position for ${tokenName}?`)) return;
+    if (!(await uiConfirm(`Are you sure you want to close the position for ${tokenName}?`))) return;
 
     try {
         const response = await fetch('/api/solana/close-position', {
             method: 'POST',
-            headers: {'Content-Type': 'application/json'},
+            headers: window.withCsrfHeaders('POST'),
             body: JSON.stringify({mint: mint})
         });
         const data = await response.json();
         if (data.success) {
-            alert(`Position ${tokenName} closed successfully!`);
+            notify(`Position ${tokenName} closed successfully!`);
             loadDashboardData();
         } else {
-            alert('Failed to close position: ' + (data.error || 'Unknown error'));
+            notify('Failed to close position: ' + (data.error || 'Unknown error'));
         }
     } catch (e) {
-        alert('Error closing position: ' + e.message);
+        notify('Error closing position: ' + e.message);
     }
 }
 
 async function closeAllPositions() {
-    if (!confirm('Are you sure you want to close ALL positions?')) return;
+    if (!(await uiConfirm('Are you sure you want to close ALL positions?'))) return;
 
     try {
         const response = await fetch('/api/solana/close-all-positions', {
             method: 'POST',
-            headers: {'Content-Type': 'application/json'}
+            headers: window.withCsrfHeaders('POST')
         });
         const data = await response.json();
         if (data.success) {
-            alert('All positions closed successfully');
+            notify('All positions closed successfully');
             loadDashboardData();
         } else {
-            alert('Failed to close positions: ' + (data.error || 'Unknown error'));
+            notify('Failed to close positions: ' + (data.error || 'Unknown error'));
         }
     } catch (e) {
-        alert('Error closing positions: ' + e.message);
+        notify('Error closing positions: ' + e.message);
     }
 }
 
 function updateTradesDisplay(trades) {
+    trades = oneBook(trades, loadDashboardData);
     // Update trade counts per strategy
-    const tradeCounts = {jupiter: 0, drift: 0, pumpfun: 0};
-    const strategyPnl = {jupiter: 0, drift: 0, pumpfun: 0};
-    const strategyWins = {jupiter: 0, drift: 0, pumpfun: 0};
+    const tradeCounts = {jupiter: 0, pumpfun: 0};
+    const strategyPnl = {jupiter: 0, pumpfun: 0};
+    const strategyWins = {jupiter: 0, pumpfun: 0};
 
     // Filter to CLOSE trades only for P&L calculation
     const closeTrades = trades.filter(t => t.type === 'CLOSE');
 
     // Calculate overall stats from historical trades
     let totalPnlSol = 0;
+    let totalPnlUsd = 0;
     let totalWins = 0;
     let totalLosses = 0;
 
     closeTrades.forEach(trade => {
         const strategy = (trade.strategy || '').toLowerCase();
         const pnlSol = trade.pnl_sol || 0;
-        const pnl = trade.pnl_usd || (pnlSol * 200);
+        const pnl = Number(trade.pnl_usd) || 0;
 
         // Track overall stats
         totalPnlSol += pnlSol;
+        totalPnlUsd += pnl;
         if (pnlSol > 0) {
             totalWins++;
         } else if (pnlSol < 0) {
@@ -948,38 +678,29 @@ function updateTradesDisplay(trades) {
         }
     });
 
-    // Count OPEN trades (active positions from trades)
-    const openTrades = trades.filter(t => t.type === 'OPEN' && !closeTrades.some(c => c.token_symbol === t.token_symbol && c.timestamp > t.timestamp));
-
-    // Update main dashboard stats from historical trade data
-    const solPrice = 200; // Default SOL price
-    const totalPnlUsd = totalPnlSol * solPrice;
     const pnlEl = document.getElementById('total-pnl');
-    pnlEl.textContent = `$${totalPnlUsd.toFixed(2)}`;
+    pnlEl.textContent = formatCurrency(totalPnlUsd, 2);
     pnlEl.className = totalPnlUsd >= 0 ? 'stat-value positive' : 'stat-value negative';
 
-    // Update ROI based on historical P&L
     const roiEl = document.getElementById('roi-value');
-    const capital = 10 * solPrice; // Default 10 SOL capital
-    const roi = (totalPnlUsd / capital) * 100;
-    roiEl.textContent = `${roi.toFixed(2)}% ROI`;
-    roiEl.className = roi >= 0 ? 'stat-change positive' : 'stat-change negative';
+    roiEl.textContent = `${totalPnlSol.toFixed(4)} SOL` + (capitalSol > 0 ? `, ${(totalPnlSol / capitalSol * 100).toFixed(2)}% of capital` : '');
+    roiEl.className = totalPnlSol >= 0 ? 'stat-change positive' : 'stat-change negative';
 
     // Update win rate from historical trades
-    const totalClosedTrades = totalWins + totalLosses;
+    const totalClosedTrades = closeTrades.length;
     const winRate = totalClosedTrades > 0 ? ((totalWins / totalClosedTrades) * 100).toFixed(0) : 0;
     document.getElementById('win-rate').textContent = `${winRate}%`;
     document.getElementById('win-loss').textContent = `${totalWins} wins / ${totalLosses} losses`;
 
     // Update strategy cards
-    ['jupiter', 'drift', 'pumpfun'].forEach(s => {
+    ['jupiter', 'pumpfun'].forEach(s => {
         const tradesEl = document.getElementById(`${s}-trades`);
         if (tradesEl) tradesEl.textContent = tradeCounts[s];
 
         const pnlEl = document.getElementById(`${s}-pnl`);
         if (pnlEl) {
             const pnl = strategyPnl[s];
-            pnlEl.textContent = `$${pnl.toFixed(2)}`;
+            pnlEl.textContent = formatCurrency(pnl, 2);
             pnlEl.className = pnl >= 0 ? 'metric-value positive' : 'metric-value negative';
         }
 
@@ -1010,7 +731,7 @@ function updatePnlChart(trades) {
     const data = [];
 
     sortedTrades.forEach((trade, index) => {
-        const pnl = trade.pnl_usd || (trade.pnl_sol || 0) * 200;
+        const pnl = Number(trade.pnl_usd) || 0;
         cumulativePnl += pnl;
 
         // Format timestamp for label
@@ -1034,14 +755,16 @@ function updatePnlChart(trades) {
     }
 }
 
+let capitalSol = 0;
+
 function updateSettingsDisplay(settings) {
     // Update capital
-    const capital = settings.solana_capital || 10;
-    const solPrice = 200; // Default SOL price
-    document.getElementById('capital-value').textContent = `$${(capital * solPrice).toFixed(2)}`;
+    capitalSol = Number(settings.solana_capital) || 0;
+    document.getElementById('capital-value').textContent = `${capitalSol} SOL`;
+    document.getElementById('capital-usd').textContent = usdOf(capitalSol);
 
     // Update strategy status badges
-    const strategies = ['jupiter', 'drift', 'pumpfun'];
+    const strategies = ['jupiter', 'pumpfun'];
     let enabledCount = 0;
 
     strategies.forEach(strategy => {
@@ -1052,23 +775,23 @@ function updateSettingsDisplay(settings) {
         if (statusEl) {
             if (enabled) {
                 statusEl.textContent = 'ENABLED';
-                statusEl.style.background = '#d1fae5';
-                statusEl.style.color = '#065f46';
+                statusEl.style.background = 'var(--soft-success)';
+                statusEl.style.color = 'var(--accent-success)';
                 enabledCount++;
             } else {
                 statusEl.textContent = 'DISABLED';
-                statusEl.style.background = '#f3f4f6';
-                statusEl.style.color = '#6b7280';
+                statusEl.style.background = 'var(--bg-hover)';
+                statusEl.style.color = 'var(--text-secondary)';
             }
         }
 
         if (cardEl) {
-            cardEl.style.borderColor = enabled ? '#10b981' : '#e5e7eb';
+            cardEl.style.borderColor = enabled ? 'var(--accent-success)' : 'var(--border-color)';
         }
     });
 
     // Update active strategies count
-    document.getElementById('active-strategies').textContent = `${enabledCount}/3`;
+    document.getElementById('active-strategies').textContent = `${enabledCount}/2`;
 }
 
 // Refresh every 10 seconds
@@ -1094,7 +817,7 @@ async function loadTradingStatus() {
         } else {
             document.getElementById('tradingStatusContent').innerHTML = `
                 <div class="text-center text-danger">
-                    <i class="fas fa-exclamation-triangle"></i> ${data.error || 'Failed to load status'}
+                    <i class="fas fa-exclamation-triangle"></i> ${escHtml(data.error || 'Failed to load status')}
                 </div>
             `;
         }
@@ -1150,7 +873,7 @@ function renderTradingStatus(data) {
                     ${reasons.map(reason => `
                         <li>
                             <i class="fas fa-times-circle"></i>
-                            ${reason}
+                            ${escHtml(reason)}
                         </li>
                     `).join('')}
                 </ul>
@@ -1159,16 +882,11 @@ function renderTradingStatus(data) {
     }
 
     // Details Grid
-    const solPrice = data.sol_price_usd || 200;
-    const dailyPnlUsd = (data.daily_pnl_sol || 0) * solPrice;
-    const dailyLimitUsd = (data.daily_loss_limit_sol || 5) * solPrice;
-    const balanceUsd = (data.sol_balance || 0) * solPrice;
-
     html += `
         <div class="block-details">
             <div class="block-detail-item">
                 <span class="block-detail-label">SOL Balance</span>
-                <span class="block-detail-value">${(data.sol_balance || 0).toFixed(4)} SOL</span>
+                <span class="block-detail-value">${data.sol_balance === null || data.sol_balance === undefined ? '-' : data.sol_balance.toFixed(4) + ' SOL'}</span>
             </div>
             <div class="block-detail-item">
                 <span class="block-detail-label">Daily P&L</span>
@@ -1180,23 +898,23 @@ function renderTradingStatus(data) {
             </div>
             <div class="block-detail-item">
                 <span class="block-detail-label">Positions</span>
-                <span class="block-detail-value">${data.active_positions || 0} / ${data.max_positions || 3}</span>
+                <span class="block-detail-value">${escHtml(data.active_positions || 0)} / ${escHtml(data.max_positions || 3)}</span>
             </div>
             <div class="block-detail-item">
                 <span class="block-detail-label">Consecutive Losses</span>
-                <span class="block-detail-value ${(data.consecutive_losses || 0) >= 4 ? 'text-danger' : ''}">${data.consecutive_losses || 0}</span>
+                <span class="block-detail-value ${(data.consecutive_losses || 0) >= 4 ? 'text-danger' : ''}">${escHtml(data.consecutive_losses || 0)}</span>
             </div>
             <div class="block-detail-item">
                 <span class="block-detail-label">Max Consecutive</span>
-                <span class="block-detail-value">${data.max_consecutive_losses || 5}</span>
+                <span class="block-detail-value">${escHtml(data.max_consecutive_losses || 5)}</span>
             </div>
             <div class="block-detail-item">
                 <span class="block-detail-label">Risk Level</span>
-                <span class="block-detail-value">${data.risk_level || 'LOW'}</span>
+                <span class="block-detail-value">${escHtml(data.risk_level || 'LOW')}</span>
             </div>
             <div class="block-detail-item">
                 <span class="block-detail-label">Mode</span>
-                <span class="block-detail-value">${data.mode || 'Unknown'}</span>
+                <span class="block-detail-value">${escHtml(data.mode || 'Unknown')}</span>
             </div>
         </div>
     `;
@@ -1228,27 +946,27 @@ function refreshTradingStatus() {
 }
 
 async function resetSolanaTradingBlock() {
-    if (!confirm('Reset trading block and allow new trades?')) {
+    if (!(await uiConfirm('Reset trading block and allow new trades?'))) {
         return;
     }
 
     try {
         const response = await fetch('/api/solana/trading/unblock', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: window.withCsrfHeaders('POST'),
             body: JSON.stringify({ reset_type: 'all' })
         });
 
         const data = await response.json();
         if (data.success) {
-            alert('Trading block reset successfully!');
+            notify('Trading block reset successfully!');
             loadTradingStatus();
             loadDashboardData();
         } else {
-            alert('Error: ' + (data.error || 'Failed to reset block'));
+            notify('Error: ' + (data.error || 'Failed to reset block'));
         }
     } catch (error) {
-        alert('Failed to reset block: ' + error.message);
+        notify('Failed to reset block: ' + error.message);
     }
 }
 
@@ -1291,7 +1009,7 @@ function initPnlChart() {
                     ticks: {
                         color: '#9ca3af',
                         callback: function(value) {
-                            return '$' + value.toFixed(2);
+                            return formatCurrency(value, 2);
                         }
                     }
                 },
@@ -1309,11 +1027,38 @@ function initPnlChart() {
     });
 }
 
+// Honest module runtime badge (disabled/killswitch/paused/offline/dry-run/live).
+async function loadRuntimeBadge() {
+    try {
+        const resp = await fetch('/api/modules/solana/runtime-status');
+        if (!resp.ok) return;
+        const data = await resp.json();
+        if (!data.success) return;
+        const el = document.getElementById('module-runtime-badge');
+        if (!el || !data.status) return;
+        const styles = {
+            live:       { bg: '#10b981', label: 'LIVE' },
+            dry_run:    { bg: '#f59e0b', label: 'DRY RUN' },
+            paused:     { bg: '#f97316', label: 'PAUSED' },
+            offline:    { bg: '#6b7280', label: 'OFFLINE' },
+            disabled:   { bg: '#374151', label: 'DISABLED' },
+            killswitch: { bg: '#dc2626', label: 'KILLSWITCH' },
+        };
+        const s = styles[data.status] || { bg: '#6b7280', label: String(data.status).toUpperCase() };
+        el.style.background = s.bg;
+        el.style.color = '#fff';
+        el.textContent = s.label;
+        el.style.display = 'inline-block';
+    } catch (e) { /* badge stays hidden */ }
+}
+
 // Initialize chart when page loads
 document.addEventListener('DOMContentLoaded', function() {
     initPnlChart();
     loadDashboardData();
     loadTradingStatus();
+    loadRuntimeBadge();
+    setInterval(loadRuntimeBadge, 30000);
 });
 </script>
 {% endblock %}

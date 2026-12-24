@@ -41,7 +41,7 @@
               : status === 'fail' ? 'chip-fail'
               : status === 'warn' ? 'chip-warn'
               : 'chip-pending';
-    return `<span class="chip ${cls}">${label || status.toUpperCase()}</span>`;
+    return `<span class="chip ${cls}">${escHtml(label || status.toUpperCase())}</span>`;
   }
 
   function recordResult(sectionId, entry) {
@@ -50,12 +50,6 @@
   }
 
   // ---- HTML escape for safe interpolation into innerHTML
-  function esc(s) {
-    if (s === null || s === undefined) return '';
-    return String(s)
-      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-  }
 
   // ---- render the small coloured tag pills next to a test title.
   //      Tags come from /api/test-runner/tests (see _compute_tags on the
@@ -72,7 +66,7 @@
     if (!Array.isArray(tags) || !tags.length) return '';
     const pills = tags
       .filter(t => ALLOWED_TAG_CLASSES[t])
-      .map(t => `<span class="tag-pill ${ALLOWED_TAG_CLASSES[t]}" title="tag: ${esc(t)}">${esc(t.toUpperCase())}</span>`)
+      .map(t => `<span class="tag-pill ${ALLOWED_TAG_CLASSES[t]}" title="tag: ${escHtml(t)}">${escHtml(t.toUpperCase())}</span>`)
       .join('');
     return pills ? `<span class="tr-tag-row">${pills}</span>` : '';
   }
@@ -147,7 +141,7 @@
     card.dataset.tags = tags.join(',');
     card.dataset.searchBlob = ((test.title || '') + ' ' + (test.description || '')).toLowerCase();
     card.innerHTML = `
-      <div class="tr-card-title">${esc(test.title)}${renderTagPills(tags)}</div>
+      <div class="tr-card-title">${escHtml(test.title)}${renderTagPills(tags)}</div>
       <div class="tr-row">
         <button type="button" class="btn btn-sm btn-primary" data-action="run">
           <i class="fas fa-play"></i> Run
@@ -157,8 +151,8 @@
         <span class="tr-status">${chip('pending')}</span>
         <span class="tr-meta" style="color:var(--text-secondary,#94a3b8);font-size:0.75rem;"></span>
       </div>
-      <div class="tr-expected">${esc(test.description || '')}<br>
-        <code style="font-size:0.7rem;">${esc(test.cmd_preview || '')}</code>
+      <div class="tr-expected">${escHtml(test.description || '')}<br>
+        <code style="font-size:0.7rem;">${escHtml(test.cmd_preview || '')}</code>
       </div>
       <pre class="tr-output" style="display:none;"></pre>
     `;
@@ -335,7 +329,7 @@
     const cards = Array.from(document.querySelectorAll(
       '.tr-card[data-test-id]:not(.tr-hidden)'));
     if (!cards.length) {
-      alert('No visible tests — clear a filter or widen the search.');
+      notify('No visible tests — clear a filter or widen the search.');
       return;
     }
     const progress = document.getElementById('tr-progress');
@@ -395,10 +389,10 @@
     const parts = ['<span class="tr-recent-label">Recent:</span>'];
     list.forEach(item => {
       const dot = item.status === 'pass' ? 'pass' : 'fail';
-      const t = esc((item.title || item.id || '').slice(0, 40));
+      const t = escHtml((item.title || item.id || '').slice(0, 40));
       parts.push(
-        `<span class="tr-recent-pill" data-jump-to="${esc(item.id)}" ` +
-        `title="${esc(item.title || item.id)} — click to jump">` +
+        `<span class="tr-recent-pill" data-jump-to="${escHtml(item.id)}" ` +
+        `title="${escHtml(item.title || item.id)} — click to jump">` +
         `<span class="dot ${dot}"></span>${t}` +
         `<span class="age">${ageString(item.ts)}</span></span>`
       );
@@ -602,8 +596,8 @@
         div.style.cssText = 'padding:6px 8px;border:1px solid var(--border-color,#334155);' +
                             'border-radius:6px;background:var(--bg-secondary,#1e293b);';
         div.innerHTML =
-          `<div style="font-weight:600;font-size:0.85rem;">${esc(name)}</div>` +
-          `<div style="margin:4px 0 0 0;"><span class="chip ${cls}">${esc(status)}</span>${dryChip}</div>` +
+          `<div style="font-weight:600;font-size:0.85rem;">${escHtml(name)}</div>` +
+          `<div style="margin:4px 0 0 0;"><span class="chip ${cls}">${escHtml(status)}</span>${dryChip}</div>` +
           (match ? '' :
             `<div style="color:#ef4444;font-size:0.7rem;margin-top:4px;">⚠ shape inconsistency</div>`);
         grid.appendChild(div);
@@ -776,7 +770,7 @@
     const tryAsync = navigator.clipboard && navigator.clipboard.writeText;
     if (tryAsync) {
       navigator.clipboard.writeText(md).then(
-        () => alert('Copied ' + md.length + ' chars to clipboard. Paste back in chat.'),
+        () => notify('Copied ' + md.length + ' chars to clipboard. Paste back in chat.'),
         () => showCopyFallback(md)
       );
     } else {

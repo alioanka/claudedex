@@ -1,26 +1,25 @@
-"""
-Futures Trading Module Configuration Manager
-Database-backed configuration with .env integration for sensitive data
+"""Futures settings: read from config_settings, API keys from the secrets manager.
 
-Architecture:
-- All trading configuration is stored in the database (config_settings table)
-- Only sensitive data (API keys, private keys) is read from .env
-- Settings page writes/reads from database via API endpoints
-- Hot-reload support for live configuration changes
+A row that is missing, malformed or out of range falls back to that field's
+default and is logged; it never discards the rest of its section.
 """
 from __future__ import annotations
-from typing import Dict, Any, Optional, List, ClassVar, Set
-import os
+
+import json
 import logging
-from datetime import datetime
-from pydantic import BaseModel, Field
+import os
 from enum import Enum
+from typing import Any, ClassVar, Dict, List, Optional, Set
+
+from pydantic import BaseModel, Field, ValidationError
+
+from modules.futures_trading.exchanges.perp_client import canonical_symbol
 
 logger = logging.getLogger(__name__)
 
 
 class FuturesConfigType(Enum):
-    """Futures configuration types - maps to config_type in database"""
+    """config_settings.config_type values this module reads."""
     GENERAL = "futures_general"
     POSITION = "futures_position"
     LEVERAGE = "futures_leverage"
@@ -30,851 +29,255 @@ class FuturesConfigType(Enum):
     FUNDING = "futures_funding"
 
 
-# Pydantic models for validation
-
 class FuturesGeneralConfig(BaseModel):
-    """General futures trading configuration"""
-    enabled: bool = False
-    exchange: str = "binance"  # binance or bybit
-    # CRITICAL: Default to mainnet (False) for live trading safety
-    # Set testnet=True in database settings if you want to use testnet
-    # Or set FUTURES_TESTNET=true in environment
+    exchange: str = "binance"
+    # Used only while DRY_RUN is on, to label rows. See resolve_testnet().
     testnet: bool = False
-    contract_type: str = "perpetual"
 
 
 class FuturesPositionConfig(BaseModel):
-    """Position sizing configuration"""
-    capital_allocation: float = 300.0
-    # Dynamic position sizing
-    dynamic_position_sizing: bool = True  # Enable/disable dynamic sizing
-    min_position_pct: float = 5.0  # Minimum position size as % of capital
-    max_position_pct: float = 20.0  # Maximum position size as % of capital
-    max_position_usd: float = 500.0  # Maximum position size in USD (cap)
-    # Static position sizing (when dynamic is disabled)
-    static_position_pct: float = 15.0  # Fixed position size as % of capital
-    position_size_usd: float = 100.0  # Legacy: fixed USD position size (deprecated)
-    max_positions: int = 5
-    min_trade_size: float = 10.0
-
-    # FUT-RM-06: ATR-based per-symbol sizing.
-    # When enabled, the engine sizes positions so that an `atr_stop_multiplier`
-    # × ATR move costs `atr_risk_pct` of capital_allocation per trade.
-    # Result: a volatile BTC trade and a quiet ALGO trade risk the same $.
-    # Multiplies cleanly with leverage — notional = (risk_$ / (ATR * stop_mult))
-    #   × price × leverage. Then capped by max_position_usd + min_trade_size.
-    atr_sizing_enabled: bool = False
-    atr_risk_pct: float = 1.0   # % of capital_allocation risked per trade
-    atr_stop_multiplier: float = 1.5  # SL distance in ATR units
+    capital_allocation: float = Field(300.0, gt=0)
+    max_positions: int = Field(5, ge=1, le=50)
+    # Loss at the stop, as % of capital. Sets the size of every position.
+    atr_risk_pct: float = Field(1.0, gt=0, le=5)
+    # Cap on margin at default leverage, as % of capital.
+    max_position_pct: float = Field(10.0, gt=0, le=100)
+    max_position_usd: float = Field(500.0, gt=0)
+    min_trade_size: float = Field(10.0, ge=0)
 
 
 class FuturesLeverageConfig(BaseModel):
-    """Leverage configuration"""
-    # FUT-RM-18 (Wave 5): lowered from 10x to 5x. 10x left too little room
-    # before the static 2% SL triggered. Migration 031 lowers the seeded
-    # DB value to match. max_leverage stays 20x for opt-in per-trade
-    # aggression via the per-symbol override table (FUT-RM-08).
-    default_leverage: int = 5
-    max_leverage: int = 20
-    margin_mode: str = "isolated"  # isolated or cross
-    # FUT-RM-07: defense-in-depth on MB-17. When True, the engine verifies
-    # margin_type=ISOLATED via a position-read AFTER placing the entry
-    # order and immediately closes if a CROSS-margin fill is detected.
-    # No-op in DRY_RUN.
-    enforce_isolated_margin: bool = True
-    # FUT-RM-07b (Wave 4): high-priority Telegram alert on the
-    # FUT-RM-07 emergency-close path. Default True so an operator
-    # always learns when a CROSS-margin fill slipped through the
-    # MB-17 set_margin_type call and got force-closed. Fail-soft:
-    # if Telegram is not configured the engine just logs.
-    telegram_emergency_close_enabled: bool = True
-    # FUT-RM-08 (Wave 3): per-symbol leverage cap overrides. Operator may
-    # want different caps per pair (e.g. max 5x on PEPE/USDT but 10x on
-    # BTC/USDT). When the validator runs, override > global max_leverage.
-    # Keys are exchange-native symbols (e.g. "BTC/USDT" or "BTCUSDT");
-    # the resolver normalizes case + slash before lookup. Empty dict
-    # means "use global max_leverage for every pair" (current behavior).
+    # Leverage never increases size; it only decides how much margin is posted.
+    default_leverage: int = Field(5, ge=1, le=20)
+    max_leverage: int = Field(20, ge=1, le=125)
     max_leverage_overrides: Dict[str, int] = Field(default_factory=dict)
+    # Close at once if a fill lands on cross margin.
+    enforce_isolated_margin: bool = True
+    telegram_emergency_close_enabled: bool = True
 
 
 class FuturesRiskConfig(BaseModel):
-    """Risk management configuration
+    max_daily_loss_pct: float = Field(10.0, ge=0, le=100)
+    max_daily_loss_usd: float = Field(500.0, gt=0)   # used when the pct is 0
+    max_consecutive_losses: int = Field(5, ge=1)
+    max_total_exposure: Optional[float] = Field(None, gt=0)
+    liquidation_buffer: float = Field(20.0, ge=0)
+    # Real reduce-only closes stay allowed under pause / kill switch.
+    reduce_only_close_when_paused: bool = True
 
-    IMPORTANT: For profitability, TP1 must be > SL and position sizing must be front-loaded.
+    post_loss_cooloff_threshold: int = Field(2, ge=0)
+    post_loss_cooloff_minutes: int = Field(240, ge=0)
 
-    Risk/Reward Math Example (with defaults below):
-    - SL at 1.2%: Max loss = 1.2% of position
-    - TP1 at 1.8% (40% closed): Lock in 0.72% profit
-    - TP2 at 3.5% (30% closed): Lock in 1.05% more
-    - After TP2: Stop moves to breakeven, risk-free ride to TP3/TP4
+    # Per-symbol size multiplier (0 disables a symbol), plus an automatic bench
+    # for symbols that keep losing.
+    symbol_tiering_enabled: bool = True
+    symbol_size_weights: Dict[str, float] = Field(default_factory=dict)
+    rolling_gate_enabled: bool = True
+    rolling_gate_window: int = Field(20, ge=0)
+    rolling_gate_min_trades: int = Field(10, ge=1)
+    rolling_gate_max_net_pnl_usd: float = -5.0
+    rolling_gate_max_win_rate: float = 0.48
+    rolling_gate_bench_minutes: int = Field(2880, ge=0)
+    rolling_gate_probation_weight: float = Field(0.5, ge=0, le=1)
 
-    With 54% win rate and these settings:
-    - Expected TP1 profit: 0.54 × 1.8% × 40% = 0.39% per trade (partial)
-    - Expected SL loss: 0.46 × 1.2% × 100% = 0.55% per trade
-    - But TP2+ adds extra profit making overall EV positive
-    """
-    # CRITICAL: SL must be LESS than TP1 for positive expectancy
-    stop_loss_pct: float = 1.2  # Tighter stop - cut losses quickly (was 2.0)
 
-    # Multiple Take Profits - Front-loaded for early profit capture
-    # TP1 should be wider than SL to ensure R:R > 1
-    tp1_pct: float = 1.8  # First TP at 1.8% (wider than SL) - was 2.0
-    tp2_pct: float = 3.5  # Second TP at 3.5% - was 4.0
-    tp3_pct: float = 6.0  # Third TP at 6% (unchanged)
-    tp4_pct: float = 10.0  # Fourth TP at 10% (unchanged)
+# The universe the strategy was tested on. Funding is ranked across this list
+# plus the tradable pairs, so a short pair list still gets a meaningful rank.
+DEFAULT_UNIVERSE = ("BTC/USDT,ETH/USDT,SOL/USDT,BNB/USDT,XRP/USDT,DOGE/USDT,ADA/USDT,"
+                    "LINK/USDT,AVAX/USDT,BCH/USDT,LTC/USDT,AAVE/USDT,DOT/USDT,FIL/USDT,"
+                    "NEAR/USDT,ATOM/USDT,ETC/USDT,TRX/USDT,UNI/USDT,XLM/USDT")
 
-    # Position size distribution - FRONT-LOADED for early profit locking
-    # Take more profit early to ensure wins outweigh losses
-    tp1_size_pct: float = 40.0  # Close 40% at TP1 (was 25%) - lock in profits early
-    tp2_size_pct: float = 30.0  # Close 30% at TP2 (was 25%) - capture momentum
-    tp3_size_pct: float = 20.0  # Close 20% at TP3 (was 25%)
-    tp4_size_pct: float = 10.0  # Close remaining 10% at TP4 (was 25%) - let runners run
 
-    # Legacy single TP (deprecated, use tp1_pct instead)
-    take_profit_pct: float = 4.0
-
-    # Daily loss limits
-    max_daily_loss_usd: float = 500.0
-    max_daily_loss_pct: float = 5.0
-    liquidation_buffer: float = 20.0
-
-    # Trailing stop - tighter for better profit protection
-    trailing_stop_enabled: bool = True
-    trailing_stop_distance: float = 1.0  # Tighter trailing (was 1.5)
-
-    # Risk controls
-    max_consecutive_losses: int = 4  # Reduced from 5 to pause earlier
-
-    # FUT-RM-10 (Wave 3): auto-deleverage on drawdown. When enabled, the
-    # monitor loop checks should_auto_deleverage(total_pnl, capital) every
-    # cycle. On trigger, the position with the worst unrealized PnL is
-    # halved (close 50% at market). Default OFF — operator must opt in
-    # via the settings page after canary.
-    auto_deleverage_enabled: bool = False
-    # Throttle so a single drawdown event doesn't fire on every cycle.
-    auto_deleverage_cooldown_seconds: int = 600   # 10 min between triggers
-
-    # Market condition filters
-    # Relaxed for live trading - strict filters were rejecting all trades in sideways markets
-    require_trend_confirmation: bool = False  # Allow trading in sideways markets (was True)
-    min_volume_multiplier: float = 0.8  # Allow 80% of average volume (was 1.2)
-
-    # FUT-RM-21 (Wave 7): regime gate. The signal stack mixes mean-reversion
-    # (RSI extremes scored as STRONG_BUY/SELL) with trend-following (Bollinger
-    # breakout, EMA cross) and sums them additively — so the engine happily
-    # buys a downtrend on an RSI bounce. That is the classic "catching a
-    # falling knife" loss the -$59.99 book kept paying. This gate is stricter
-    # than require_trend_confirmation: it HARD-BLOCKS counter-trend entries
-    # (no LONG when SMA20<SMA50 downtrend; no SHORT in an uptrend) while still
-    # allowing both directions in a `sideways` regime (range mean-reversion is
-    # legitimate there). Default ON. Set False to revert to the additive-only
-    # behaviour.
-    block_counter_trend_entries: bool = True
-
-    # FUT-RM-16 (Wave 5): ATR-scaled SL/TP per symbol. The static 1.2% / 1.8%
-    # SL/TP that ships above is the right number for a quiet majors book but
-    # gets stopped out instantly on a vol-name (FIL, NEAR, AAVE all moved 4%+
-    # against the operator at 10x). When enabled, SL becomes
-    #   max(atr_sl_min_pct, atr_sl_multiplier * ATR_pct)
-    # and TP becomes atr_tp_rr_ratio * SL distance (i.e. enforced R:R).
-    # Defaults are tuned to keep the existing 1.2% / 1.8%≈1.5R behavior for
-    # quiet symbols (ATR_pct ~0.8%) while widening for volatile ones. Set
-    # atr_dynamic_sl_tp_enabled=False to revert to the static SL/TP above.
-    atr_dynamic_sl_tp_enabled: bool = True
-    atr_sl_multiplier: float = 1.5     # SL = max(atr_sl_min_pct, 1.5 × ATR%)
-    atr_sl_min_pct: float = 1.5        # Floor on SL distance (price %)
-    atr_tp_rr_ratio: float = 2.0       # TP1 = 2 × SL distance
-
-    # FUT-RM-17 (Wave 5): per-symbol consecutive-loss cool-off. After
-    # `post_loss_cooloff_threshold` losses in a row on the same symbol,
-    # FuturesRiskManager refuses new entries on that pair for
-    # `post_loss_cooloff_minutes` minutes. A winning trade resets the
-    # per-symbol counter and clears any active cool-off.
-    post_loss_cooloff_threshold: int = 2
-    post_loss_cooloff_minutes: int = 240
+def parse_symbols(raw: str) -> List[str]:
+    seen: Dict[str, None] = {}
+    for part in str(raw or '').split(','):
+        symbol = canonical_symbol(part)
+        if symbol:
+            seen[symbol] = None
+    return list(seen)
 
 
 class FuturesPairsConfig(BaseModel):
-    """Trading pairs configuration"""
-    allowed_pairs: str = "BTC/USDT,ETH/USDT,SOL/USDT,BNB/USDT"
+    allowed_pairs: str = DEFAULT_UNIVERSE
     both_directions: bool = True
-    preferred_direction: str = "both"  # long, short, both
+    preferred_direction: str = "both"  # used when both_directions is false: long | short
 
     @property
     def pairs_list(self) -> List[str]:
-        """Get allowed pairs as a list"""
-        return [p.strip() for p in self.allowed_pairs.split(',')]
+        return parse_symbols(self.allowed_pairs)
+
+    @property
+    def sides(self) -> Set[str]:
+        choice = self.preferred_direction.strip().lower()
+        if self.both_directions or choice not in ('long', 'short'):
+            return {'long', 'short'}
+        return {choice}
 
 
 class FuturesStrategyConfig(BaseModel):
-    """Strategy parameters configuration
+    # Position monitoring interval. Entry decisions are daily regardless.
+    scan_interval_seconds: int = Field(30, ge=5, le=300)
+    # True = manage open positions only, open nothing, paper included.
+    entries_suppressed: bool = False
 
-    Signal Quality:
-    - 5 indicators (RSI, MACD, Volume, Bollinger, EMA) each score -2 to +2
-    - Total score range: -10 to +10
-    - Higher min_signal_score = fewer but higher quality trades
-    - Recommended: 4-5 for balanced, 6+ for conservative
-    """
-    signal_timeframe: str = "15m"  # Timeframe for signal analysis: 1m, 5m, 15m, 30m, 1h, 4h
-    scan_interval_seconds: int = 30  # How often to scan for opportunities
+    trend_lookback_days: str = "7,14,30,90"
+    carry_lookback_days: int = Field(7, ge=1, le=60)
+    entry_score: float = Field(0.75, gt=0, le=1.5)
+    stop_atr_multiplier: float = Field(3.0, ge=1, le=10)
+    max_stop_pct: float = Field(30.0, gt=0, le=45)
+    # Refuse entries whose stop distance is under this many round-trip costs.
+    min_stop_cost_multiple: float = Field(10.0, ge=0)
+    signal_universe: str = DEFAULT_UNIVERSE
+    min_universe: int = Field(8, ge=4)
 
-    # RSI thresholds
-    rsi_oversold: float = 30.0
-    rsi_overbought: float = 70.0
-    rsi_weak_oversold: float = 40.0
-    rsi_weak_overbought: float = 60.0
-
-    # Signal quality threshold - CRITICAL for profitability
-    # Higher = fewer trades but better win rate
-    min_signal_score: int = 4  # Increased from 3 for better entries
-
-    # FUT-RM-15 (Wave 5): multi-indicator CONFLUENCE gate. The aggregate
-    # signal_score above only checks SIGNED magnitude — a single very-strong
-    # indicator (e.g. STRONG_BUY RSI alone, +2) plus weak agreement can clear
-    # the +4 bar after generous rounding. After Wave-5 audit of 4 losing trades
-    # (AAVE / FIL / NEAR shorts, all hit SL at -20% on 10x), we now ALSO
-    # require at least N of the 4 directional indicators
-    # {RSI extreme, MACD cross, Bollinger touch, EMA alignment} to point the
-    # same way before opening. Volume is excluded — it's a confirmer, not a
-    # direction-giver. Default 2 keeps reasonable trade frequency while
-    # rejecting single-indicator setups. Set 0 to disable.
-    min_signal_confluence_count: int = 2
-
-    # FUT-RM-19 (Wave 7): fee + funding aware minimum-edge gate.
-    # The -$59.99 @ 39% loss was dominated by fee/funding bleed: at 39% win
-    # rate the strategy churns trades whose first realistic target (TP1) does
-    # not clear round-trip taker fees (Bybit 0.06% × 2 = 0.12%) + slippage +
-    # adverse funding. Before opening, the engine computes:
-    #   net_edge_pct = TP1_distance_pct
-    #                  - 2*taker_fee_pct - slippage_pct - funding_drag_pct
-    # and refuses entry unless net_edge_pct >= min_net_edge_pct. This directly
-    # subtracts costs from the expected move (the working-rule edge formula:
-    # funding*notional - taker_fees*2 - slippage - liquidation_premium). Set
-    # min_net_edge_pct=0 to disable the gate (NOT recommended for live).
-    min_edge_gate_enabled: bool = True
-    min_net_edge_pct: float = 0.30        # TP1 must beat costs by >= 0.30%
-    edge_slippage_pct: float = 0.05       # modeled round-trip slippage (price %)
-    # funding_drag_pct is computed live from the current funding rate when the
-    # price_client exposes it; this is the conservative fallback used when the
-    # funding rate is unavailable (per-interval, expressed as price %).
-    edge_funding_fallback_pct: float = 0.05
-
-    # FUT-RM-20 (Wave 7): one-entry-per-candle throttle. Scanning every 30s on
-    # a 15m candle re-evaluates the SAME bar ~30 times; without this the engine
-    # can fire repeatedly into the same chop. When enabled, a symbol that was
-    # scanned/entered within the current signal-timeframe candle is skipped.
-    one_entry_per_candle: bool = True
-
-    # Additional filters for trade quality
-    require_trend_alignment: bool = True  # Trade only in direction of trend
-    require_volume_confirmation: bool = True  # Require above-average volume
-
-    verbose_signals: bool = True
-    cooldown_minutes: int = 10  # Increased from 5 to avoid overtrading after losses
+    @property
+    def lookbacks(self) -> List[int]:
+        days = [int(x) for x in self.trend_lookback_days.split(',') if x.strip().isdigit()]
+        return [d for d in days if 1 <= d <= 365] or [7, 14, 30, 90]
 
 
 class FuturesFundingConfig(BaseModel):
-    """Funding rate settings.
+    # Refuse an entry that would pay more than this per funding interval.
+    skip_long_funding_bps: float = Field(5.0, ge=0)
+    skip_short_funding_bps: float = Field(5.0, ge=0)
 
-    Funding economics:
-    - Perps converge to spot via funding payments. Positive funding => longs
-      pay shorts every funding interval (8h on Binance/Bybit USDT perps).
-    - Annualized: APR ~ funding_rate * 3 * 365 = funding_rate * 1095.
-    - 10 bps per 8h = ~109% APR — at that point a fresh long is paying more
-      in funding than most strategies can earn in price drift, so we gate it.
-    """
-    funding_arbitrage_enabled: bool = False
-    max_funding_rate: float = 0.1
 
-    # FUT-RM-05: funding-rate gate for directional entries.
-    # When current funding > skip_long_funding_bps, refuse new LONG entries
-    # (longs pay funding). When funding < -skip_short_funding_bps, refuse
-    # new SHORT entries. Units: basis points of the per-interval rate
-    # (1 bp = 0.0001). Zero disables the gate on that side.
-    skip_long_funding_bps: float = 5.0   # ~55% APR ceiling for longs
-    skip_short_funding_bps: float = 5.0  # symmetric for shorts
-    # Stale funding rate is worse than no funding rate — if the rate older
-    # than this many seconds, skip the gate rather than gate on stale data.
-    max_funding_age_seconds: int = 900   # 15 min
+def _coerce(value: str, value_type: Optional[str]) -> Any:
+    if value_type == 'json':
+        return json.loads(value)
+    if value == '' and value_type != 'string':
+        return None  # an optional number cleared on the settings page
+    return value  # pydantic converts numbers and booleans from their text form
 
 
 class FuturesConfigManager:
-    """
-    Configuration manager for Futures Trading Module
-
-    Follows the same pattern as DEX config_manager.py:
-    - Database-backed storage for all trading configuration
-    - .env integration for sensitive data ONLY (API keys, secrets)
-    - Pydantic validation
-    - Hot-reload support
-    """
-
-    # Sensitive env keys that should consult the encrypted secrets_manager
-    # before falling back to .env. O(1) membership test. Mirrors SOLANA pattern.
     SENSITIVE_KEYS: ClassVar[Set[str]] = {
-        # Binance
-        'BINANCE_API_KEY',
-        'BINANCE_API_SECRET',
-        'BINANCE_TESTNET_API_KEY',
-        'BINANCE_TESTNET_API_SECRET',
-        # Bybit
-        'BYBIT_API_KEY',
-        'BYBIT_API_SECRET',
-        'BYBIT_TESTNET_API_KEY',
-        'BYBIT_TESTNET_API_SECRET',
+        f'{exchange}_{net}API_{part}'
+        for exchange in ('BINANCE', 'BYBIT')
+        for net in ('', 'TESTNET_')
+        for part in ('KEY', 'SECRET')
+    }
+
+    MODELS: ClassVar[Dict[FuturesConfigType, type]] = {
+        FuturesConfigType.GENERAL: FuturesGeneralConfig,
+        FuturesConfigType.POSITION: FuturesPositionConfig,
+        FuturesConfigType.LEVERAGE: FuturesLeverageConfig,
+        FuturesConfigType.RISK: FuturesRiskConfig,
+        FuturesConfigType.PAIRS: FuturesPairsConfig,
+        FuturesConfigType.STRATEGY: FuturesStrategyConfig,
+        FuturesConfigType.FUNDING: FuturesFundingConfig,
     }
 
     def __init__(self, db_pool=None):
-        """
-        Initialize Futures configuration manager
-
-        Args:
-            db_pool: Database connection pool
-        """
         self.db_pool = db_pool
-
-        # Configuration models
-        self.config_models = {
-            FuturesConfigType.GENERAL: FuturesGeneralConfig,
-            FuturesConfigType.POSITION: FuturesPositionConfig,
-            FuturesConfigType.LEVERAGE: FuturesLeverageConfig,
-            FuturesConfigType.RISK: FuturesRiskConfig,
-            FuturesConfigType.PAIRS: FuturesPairsConfig,
-            FuturesConfigType.STRATEGY: FuturesStrategyConfig,
-            FuturesConfigType.FUNDING: FuturesFundingConfig,
-        }
-
-        # Loaded configs
-        self.configs: Dict[FuturesConfigType, BaseModel] = {}
-
-        # Environment config (sensitive data ONLY from .env)
-        self._env_config = self._load_environment_config()
-
-        # Load default configs
-        for config_type, model_class in self.config_models.items():
-            self.configs[config_type] = model_class()
-
-        logger.info("FuturesConfigManager initialized")
-
-    def _load_environment_config(self) -> Dict[str, Any]:
-        """
-        Load ONLY sensitive configuration from secrets manager or .env
-
-        Priority:
-        1. Secrets manager (Docker secrets, encrypted database)
-        2. Environment variables (.env fallback)
-
-        Returns:
-            Dict: Environment configuration (sensitive data only)
-        """
-        env_config = {}
-        _placeholders = ('null', 'None', '', 'your_testnet_api_key', 'your_mainnet_api_key', 'PLACEHOLDER')
-
-        for var in self.SENSITIVE_KEYS:
-            value = None
-            try:
-                from security.secrets_manager import secrets
-                # log_access=True only for *_API_SECRET (the truly sensitive half of the pair)
-                value = secrets.get(var, log_access=var.endswith('_API_SECRET'))
-            except Exception:
-                pass
-            if not value:
-                value = os.getenv(var)
-            if value and value not in _placeholders:
-                env_config[var] = value
-
-        return env_config
+        self.configs: Dict[FuturesConfigType, BaseModel] = {
+            t: model() for t, model in self.MODELS.items()}
+        self.db_dry_run: Optional[bool] = None
+        # Shipped as true: real entries need a deliberate second switch.
+        self.live_entries_suppressed = True
+        self._credentials: Dict[str, str] = {}
 
     async def initialize(self) -> None:
-        """Initialize and load all configurations from database"""
-        try:
-            # Reload sensitive credentials from secrets manager (async)
-            # This is needed because __init__ uses sync secrets.get() which skips DB in async context
-            await self._reload_sensitive_credentials()
-            await self._load_all_configs()
-            logger.info("✅ Futures configuration loaded from database")
-        except Exception as e:
-            logger.error(f"Failed to load Futures config from database: {e}", exc_info=True)
-            logger.info("Using default configuration")
+        await self._load_credentials()
+        await self.reload()
 
-    async def set_db_pool(self, db_pool) -> None:
-        """
-        Set database pool and reload configs
-
-        Args:
-            db_pool: Database connection pool
-        """
-        self.db_pool = db_pool
-        if db_pool:
-            logger.info("Database pool set, reloading Futures configs...")
-            # Reload environment config with secrets manager now that DB is available
-            await self._reload_sensitive_credentials()
-            await self._load_all_configs()
-
-    async def _reload_sensitive_credentials(self) -> None:
-        """Reload API credentials from secrets manager after DB pool is available"""
-        try:
-            from security.secrets_manager import secrets
-
-            # Initialize secrets manager with db_pool (re-init if in bootstrap mode)
-            if self.db_pool and (not secrets._initialized or secrets._db_pool is None or secrets._bootstrap_mode):
-                secrets.initialize(self.db_pool)
-
-            sensitive_keys = [
-                'BINANCE_API_KEY', 'BINANCE_API_SECRET',
-                'BINANCE_TESTNET_API_KEY', 'BINANCE_TESTNET_API_SECRET',
-                'BYBIT_API_KEY', 'BYBIT_API_SECRET',
-                'BYBIT_TESTNET_API_KEY', 'BYBIT_TESTNET_API_SECRET',
-            ]
-
-            for var in sensitive_keys:
-                value = await secrets.get_async(var)
-                if value and value not in ('null', 'None', '', 'PLACEHOLDER', 'your_testnet_api_key', 'your_mainnet_api_key'):
-                    # Check if value is encrypted and needs decryption
-                    if value.startswith('gAAAAAB'):
-                        decrypted = await self._decrypt_value(value)
-                        if decrypted:
-                            self._env_config[var] = decrypted
-                            logger.debug(f"Loaded and decrypted {var} from secrets manager")
-                    else:
-                        self._env_config[var] = value
-                        logger.debug(f"Loaded {var} from secrets manager")
-
-            logger.info(f"✅ Reloaded {len(self._env_config)} API credentials from secrets manager")
-
-        except Exception as e:
-            logger.warning(f"Failed to reload credentials from secrets manager: {e}")
-
-    async def _decrypt_value(self, encrypted_value: str) -> Optional[str]:
-        """Decrypt a Fernet-encrypted value"""
-        try:
-            from pathlib import Path
-            from cryptography.fernet import Fernet
-
-            encryption_key = None
-            key_file = Path('.encryption_key')
-            if key_file.exists():
-                encryption_key = key_file.read_text().strip()
-            if not encryption_key:
-                encryption_key = os.getenv('ENCRYPTION_KEY')
-
-            if encryption_key:
-                f = Fernet(encryption_key.encode() if isinstance(encryption_key, str) else encryption_key)
-                return f.decrypt(encrypted_value.encode()).decode()
-        except Exception as e:
-            logger.error(f"Decryption failed: {e}")
-        return None
-
-    async def _load_all_configs(self) -> None:
-        """Load all configuration types from database"""
-        if not self.db_pool:
-            logger.warning("No database pool, using default configs")
-            return
-
-        for config_type, model_class in self.config_models.items():
+    async def _load_credentials(self) -> None:
+        from security.secrets_manager import secrets
+        for name in self.SENSITIVE_KEYS:
+            value = None
             try:
-                config = await self._load_config_from_db(config_type)
-                if config:
-                    self.configs[config_type] = model_class(**config)
-                    logger.debug(f"Loaded {config_type.value} from database")
+                value = await secrets.get_async(name, log_access=False)
             except Exception as e:
-                logger.error(f"Error loading {config_type.value}: {e}")
+                logger.warning(f"secrets lookup for {name} failed: {type(e).__name__}")
+            value = (value or os.getenv(name) or '').strip()
+            # An undecryptable value stays a Fernet token; it is not a key.
+            if value and not value.startswith('gAAAAA') and \
+                    value.lower() not in ('null', 'none', 'placeholder') and \
+                    not value.lower().startswith('your_'):
+                self._credentials[name] = value
 
-    async def _load_config_from_db(self, config_type: FuturesConfigType) -> Optional[Dict]:
-        """
-        Load configuration from database config_settings table
-
-        Args:
-            config_type: Configuration type to load
-
-        Returns:
-            Optional[Dict]: Configuration data or None
-        """
+    async def reload(self) -> None:
+        """Re-read every section. Keeps the current values if the DB is unreachable."""
         if not self.db_pool:
-            return None
+            return
+        async with self.db_pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT config_type, key, value, value_type FROM config_settings "
+                "WHERE config_type = ANY($1::text[]) "
+                "   OR (config_type = 'futures_config' AND key IN ('dry_run', 'entries_suppressed'))",
+                [t.value for t in self.MODELS])
+        sections: Dict[str, Dict[str, Any]] = {}
+        for r in rows:
+            if r['config_type'] == 'futures_config':
+                off = str(r['value']).strip().lower() in ('false', '0', 'no', 'off')
+                if r['key'] == 'dry_run':
+                    self.db_dry_run = not off
+                else:
+                    self.live_entries_suppressed = not off
+                continue
+            try:
+                sections.setdefault(r['config_type'], {})[r['key']] = _coerce(
+                    r['value'], r['value_type'])
+            except ValueError as e:
+                logger.error(f"{r['config_type']}.{r['key']}: unreadable value ({e}); using default")
+        for config_type, model in self.MODELS.items():
+            self.configs[config_type] = self._build(
+                config_type, model, sections.get(config_type.value, {}))
 
-        try:
-            async with self.db_pool.acquire() as conn:
-                rows = await conn.fetch("""
-                    SELECT key, value, value_type
-                    FROM config_settings
-                    WHERE config_type = $1
-                    AND is_editable = TRUE
-                """, config_type.value)
-
-                if not rows:
-                    return None
-
-                config_data = {}
-                for row in rows:
-                    key = row['key']
-                    value = row['value']
-                    value_type = row['value_type']
-
-                    # Convert value based on type
-                    if value_type == 'int':
-                        config_data[key] = int(value)
-                    elif value_type == 'float':
-                        config_data[key] = float(value)
-                    elif value_type == 'bool':
-                        config_data[key] = value.lower() in ('true', '1', 'yes', 'on')
-                    elif value_type == 'json':
-                        import json
-                        config_data[key] = json.loads(value)
-                    else:
-                        config_data[key] = value
-
-                return config_data
-
-        except Exception as e:
-            logger.error(f"Database error loading {config_type.value}: {e}")
-            return None
-
-    async def save_config(self, config_type: FuturesConfigType, config_data: Dict[str, Any],
-                         user_id: int = None, reason: str = None) -> bool:
-        """
-        Save configuration to database
-
-        Args:
-            config_type: Configuration type
-            config_data: Configuration data to save
-            user_id: User ID making the change
-            reason: Reason for the change
-
-        Returns:
-            bool: True if saved successfully
-        """
-        if not self.db_pool:
-            logger.warning("No database pool, cannot save config")
-            return False
-
-        try:
-            # Validate with Pydantic model
-            model_class = self.config_models[config_type]
-            validated_config = model_class(**config_data)
-
-            async with self.db_pool.acquire() as conn:
-                for key, value in validated_config.dict().items():
-                    # Determine value type
-                    if isinstance(value, bool):
-                        value_type = 'bool'
-                        value_str = str(value).lower()
-                    elif isinstance(value, int):
-                        value_type = 'int'
-                        value_str = str(value)
-                    elif isinstance(value, float):
-                        value_type = 'float'
-                        value_str = str(value)
-                    elif isinstance(value, (dict, list)):
-                        # FUT-RM-08: store dict/list as JSON so the loader's
-                        # value_type=='json' branch round-trips correctly.
-                        import json as _json
-                        value_type = 'json'
-                        value_str = _json.dumps(value)
-                    else:
-                        value_type = 'string'
-                        value_str = str(value)
-
-                    # Get old value for history
-                    old_row = await conn.fetchrow("""
-                        SELECT value FROM config_settings
-                        WHERE config_type = $1 AND key = $2
-                    """, config_type.value, key)
-                    old_value = old_row['value'] if old_row else None
-
-                    # Update or insert config
-                    await conn.execute("""
-                        INSERT INTO config_settings (config_type, key, value, value_type, updated_by)
-                        VALUES ($1, $2, $3, $4, $5)
-                        ON CONFLICT (config_type, key) DO UPDATE
-                        SET value = $3,
-                            value_type = $4,
-                            updated_by = $5,
-                            updated_at = NOW()
-                    """, config_type.value, key, value_str, value_type, user_id)
-
-                    # Log to history
-                    if old_value != value_str:
-                        await conn.execute("""
-                            INSERT INTO config_history (
-                                config_type, key, old_value, new_value,
-                                change_source, changed_by, reason
-                            )
-                            VALUES ($1, $2, $3, $4, 'api', $5, $6)
-                        """, config_type.value, key, old_value, value_str, user_id, reason)
-
-            # Update in-memory config
-            self.configs[config_type] = validated_config
-
-            logger.info(f"✅ Saved {config_type.value} configuration")
-            return True
-
-        except Exception as e:
-            logger.error(f"Error saving {config_type.value}: {e}", exc_info=True)
-            return False
-
-    def get(self, key: str, default: Any = None) -> Any:
-        """
-        Get configuration value by key
-
-        Args:
-            key: Configuration key (can include category prefix like "risk.stop_loss_pct")
-            default: Default value if not found
-
-        Returns:
-            Configuration value or default
-        """
-        # Check environment config first for sensitive data
-        env_key = key.upper().replace('.', '_')
-        if env_key in self._env_config:
-            return self._env_config[env_key]
-
-        # Parse key (e.g., "risk.stop_loss_pct" or just "stop_loss_pct")
-        parts = key.split('.', 1)
-
-        if len(parts) == 2:
-            category, field = parts
-            # Find config type matching category
-            for config_type, config_obj in self.configs.items():
-                if category in config_type.value:
-                    return getattr(config_obj, field, default)
-
-        # Search all configs for the key
-        for config_obj in self.configs.values():
-            if hasattr(config_obj, key):
-                return getattr(config_obj, key)
-
-        return default
+    @staticmethod
+    def _build(config_type: FuturesConfigType, model: type, data: Dict[str, Any]) -> BaseModel:
+        data = {k: v for k, v in data.items() if k in model.model_fields and v is not None}
+        while True:
+            try:
+                return model(**data)
+            except ValidationError as e:
+                bad = {err['loc'][0] for err in e.errors()} & set(data)
+                if not bad:
+                    raise
+                for key in bad:
+                    logger.error(f"{config_type.value}.{key}: invalid value; using default")
+                    del data[key]
 
     def get_general(self) -> FuturesGeneralConfig:
-        """Get general configuration"""
-        return self.configs.get(FuturesConfigType.GENERAL, FuturesGeneralConfig())
+        return self.configs[FuturesConfigType.GENERAL]
 
     def get_position(self) -> FuturesPositionConfig:
-        """Get position configuration"""
-        return self.configs.get(FuturesConfigType.POSITION, FuturesPositionConfig())
+        return self.configs[FuturesConfigType.POSITION]
 
     def get_leverage(self) -> FuturesLeverageConfig:
-        """Get leverage configuration"""
-        return self.configs.get(FuturesConfigType.LEVERAGE, FuturesLeverageConfig())
+        return self.configs[FuturesConfigType.LEVERAGE]
 
     def get_risk(self) -> FuturesRiskConfig:
-        """Get risk configuration"""
-        return self.configs.get(FuturesConfigType.RISK, FuturesRiskConfig())
+        return self.configs[FuturesConfigType.RISK]
 
     def get_pairs(self) -> FuturesPairsConfig:
-        """Get pairs configuration"""
-        return self.configs.get(FuturesConfigType.PAIRS, FuturesPairsConfig())
+        return self.configs[FuturesConfigType.PAIRS]
 
     def get_strategy(self) -> FuturesStrategyConfig:
-        """Get strategy configuration"""
-        return self.configs.get(FuturesConfigType.STRATEGY, FuturesStrategyConfig())
+        return self.configs[FuturesConfigType.STRATEGY]
 
     def get_funding(self) -> FuturesFundingConfig:
-        """Get funding configuration"""
-        return self.configs.get(FuturesConfigType.FUNDING, FuturesFundingConfig())
+        return self.configs[FuturesConfigType.FUNDING]
 
-    def get_all_settings(self) -> Dict[str, Any]:
-        """
-        Get all settings as a flat dictionary for the settings page
+    def get_api_credentials(self, exchange: str, testnet: bool) -> Dict[str, str]:
+        prefix = exchange.upper() + ('_TESTNET' if testnet else '')
+        return {'api_key': self._credentials.get(f'{prefix}_API_KEY', ''),
+                'api_secret': self._credentials.get(f'{prefix}_API_SECRET', '')}
 
-        Returns:
-            Dict: All settings with prefixed keys
-        """
-        all_settings = {}
-
-        for config_type, config_obj in self.configs.items():
-            for key, value in config_obj.dict().items():
-                # Use the key directly (settings page uses flat keys)
-                all_settings[f"futures_{key}"] = value
-
-        # Add flags for API key availability (don't expose actual values)
-        all_settings['_has_binance_api'] = bool(self._env_config.get('BINANCE_API_KEY') or
-                                                 self._env_config.get('BINANCE_TESTNET_API_KEY'))
-        all_settings['_has_bybit_api'] = bool(self._env_config.get('BYBIT_API_KEY') or
-                                               self._env_config.get('BYBIT_TESTNET_API_KEY'))
-
-        return all_settings
-
-    async def update_from_settings_page(self, settings: Dict[str, Any], user_id: int = None) -> bool:
-        """
-        Update configuration from settings page submission
-
-        Args:
-            settings: Dictionary of settings from the page (with futures_ prefix)
-            user_id: User making the change
-
-        Returns:
-            bool: True if all updates succeeded
-        """
-        # Map settings to their config types
-        config_map = {
-            'enabled': FuturesConfigType.GENERAL,
-            'exchange': FuturesConfigType.GENERAL,
-            'testnet': FuturesConfigType.GENERAL,
-            'trading_mode': FuturesConfigType.GENERAL,  # alias for testnet
-            'contract_type': FuturesConfigType.GENERAL,
-            # Position settings
-            'capital': FuturesConfigType.POSITION,  # alias for capital_allocation
-            'capital_allocation': FuturesConfigType.POSITION,
-            'position_size_usd': FuturesConfigType.POSITION,
-            'max_position_pct': FuturesConfigType.POSITION,
-            'max_positions': FuturesConfigType.POSITION,
-            'min_trade_size': FuturesConfigType.POSITION,
-            # Dynamic position sizing
-            'dynamic_position_sizing': FuturesConfigType.POSITION,
-            'min_position_pct': FuturesConfigType.POSITION,
-            'max_position_usd': FuturesConfigType.POSITION,
-            'static_position_pct': FuturesConfigType.POSITION,
-            # FUT-RM-06: ATR-based sizing
-            'atr_sizing_enabled': FuturesConfigType.POSITION,
-            'atr_risk_pct': FuturesConfigType.POSITION,
-            'atr_stop_multiplier': FuturesConfigType.POSITION,
-            # Leverage settings
-            'leverage': FuturesConfigType.LEVERAGE,  # alias for default_leverage
-            'default_leverage': FuturesConfigType.LEVERAGE,
-            'max_leverage': FuturesConfigType.LEVERAGE,
-            'margin_mode': FuturesConfigType.LEVERAGE,
-            'enforce_isolated_margin': FuturesConfigType.LEVERAGE,  # FUT-RM-07
-            'telegram_emergency_close_enabled': FuturesConfigType.LEVERAGE,  # FUT-RM-07b
-            'max_leverage_overrides': FuturesConfigType.LEVERAGE,   # FUT-RM-08
-            # Risk settings - SL
-            'stop_loss': FuturesConfigType.RISK,  # alias
-            'stop_loss_pct': FuturesConfigType.RISK,
-            # Risk settings - Legacy single TP
-            'take_profit': FuturesConfigType.RISK,  # alias
-            'take_profit_pct': FuturesConfigType.RISK,
-            # Risk settings - Multiple TPs
-            'tp1_pct': FuturesConfigType.RISK,
-            'tp2_pct': FuturesConfigType.RISK,
-            'tp3_pct': FuturesConfigType.RISK,
-            'tp4_pct': FuturesConfigType.RISK,
-            'tp1_size_pct': FuturesConfigType.RISK,
-            'tp2_size_pct': FuturesConfigType.RISK,
-            'tp3_size_pct': FuturesConfigType.RISK,
-            'tp4_size_pct': FuturesConfigType.RISK,
-            # Risk settings - Daily loss
-            'daily_loss_limit': FuturesConfigType.RISK,  # alias
-            'max_daily_loss_usd': FuturesConfigType.RISK,
-            'max_daily_loss_pct': FuturesConfigType.RISK,
-            'max_consecutive_losses': FuturesConfigType.RISK,
-            'liquidation_buffer': FuturesConfigType.RISK,
-            # FUT-RM-10 auto-deleverage
-            'auto_deleverage_enabled': FuturesConfigType.RISK,
-            'auto_deleverage_cooldown_seconds': FuturesConfigType.RISK,
-            # Risk settings - Trailing stop
-            'trailing_stop': FuturesConfigType.RISK,  # alias
-            'trailing_stop_enabled': FuturesConfigType.RISK,
-            'trailing_distance': FuturesConfigType.RISK,  # alias
-            'trailing_stop_distance': FuturesConfigType.RISK,
-            # Pairs settings
-            'allowed_pairs': FuturesConfigType.PAIRS,
-            'both_directions': FuturesConfigType.PAIRS,
-            'preferred_direction': FuturesConfigType.PAIRS,
-            # Strategy settings
-            'signal_timeframe': FuturesConfigType.STRATEGY,
-            'timeframe': FuturesConfigType.STRATEGY,  # alias
-            'scan_interval_seconds': FuturesConfigType.STRATEGY,
-            'scan_interval': FuturesConfigType.STRATEGY,  # alias
-            'rsi_oversold': FuturesConfigType.STRATEGY,
-            'rsi_overbought': FuturesConfigType.STRATEGY,
-            'rsi_weak_oversold': FuturesConfigType.STRATEGY,
-            'rsi_weak_overbought': FuturesConfigType.STRATEGY,
-            'min_signal_score': FuturesConfigType.STRATEGY,
-            'verbose_signals': FuturesConfigType.STRATEGY,
-            'cooldown_minutes': FuturesConfigType.STRATEGY,
-            'require_trend_alignment': FuturesConfigType.STRATEGY,
-            'require_volume_confirmation': FuturesConfigType.STRATEGY,
-            'min_signal_confluence_count': FuturesConfigType.STRATEGY,
-            # FUT-RM-19/20 (Wave 7): edge gate + per-candle throttle
-            'min_edge_gate_enabled': FuturesConfigType.STRATEGY,
-            'min_net_edge_pct': FuturesConfigType.STRATEGY,
-            'edge_slippage_pct': FuturesConfigType.STRATEGY,
-            'edge_funding_fallback_pct': FuturesConfigType.STRATEGY,
-            'one_entry_per_candle': FuturesConfigType.STRATEGY,
-            # Risk - new market filters
-            'require_trend_confirmation': FuturesConfigType.RISK,
-            'min_volume_multiplier': FuturesConfigType.RISK,
-            # FUT-RM-21 (Wave 7): regime / counter-trend gate
-            'block_counter_trend_entries': FuturesConfigType.RISK,
-            # Funding settings
-            'funding_arb': FuturesConfigType.FUNDING,  # alias
-            'funding_arbitrage_enabled': FuturesConfigType.FUNDING,
-            'max_funding_rate': FuturesConfigType.FUNDING,
-            # FUT-RM-05 directional funding gate
-            'skip_long_funding_bps': FuturesConfigType.FUNDING,
-            'skip_short_funding_bps': FuturesConfigType.FUNDING,
-            'max_funding_age_seconds': FuturesConfigType.FUNDING,
-        }
-
-        # Group settings by config type
-        grouped: Dict[FuturesConfigType, Dict[str, Any]] = {}
-
-        for key, value in settings.items():
-            # Remove futures_ prefix if present
-            clean_key = key.replace('futures_', '') if key.startswith('futures_') else key
-
-            config_type = config_map.get(clean_key)
-            if config_type:
-                if config_type not in grouped:
-                    # Start with current config values
-                    grouped[config_type] = self.configs[config_type].dict()
-
-                # Handle aliases
-                actual_key = self._resolve_alias(clean_key)
-                grouped[config_type][actual_key] = value
-
-        # Save each config type
-        success = True
-        for config_type, config_data in grouped.items():
-            if not await self.save_config(config_type, config_data, user_id, "Settings page update"):
-                success = False
-
-        return success
-
-    def _resolve_alias(self, key: str) -> str:
-        """Resolve setting aliases to actual field names"""
-        aliases = {
-            'trading_mode': 'testnet',  # paper = testnet=true, live = testnet=false
-            'capital': 'capital_allocation',
-            'leverage': 'default_leverage',
-            'stop_loss': 'stop_loss_pct',
-            'take_profit': 'take_profit_pct',
-            'daily_loss_limit': 'max_daily_loss_usd',
-            'trailing_stop': 'trailing_stop_enabled',
-            'trailing_distance': 'trailing_stop_distance',
-            'funding_arb': 'funding_arbitrage_enabled',
-            'timeframe': 'signal_timeframe',
-            'scan_interval': 'scan_interval_seconds',
-        }
-        return aliases.get(key, key)
-
-    def get_api_credentials(self, exchange: str = None, testnet: bool = None) -> Dict[str, str]:
-        """
-        Get API credentials for the specified exchange
-
-        Args:
-            exchange: Exchange name (binance or bybit), defaults to config
-            testnet: Whether to use testnet, defaults to config
-
-        Returns:
-            Dict with 'api_key' and 'api_secret'
-        """
-        if exchange is None:
-            exchange = self.get_general().exchange
-        if testnet is None:
-            testnet = self.get_general().testnet
-
-        exchange = exchange.upper()
-
-        if testnet:
-            api_key = self._env_config.get(f'{exchange}_TESTNET_API_KEY', '')
-            api_secret = self._env_config.get(f'{exchange}_TESTNET_API_SECRET', '')
-        else:
-            api_key = self._env_config.get(f'{exchange}_API_KEY', '')
-            api_secret = self._env_config.get(f'{exchange}_API_SECRET', '')
-
-        return {
-            'api_key': api_key,
-            'api_secret': api_secret
-        }
+    def risk_manager_config(self) -> Dict[str, Any]:
+        """Everything FuturesRiskManager enforces, from the four sections that hold it."""
+        pos, lev, risk, fund = (self.get_position(), self.get_leverage(),
+                                self.get_risk(), self.get_funding())
+        cfg = risk.model_dump()
+        cfg.update(
+            max_leverage=lev.max_leverage,
+            max_leverage_overrides=dict(lev.max_leverage_overrides),
+            max_positions=pos.max_positions,
+            max_total_exposure=risk.max_total_exposure
+            or pos.capital_allocation * lev.default_leverage,
+            skip_long_funding_bps=fund.skip_long_funding_bps,
+            skip_short_funding_bps=fund.skip_short_funding_bps,
+            liquidation_buffer=risk.liquidation_buffer / 100
+            if risk.liquidation_buffer > 1 else risk.liquidation_buffer,
+        )
+        return cfg

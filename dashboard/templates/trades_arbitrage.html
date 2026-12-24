@@ -4,73 +4,6 @@
 
 {% block extra_head %}
 <style>
-    .page-container { padding: 20px; }
-
-    .page-header {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        margin-bottom: 20px;
-        flex-wrap: wrap;
-        gap: 16px;
-    }
-
-    .page-title {
-        font-size: 2rem;
-        font-weight: 700;
-        color: var(--text-primary);
-        margin-bottom: 8px;
-    }
-
-    .page-subtitle {
-        color: var(--text-secondary);
-        font-size: 1rem;
-    }
-
-    .header-actions {
-        display: flex;
-        gap: 10px;
-        flex-wrap: wrap;
-    }
-
-    .filters-section {
-        background: var(--card-bg);
-        border: 1px solid var(--border-color);
-        border-radius: 12px;
-        padding: 16px 20px;
-        margin-bottom: 20px;
-    }
-
-    .filters-row {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 16px;
-        align-items: flex-end;
-    }
-
-    .filter-group {
-        display: flex;
-        flex-direction: column;
-        gap: 6px;
-    }
-
-    .filter-label {
-        font-size: 0.75rem;
-        color: var(--text-secondary);
-        font-weight: 600;
-        text-transform: uppercase;
-    }
-
-    .filter-select {
-        background: var(--metric-bg);
-        border: 1px solid var(--border-color);
-        border-radius: 6px;
-        padding: 8px 12px;
-        color: var(--text-primary);
-        font-size: 0.875rem;
-        min-width: 140px;
-    }
-
     .filter-btn {
         padding: 8px 16px;
         border-radius: 6px;
@@ -78,62 +11,26 @@
         font-weight: 500;
         cursor: pointer;
         border: none;
-        background: #6b7280;
+        background: var(--bg-hover);
         color: white;
     }
 
-    .filter-btn:hover { background: #4b5563; }
+    .filter-btn:hover { background: var(--bg-hover); }
 
     /* Stats Grid - Multi-Chain Support */
-    .stats-grid {
-        display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-        gap: 16px;
-        margin-bottom: 24px;
-    }
-
-    .stat-card {
-        background: var(--card-bg);
-        border: 1px solid var(--border-color);
-        border-radius: 12px;
-        padding: 16px;
-    }
 
     .stat-card.chain-eth {
         border-left: 3px solid #627eea;
     }
 
     .stat-card.chain-sol {
-        border-left: 3px solid #9945ff;
+        border-left: 3px solid var(--accent-primary);
     }
-
-    .stat-label {
-        color: var(--text-secondary);
-        font-size: 0.8rem;
-        margin-bottom: 4px;
-        display: flex;
-        align-items: center;
-        gap: 6px;
-    }
-
-    .stat-value {
-        font-size: 1.4rem;
-        font-weight: bold;
-    }
-
-    .stat-sub {
-        font-size: 0.75rem;
-        color: var(--text-tertiary);
-        margin-top: 4px;
-    }
-
-    .positive { color: #10b981; }
-    .negative { color: #ef4444; }
 
     /* Chain Breakdown */
     .chain-breakdown {
         display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+        grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
         gap: 16px;
         margin-bottom: 24px;
     }
@@ -164,7 +61,7 @@
         left: 0;
         right: 0;
         height: 3px;
-        background: #9945ff;
+        background: var(--solid-primary);
     }
 
     .chain-header {
@@ -185,7 +82,7 @@
     }
 
     .chain-icon.ethereum { background: rgba(98, 126, 234, 0.2); color: #627eea; }
-    .chain-icon.solana { background: rgba(153, 69, 255, 0.2); color: #9945ff; }
+    .chain-icon.solana { background: rgba(153, 69, 255, 0.2); color: var(--accent-primary); }
 
     .chain-title {
         font-size: 1.1rem;
@@ -195,7 +92,7 @@
 
     .chain-stats {
         display: grid;
-        grid-template-columns: repeat(3, 1fr);
+        grid-template-columns: repeat(3, minmax(0, 1fr));
         gap: 12px;
     }
 
@@ -216,68 +113,7 @@
         color: var(--text-primary);
     }
 
-    .section-card {
-        background: var(--card-bg);
-        border: 1px solid var(--border-color);
-        border-radius: 12px;
-        padding: 24px;
-        margin-bottom: 24px;
-    }
-
-    .section-title {
-        font-size: 1.25rem;
-        font-weight: 600;
-        color: var(--text-primary);
-        margin-bottom: 20px;
-        display: flex;
-        align-items: center;
-        gap: 10px;
-    }
-
-    .empty-state {
-        text-align: center;
-        padding: 40px;
-        color: var(--text-secondary);
-    }
-
     /* Fixed Height Table Container */
-    .table-wrapper {
-        max-height: 400px;
-        overflow-y: auto;
-        border: 1px solid var(--border-color);
-        border-radius: 8px;
-    }
-
-    .trades-table {
-        width: 100%;
-        border-collapse: collapse;
-        min-width: 1000px;
-    }
-
-    .trades-table th {
-        background: var(--metric-bg);
-        padding: 12px 10px;
-        text-align: left;
-        font-weight: 600;
-        color: var(--text-secondary);
-        font-size: 0.75rem;
-        text-transform: uppercase;
-        white-space: nowrap;
-        cursor: pointer;
-        position: sticky;
-        top: 0;
-        z-index: 10;
-    }
-
-    .trades-table th:hover { background: var(--border-color); }
-
-    .trades-table td {
-        padding: 12px 10px;
-        border-bottom: 1px solid var(--border-color);
-        white-space: nowrap;
-    }
-
-    .trades-table tr:hover { background: var(--metric-bg); }
 
     .chain-badge {
         display: inline-block;
@@ -295,7 +131,7 @@
 
     .chain-badge.sol {
         background: rgba(153, 69, 255, 0.2);
-        color: #9945ff;
+        color: var(--accent-primary);
     }
 
     .dex-badge {
@@ -305,7 +141,7 @@
         font-size: 0.75rem;
         font-weight: 600;
         background: rgba(59, 130, 246, 0.2);
-        color: #3b82f6;
+        color: var(--accent-primary);
     }
 
     .spread-badge {
@@ -315,7 +151,7 @@
         font-size: 0.75rem;
         font-weight: 600;
         background: rgba(16, 185, 129, 0.2);
-        color: #10b981;
+        color: var(--accent-success);
     }
 
     .simulated-badge {
@@ -325,7 +161,7 @@
         font-size: 0.65rem;
         font-weight: 600;
         background: rgba(245, 158, 11, 0.2);
-        color: #f59e0b;
+        color: var(--accent-warning);
     }
 
     .live-badge {
@@ -334,49 +170,9 @@
         border-radius: 4px;
         font-size: 0.65rem;
         font-weight: 600;
-        background: rgba(16, 185, 129, 0.2);
-        color: #10b981;
+        background: var(--solid-danger);
+         color: #fff;
     }
-
-    .btn {
-        display: inline-flex;
-        align-items: center;
-        gap: 6px;
-        padding: 8px 16px;
-        border-radius: 6px;
-        font-size: 0.875rem;
-        font-weight: 500;
-        cursor: pointer;
-        border: none;
-    }
-
-    .btn-primary { background: #8b5cf6; color: white; }
-    .btn-primary:hover { background: #7c3aed; }
-    .btn-secondary { background: #6b7280; color: white; }
-    .btn-secondary:hover { background: #4b5563; }
-
-    .pagination {
-        display: flex;
-        justify-content: center;
-        align-items: center;
-        gap: 8px;
-        margin-top: 20px;
-        flex-wrap: wrap;
-    }
-
-    .pagination-btn {
-        padding: 8px 12px;
-        border-radius: 6px;
-        border: 1px solid var(--border-color);
-        background: var(--card-bg);
-        color: var(--text-primary);
-        cursor: pointer;
-        font-size: 0.875rem;
-    }
-
-    .pagination-btn:hover { background: var(--metric-bg); }
-    .pagination-btn.active { background: #8b5cf6; color: white; border-color: #8b5cf6; }
-    .pagination-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 
     .pagination-info {
         color: var(--text-secondary);
@@ -384,22 +180,15 @@
     }
 
     [data-theme="dark"] {
-        --card-bg: #1f2937;
-        --border-color: #374151;
-        --text-primary: #f9fafb;
-        --text-secondary: #d1d5db;
-        --text-tertiary: #9ca3af;
-        --metric-bg: #111827;
+        --card-bg: var(--bg-secondary);
+        --border-color: var(--border-color);
+        --text-primary: var(--text-primary);
+        --text-secondary: var(--text-secondary);
+        --text-tertiary: var(--text-secondary);
+        --metric-bg: var(--bg-primary);
     }
 
-    [data-theme="light"] {
-        --card-bg: #ffffff;
-        --border-color: #e5e7eb;
-        --text-primary: #111827;
-        --text-secondary: #6b7280;
-        --text-tertiary: #9ca3af;
-        --metric-bg: #f9fafb;
-    }
+
 </style>
 {% endblock %}
 
@@ -424,7 +213,7 @@
     </div>
 
     <!-- Filters -->
-    <div id="tradesOverflowWarn" style="padding:8px 12px;font-size:0.85rem;color:#f59e0b;"></div>
+    <div id="tradesOverflowWarn" style="padding:8px 12px;font-size:0.85rem;color:var(--accent-warning);"></div>
     <div class="filters-section">
         <div class="filters-row">
             <div class="filter-group">
@@ -624,14 +413,14 @@ async function loadTrades() {
         const data = await response.json();
 
         if (data.success && data.trades) {
-            allTrades = data.trades;
+            allTrades = oneBook(data.trades, loadTrades);
             // Warn when the fetch hit the hard cap — older trades are
             // silently truncated otherwise. Backend bumps require a
             // server change; the operator can filter to narrow the
             // window in the meantime.
             const warn = document.getElementById('tradesOverflowWarn');
             if (warn) {
-                warn.textContent = (allTrades.length >= TRADES_LIMIT)
+                warn.textContent = (data.trades.length >= TRADES_LIMIT)
                     ? `⚠ Showing the most recent ${TRADES_LIMIT} trades (cap). Older trades exist but are truncated from this view.`
                     : '';
             }
@@ -788,11 +577,11 @@ function updateStats() {
     document.getElementById('stat-winrate').textContent = winRate.toFixed(1) + '%';
 
     const pnlEl = document.getElementById('stat-pnl');
-    pnlEl.textContent = `$${totalPnl.toFixed(2)}`;
+    pnlEl.textContent = formatCurrency(totalPnl, 2);
     pnlEl.className = 'stat-value ' + (totalPnl >= 0 ? 'positive' : 'negative');
 
     document.getElementById('stat-spread').textContent = avgSpread.toFixed(2) + '%';
-    document.getElementById('stat-volume-usd').textContent = `$${totalVolumeUsd.toFixed(2)}`;
+    document.getElementById('stat-volume-usd').textContent = formatCurrency(totalVolumeUsd, 2);
 }
 
 function updateChainBreakdown() {
@@ -804,7 +593,7 @@ function updateChainBreakdown() {
     document.getElementById('eth-trades').textContent = ethTrades.length;
     document.getElementById('eth-volume').textContent = `${ethVolume.toFixed(4)} ETH`;
     const ethPnlEl = document.getElementById('eth-pnl');
-    ethPnlEl.textContent = `$${ethPnl.toFixed(2)}`;
+    ethPnlEl.textContent = formatCurrency(ethPnl, 2);
     ethPnlEl.className = 'chain-stat-value ' + (ethPnl >= 0 ? 'positive' : 'negative');
 
     // Solana stats
@@ -815,7 +604,7 @@ function updateChainBreakdown() {
     document.getElementById('sol-trades').textContent = solTrades.length;
     document.getElementById('sol-volume').textContent = `${solVolume.toFixed(4)} SOL`;
     const solPnlEl = document.getElementById('sol-pnl');
-    solPnlEl.textContent = `$${solPnl.toFixed(2)}`;
+    solPnlEl.textContent = formatCurrency(solPnl, 2);
     solPnlEl.className = 'chain-stat-value ' + (solPnl >= 0 ? 'positive' : 'negative');
 }
 
@@ -864,21 +653,21 @@ function updateDisplay() {
 
         return `
             <tr>
-                <td>${timeStr}</td>
+                <td>${escHtml(timeStr)}</td>
                 <td>${chainBadge}</td>
-                <td title="${token}">
-                    <div style="font-weight: 600;">${tokenSymbol}</div>
-                    <div style="font-size: 0.7rem; color: var(--text-tertiary); font-family: monospace;">${shortToken}</div>
+                <td title="${escHtml(token)}">
+                    <div style="font-weight: 600;">${escHtml(tokenSymbol)}</div>
+                    <div style="font-size: 0.7rem; color: var(--text-tertiary); font-family: monospace;">${escHtml(shortToken)}</div>
                 </td>
                 <td>
-                    <span class="dex-badge">${trade.buy_dex || 'DEX'}</span>
+                    <span class="dex-badge">${escHtml(trade.buy_dex || 'DEX')}</span>
                     <i class="fas fa-arrow-right" style="margin: 0 4px; color: var(--text-tertiary);"></i>
-                    <span class="dex-badge">${trade.sell_dex || 'DEX'}</span>
+                    <span class="dex-badge">${escHtml(trade.sell_dex || 'DEX')}</span>
                 </td>
                 <td>${amount.toFixed(4)} ${nativeSymbol}</td>
                 <td><span class="spread-badge">${spread.toFixed(2)}%</span></td>
-                <td class="${pnl >= 0 ? 'positive' : 'negative'}"><strong>$${pnl.toFixed(2)}</strong></td>
-                <td>$${nativePrice.toFixed(2)}</td>
+                <td class="${pnl >= 0 ? 'positive' : 'negative'}"><strong>${formatCurrency(pnl, 2)}</strong></td>
+                <td>${formatCurrency(nativePrice, 2)}</td>
                 <td>${isDryRun ? '<span class="simulated-badge">SIMULATED</span>' : '<span class="live-badge">LIVE</span>'}</td>
             </tr>
         `;
@@ -915,7 +704,7 @@ function goToPage(page) {
 
 function exportCSV() {
     if (filteredTrades.length === 0) {
-        alert('No trades to export');
+        notify('No trades to export');
         return;
     }
 

@@ -1,24 +1,7 @@
 """Shared Jito MEV-bundle client for Solana.
 
-Lifted unchanged from `modules/arbitrage/solana_engine.py:297` so that
-both the ARBITRAGE engine and the SOLANA spot engine can submit MEV-
-protected bundles via the same class state. The class-level rate
-counters (`_global_last_request_time`, `_global_backoff_until`,
-`_global_consecutive_429s`) are now genuinely process-global -- any
-module that constructs a `JitoClient` from this module shares the same
-backoff window.
-
-Public API (stable, do not break -- callers in arbitrage already exist):
-    - `JitoClient()` constructor (no args)
-    - `is_available()` classmethod -> `(bool, seconds_until)`
-    - `initialize(keypair=None)` / `close()` lifecycle
-    - `send_bundle(transactions, tip_lamports)` -> bundle_id or None
-    - `create_tip_transaction(payer_keypair, tip_lamports, recent_blockhash)`
-    - `get_random_tip_account()`
-    - Class constants: `JITO_ENDPOINTS`, `JITO_TIP_ACCOUNTS`,
-      `MIN_REQUEST_INTERVAL`.
-
-Behavior is byte-for-byte the pre-lift implementation. No new logic.
+Used by the arbitrage engine. The rate-limit counters live on the class
+because Jito's limits apply to the whole process, not to one client.
 """
 from __future__ import annotations
 
@@ -36,10 +19,7 @@ logger = logging.getLogger(__name__)
 
 
 class JitoClient:
-    """Jito MEV protection client (Solana's Flashbots).
-
-    Lifted from arbitrage solana_engine -- see module docstring.
-    """
+    """Jito MEV protection client (Solana's Flashbots)."""
 
     # Regional Jito block engines for failover (from official docs)
     # https://docs.jito.wtf/lowlatencytxnsend/
@@ -257,8 +237,9 @@ class JitoClient:
                                     )
                                 else:
                                     cs = bundle_status.get('confirmation_status')
+                                    # Success is reported as {"Ok": null}.
                                     err = bundle_status.get('err')
-                                    if err:
+                                    if err and not (isinstance(err, dict) and 'Ok' in err):
                                         logger.error(f"❌ Jito bundle failed: {err}")
                                         return False
                                     if cs in ('finalized', 'confirmed'):

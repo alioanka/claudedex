@@ -1,0 +1,161 @@
+{% extends "base.html" %}
+
+{% block title %}Advisor settings - ClaudeDex{% endblock %}
+
+{% block content %}
+<div class="page-header">
+    <div>
+        <h1 class="page-title">Advisor settings</h1>
+        <p class="page-subtitle">Analysis and simulated positions only. The advisor never sends an order.</p>
+    </div>
+</div>
+<div class="alert alert-info">Turn the module on with <code>ADVISOR_MODULE_ENABLED</code> on the server. API keys and the advisor's own Telegram bot
+    (<code>ADVISOR_TELEGRAM_BOT_TOKEN</code>, <code>ADVISOR_TELEGRAM_CHAT_ID</code>) are stored under <a href="/credentials">Credentials</a>.</div>
+<div id="settingsForm"></div>
+{% endblock %}
+
+{% block extra_js %}
+<script type="application/json" id="settingsSpec">
+{"save": "/api/advisor/settings", "type": "advisor_config", "saved": "Saved. Used from the next advice cycle.", "sections": [
+  {"title": "Advice", "fields": [
+    {"k": "run_interval_minutes", "label": "Time between cycles", "d": 60, "unit": "minutes", "int": true, "min": 1},
+    {"k": "min_confidence", "label": "Minimum confidence to publish", "d": 0.35, "help": "0.35 is 35%.", "min": 0, "max": 1},
+    {"k": "enabled_markets", "label": "Markets", "d": "crypto,us_equities", "help": "crypto, us_equities, bist, fx, midas_funds"},
+    {"k": "enabled_horizons", "label": "Horizons", "d": "short,mid,long", "help": "short is up to a week, mid up to 3 months, long beyond that."},
+    {"k": "blocked_symbols", "label": "Blocked symbols", "d": "", "help": "Separated by commas."},
+    {"k": "advisor_universe_max", "label": "Symbols per market", "d": 60, "help": "The watchlist always stays in.", "int": true, "min": 1},
+    {"k": "advisor_advice_retention_days", "label": "Keep advice for", "d": 90, "unit": "days", "int": true, "min": 1}
+  ]},
+  {"title": "Models and cost", "fields": [
+    {"k": "advisor_anthropic_model", "label": "Anthropic model", "d": "claude-opus-4-8", "help": "Model ID from the provider."},
+    {"k": "advisor_dual_advice_mode", "label": "Second opinion from OpenAI", "d": "off", "opts": [["off", "Off"], ["both", "Show both texts"], ["consensus", "Lower the confidence when they disagree"]]},
+    {"k": "advisor_openai_model", "label": "OpenAI model", "d": "gpt-4o", "help": "Model ID from the provider."},
+    {"k": "advisor_llm_daily_max_calls", "label": "Model calls per day", "d": 50, "help": "After that the texts come from rules.", "int": true, "min": 0},
+    {"k": "advisor_llm_rationale_cache_enabled", "label": "Reuse a text while the signal is unchanged", "d": true},
+    {"k": "advisor_llm_rationale_max_age_minutes", "label": "Oldest reused text", "d": 360, "unit": "minutes", "int": true, "min": 0}
+  ]},
+  {"title": "Watchlists", "note": "Symbols separated by commas.", "fields": [
+    {"k": "watchlist_crypto", "label": "Crypto", "d": "BTC/USDT,ETH/USDT,SOL/USDT", "help": "Example: BTC/USDT"},
+    {"k": "watchlist_us_equities", "label": "US shares", "d": "AAPL,MSFT,NVDA,TSLA,AMZN", "help": "Example: AAPL"},
+    {"k": "watchlist_bist", "label": "BIST", "d": "", "help": "Example: THYAO"},
+    {"k": "watchlist_fx", "label": "Currencies and metals", "d": "EURUSD=X,GBPUSD=X,XAUUSD=X,XAGUSD=X", "help": "Example: EURUSD=X"},
+    {"k": "watchlist_midas_funds", "label": "Turkish funds", "d": "", "help": "TEFAS fund codes"},
+    {"k": "advisor_bist_universe", "label": "BIST symbols to scan", "d": "watchlist", "opts": [["watchlist", "Watchlist only"], ["bist30", "BIST 30"], ["bist50", "BIST 50"], ["fonoloji", "All, from Fonoloji"], ["custom", "Own list"]]},
+    {"k": "advisor_bist_universe_custom", "label": "Own BIST list", "d": ""},
+    {"k": "advisor_fx_universe", "label": "Currencies to scan", "d": "watchlist", "opts": [["watchlist", "Watchlist only"], ["majors", "Majors"], ["extended", "Extended"], ["custom", "Own list"]]},
+    {"k": "advisor_fx_universe_custom", "label": "Own currency list", "d": ""}
+  ]},
+  {"title": "Data sources", "fields": [
+    {"k": "advisor_crypto_exchange", "label": "Crypto prices", "d": "binance", "help": "Exchange ID, for example binance or bybit."},
+    {"k": "advisor_bist_data_source", "label": "BIST prices", "d": "", "opts": [["", "Automatic"], ["borsapy", "borsapy"], ["yfinance", "Yahoo Finance"], ["fonoloji", "Fonoloji (key needed)"]]},
+    {"k": "advisor_fx_data_source", "label": "Currency prices", "d": "yfinance", "opts": [["yfinance", "Yahoo Finance"], ["alphavantage", "Alpha Vantage (key needed)"], ["fonoloji", "Fonoloji, current price only (key needed)"]]},
+    {"k": "advisor_midas_data_source", "label": "Fund prices", "d": "", "opts": [["", "Automatic"], ["tefas_crawler", "tefas-crawler"], ["tefasfon", "tefasfon"], ["fonoloji", "Fonoloji (key needed)"], ["manual", "Entered by hand"]]},
+    {"k": "advisor_fonoloji_auto_prefer", "label": "Use Fonoloji first when its key is set", "d": true},
+    {"k": "advisor_fonoloji_ai_summary_enabled", "label": "Use its fund summaries instead of a model", "d": true},
+    {"k": "advisor_bist_use_analyst_recommendations", "label": "Count broker recommendations as a vote", "d": true},
+    {"k": "advisor_fonoloji_market_digest_enabled", "label": "Fetch its daily market summary", "d": false},
+    {"k": "advisor_fonoloji_daily_budget", "label": "Fonoloji requests per day", "d": 3000, "int": true, "min": 0},
+    {"k": "advisor_fonoloji_daily_warn_pct", "label": "Warn at this share of them", "d": 0.8, "help": "0.8 is 80%.", "min": 0, "max": 1},
+    {"k": "advisor_fonoloji_cache_ttl_s", "label": "Reuse its answers for", "d": 10800, "unit": "seconds", "int": true, "min": 0},
+    {"k": "advisor_fonoloji_base_url", "label": "Fonoloji address", "d": "https://fonoloji.com/v1", "help": "Only an admin can change it."},
+    {"k": "advisor_fonoloji_auth_header", "label": "Header for its key", "d": "X-API-Key"}
+  ]},
+  {"title": "Simulated positions", "fields": [
+    {"k": "sim_default_enabled", "label": "Open one for every published advice", "d": false},
+    {"k": "sim_default_amount_usd", "label": "Size", "d": 1000.0, "unit": "USD", "min": 0},
+    {"k": "advisor_sim_cap_per_channel", "label": "Open positions per channel", "d": 15, "help": "Each market, new gems and KAP count separately.", "int": true, "min": 0},
+    {"k": "sim_horizon_days_short", "label": "Longest holding, short term", "d": 7, "unit": "days", "int": true, "min": 1},
+    {"k": "sim_horizon_days_mid", "label": "Longest holding, mid term", "d": 90, "unit": "days", "int": true, "min": 1},
+    {"k": "sim_horizon_days_long", "label": "Longest holding, long term", "d": 90, "unit": "days", "int": true, "min": 1},
+    {"k": "sim_cost_bps_crypto", "label": "Round-trip cost, crypto", "d": 20.0, "help": "100 is 1%.", "unit": "bps", "min": 0},
+    {"k": "sim_cost_bps_us_equities", "label": "Round-trip cost, US shares", "d": 10.0, "help": "100 is 1%.", "unit": "bps", "min": 0},
+    {"k": "sim_cost_bps_bist", "label": "Round-trip cost, BIST", "d": 40.0, "help": "100 is 1%.", "unit": "bps", "min": 0},
+    {"k": "sim_cost_bps_fx", "label": "Round-trip cost, currencies", "d": 6.0, "help": "100 is 1%.", "unit": "bps", "min": 0},
+    {"k": "sim_cost_bps_midas_funds", "label": "Round-trip cost, funds", "d": 0.0, "help": "100 is 1%.", "unit": "bps", "min": 0},
+    {"k": "advisor_perf_lookback_days", "label": "Days shown in the performance panel", "d": 90, "help": "0 is all.", "int": true, "min": 0},
+    {"k": "advisor_perf_equity_max_points", "label": "Points in its chart", "d": 500, "int": true, "min": 10}
+  ]},
+  {"title": "Telegram", "note": "After each cycle only advice whose direction changed is sent, up to the number below in full and the rest in one summary. A full digest is sent once a day after the digest hour.", "fields": [
+    {"k": "advisor_telegram_enabled", "label": "Send messages", "d": true},
+    {"k": "advisor_telegram_max_alerts_per_cycle", "label": "Full messages per cycle", "d": 10, "int": true, "min": 0},
+    {"k": "advisor_telegram_digest_hour", "label": "Digest hour", "d": 8, "help": "0 to 23.", "int": true, "min": 0, "max": 23},
+    {"k": "advisor_telegram_digest_tz", "label": "Time zone of the digest", "d": "Europe/Istanbul", "help": "Example: Europe/Istanbul"}
+  ]},
+  {"title": "KAP disclosures (BIST)", "closed": true, "fields": [
+    {"k": "advisor_kap_enabled", "label": "Read and classify disclosures", "d": false},
+    {"k": "advisor_kap_sim_enabled", "label": "Open simulated positions on strong ones", "d": true},
+    {"k": "advisor_kap_sim_include_moderate", "label": "Also on moderate ones", "d": false},
+    {"k": "advisor_kap_alert_min_confidence", "label": "Minimum confidence to alert", "d": 0.5, "min": 0, "max": 1},
+    {"k": "advisor_kap_alert_max_per_cycle", "label": "Alerts per cycle", "d": 10, "int": true, "min": 0},
+    {"k": "advisor_kap_poll_interval_s", "label": "Time between checks", "d": 60, "unit": "seconds", "int": true, "min": 10},
+    {"k": "advisor_kap_classify_interval_s", "label": "Time between classifications", "d": 60, "unit": "seconds", "int": true, "min": 10},
+    {"k": "advisor_kap_reclassify_after_hours", "label": "Try unclassified ones again after", "d": 24.0, "unit": "hours", "min": 0},
+    {"k": "advisor_kap_lookback_days", "label": "Shown with advice for", "d": 7, "unit": "days", "int": true, "min": 0},
+    {"k": "kap_return_windows", "label": "Return windows", "d": "1,3,5,10,30", "help": "Trading days, separated by commas."}
+  ]},
+  {"title": "Discovery of new symbols", "closed": true, "fields": [
+    {"k": "advisor_discovery_enabled", "label": "Look for new symbols", "d": false},
+    {"k": "advisor_discovery_markets", "label": "Markets", "d": "crypto,us_equities,bist", "help": "crypto, us_equities, bist"},
+    {"k": "advisor_discovery_max_per_market", "label": "New symbols per market", "d": 5, "int": true, "min": 0},
+    {"k": "advisor_discovery_refresh_hours", "label": "Time between searches", "d": 12, "unit": "hours", "int": true, "min": 1},
+    {"k": "advisor_discovery_min_confidence", "label": "Minimum confidence", "d": 0.0, "help": "0 is off.", "min": 0, "max": 1},
+    {"k": "advisor_discovery_llm_max", "label": "Texts written by a model", "d": 0, "help": "0 uses rules only, at no cost.", "int": true, "min": 0},
+    {"k": "advisor_discovery_crypto_min_quote_vol_usd", "label": "Crypto: minimum 24 h volume", "d": 1000000.0, "unit": "USD", "min": 0},
+    {"k": "advisor_discovery_crypto_min_abs_change_pct", "label": "Crypto: minimum 24 h move", "d": 3.0, "unit": "%", "min": 0},
+    {"k": "advisor_discovery_crypto_min_market_cap_usd", "label": "Crypto: minimum market value", "d": 0.0, "help": "0 is off.", "unit": "USD", "min": 0},
+    {"k": "advisor_discovery_crypto_max_market_cap_usd", "label": "Crypto: maximum market value", "d": 0.0, "help": "0 is off.", "unit": "USD", "min": 0},
+    {"k": "advisor_discovery_crypto_universe_cap", "label": "Crypto: pairs looked at", "d": 400, "int": true, "min": 1},
+    {"k": "advisor_discovery_us_min_price", "label": "US: minimum price", "d": 2.0, "unit": "USD", "min": 0},
+    {"k": "advisor_discovery_us_min_dollar_vol", "label": "US: minimum daily volume", "d": 5000000.0, "unit": "USD", "min": 0},
+    {"k": "advisor_discovery_us_min_abs_change_pct", "label": "US: minimum daily move", "d": 2.0, "unit": "%", "min": 0},
+    {"k": "advisor_discovery_us_screen_count", "label": "US: rows per screen", "d": 50, "int": true, "min": 1, "max": 100},
+    {"k": "advisor_discovery_us_screens", "label": "US: Yahoo screens", "d": "day_gainers,most_actives,undervalued_growth_stocks"},
+    {"k": "advisor_discovery_us_fallback_universe", "label": "US: symbols when Yahoo is empty", "d": "", "help": "Blank uses the built-in list."},
+    {"k": "advisor_discovery_bist_min_abs_change_pct", "label": "BIST: minimum daily move", "d": 2.0, "unit": "%", "min": 0},
+    {"k": "advisor_discovery_bist_universe_cap", "label": "BIST: symbols looked at", "d": 100, "int": true, "min": 1},
+    {"k": "advisor_discovery_bist_use_universe", "label": "BIST: use the BIST 50 without a movers feed", "d": true},
+    {"k": "advisor_discovery_bist_scrape_url", "label": "BIST: own movers feed", "d": "", "help": "Address of a JSON list. Only an admin can change it."},
+    {"k": "advisor_discovery_bist_screener_enabled", "label": "BIST: use the Fonoloji screener", "d": true},
+    {"k": "advisor_discovery_bist_screener_limit", "label": "BIST: screener rows", "d": 30, "int": true, "min": 1},
+    {"k": "advisor_discovery_bist_sort_by", "label": "BIST: sort screener by", "d": "roe"},
+    {"k": "advisor_discovery_bist_sort_order", "label": "BIST: sort order", "d": "desc", "opts": [["desc", "Highest first"], ["asc", "Lowest first"]]},
+    {"k": "advisor_discovery_bist_pe_max", "label": "BIST: maximum P/E", "d": 25.0, "help": "Blank is off.", "optional": true},
+    {"k": "advisor_discovery_bist_roe_min", "label": "BIST: minimum ROE", "d": 15.0, "help": "Blank is off.", "optional": true, "unit": "%"},
+    {"k": "advisor_discovery_bist_pb_max", "label": "BIST: maximum P/B", "d": null, "help": "Blank is off.", "optional": true},
+    {"k": "advisor_discovery_bist_div_min", "label": "BIST: minimum dividend yield", "d": null, "help": "Blank is off.", "optional": true, "unit": "%"}
+  ]},
+  {"title": "Signal and price levels", "closed": true, "note": "Distances are multiples of the daily volatility.", "fields": [
+    {"k": "signal_weight_trend", "label": "Weight of trend", "d": 0.3, "min": 0, "max": 1},
+    {"k": "signal_weight_momentum", "label": "Weight of momentum", "d": 0.25, "min": 0, "max": 1},
+    {"k": "signal_weight_volume", "label": "Weight of volume", "d": 0.2, "min": 0, "max": 1},
+    {"k": "signal_weight_volatility", "label": "Weight of volatility", "d": 0.15, "min": 0, "max": 1},
+    {"k": "signal_weight_regime", "label": "Weight of market regime", "d": 0.1, "min": 0, "max": 1},
+    {"k": "levels_entry_mult_short", "label": "Entry range, short term", "d": 0.25, "min": 0},
+    {"k": "levels_entry_mult_mid", "label": "Entry range, mid term", "d": 0.5, "min": 0},
+    {"k": "levels_entry_mult_long", "label": "Entry range, long term", "d": 1.0, "min": 0},
+    {"k": "levels_target_mult_short", "label": "Target distance, short term", "d": 3.0, "min": 0},
+    {"k": "levels_target_mult_mid", "label": "Target distance, mid term", "d": 8.0, "min": 0},
+    {"k": "levels_target_mult_long", "label": "Target distance, long term", "d": 20.0, "min": 0},
+    {"k": "levels_stop_mult_short", "label": "Stop distance, short term", "d": 1.5, "min": 0},
+    {"k": "levels_stop_mult_mid", "label": "Stop distance, mid term", "d": 4.0, "min": 0},
+    {"k": "levels_stop_mult_long", "label": "Stop distance, long term", "d": 10.0, "min": 0},
+    {"k": "levels_target_rr", "label": "Factor on targets", "d": 1.0, "help": "Above 1 moves targets further than stops.", "min": 0},
+    {"k": "levels_vol_floor", "label": "Lowest volatility used", "d": 0.005, "help": "0.005 is 0.5%.", "min": 0, "max": 1},
+    {"k": "levels_vol_ceiling", "label": "Highest volatility used", "d": 0.15, "help": "0.15 is 15%.", "min": 0, "max": 1},
+    {"k": "levels_conf_floor", "label": "Lowest confidence shown", "d": 0.05, "min": 0, "max": 1},
+    {"k": "levels_conf_ceiling", "label": "Highest confidence shown", "d": 0.95, "min": 0, "max": 1},
+    {"k": "levels_conf_disagree_penalty", "label": "Taken off when the models disagree", "d": 0.2, "min": 0, "max": 1}
+  ]},
+  {"title": "Learned models", "closed": true, "fields": [
+    {"k": "advisor_ml_enabled", "label": "Adjust confidence from closed simulations", "d": false, "help": "Needs the minimum number of closed simulations first."},
+    {"k": "advisor_ml_min_samples", "label": "Closed simulations needed", "d": 50, "int": true, "min": 1},
+    {"k": "advisor_ml_retrain_days", "label": "Train again after", "d": 7, "unit": "days", "int": true, "min": 1},
+    {"k": "advisor_ml_blend_weight", "label": "Weight of the learned value", "d": 0.6, "min": 0, "max": 1},
+    {"k": "advisor_kronos_enabled", "label": "Kronos price forecast", "d": false, "help": "Needs the weights at ADVISOR_KRONOS_WEIGHTS_PATH on the server."},
+    {"k": "advisor_kronos_variant", "label": "Kronos size", "d": "Kronos-mini", "opts": [["Kronos-mini", "Mini"], ["Kronos-small", "Small"], ["Kronos-base", "Base"]]},
+    {"k": "advisor_kronos_device", "label": "Kronos runs on", "d": "cpu", "opts": [["cpu", "CPU"], ["cuda", "GPU"]]}
+  ]}
+]}
+</script>
+<script src="/static/js/settings_form.js?v={{ asset_version or 'dev' }}"></script>
+{% endblock %}

@@ -3,33 +3,7 @@
 {% block title %}Wallet Discovery - Copy Trading{% endblock %}
 
 {% block extra_head %}
-<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 <style>
-    .page-container {
-        padding: 20px;
-    }
-
-    .page-header {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        margin-bottom: 30px;
-        flex-wrap: wrap;
-        gap: 16px;
-    }
-
-    .page-title {
-        font-size: 2rem;
-        font-weight: 700;
-        color: var(--text-primary);
-        margin-bottom: 8px;
-    }
-
-    .page-subtitle {
-        color: var(--text-secondary);
-        font-size: 1rem;
-    }
-
     .search-section {
         background: var(--card-bg);
         border: 1px solid var(--border-color);
@@ -77,29 +51,21 @@
 
     /* Fix for dark theme dropdown options - IMPORTANT: Force background colors */
     [data-theme="dark"] .search-field select {
-        background-color: #374151 !important;
-        color: #f9fafb !important;
+        background-color: var(--bg-hover) !important;
+        color: var(--text-primary) !important;
     }
 
     [data-theme="dark"] .search-field select option {
-        background-color: #374151 !important;
-        color: #f9fafb !important;
+        background-color: var(--bg-hover) !important;
+        color: var(--text-primary) !important;
     }
 
-    [data-theme="light"] .search-field select {
-        background-color: #ffffff !important;
-        color: #111827 !important;
-    }
 
-    [data-theme="light"] .search-field select option {
-        background-color: #ffffff !important;
-        color: #111827 !important;
-    }
 
     /* Hot Wallets Section */
     .hot-wallets-section {
-        background: linear-gradient(135deg, rgba(139, 92, 246, 0.1), rgba(99, 102, 241, 0.1));
-        border: 1px solid rgba(139, 92, 246, 0.3);
+        background: linear-gradient(135deg, rgba(91, 155, 255, 0.1), rgba(99, 102, 241, 0.1));
+        border: 1px solid rgba(91, 155, 255, 0.3);
         border-radius: 12px;
         padding: 24px;
         margin-bottom: 24px;
@@ -107,7 +73,7 @@
 
     .hot-wallet-grid {
         display: grid;
-        grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+        grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr));
         gap: 16px;
     }
 
@@ -120,7 +86,7 @@
     }
 
     .hot-wallet-card:hover {
-        border-color: #8b5cf6;
+        border-color: var(--accent-primary);
         transform: translateY(-2px);
     }
 
@@ -136,10 +102,10 @@
         margin-right: 8px;
     }
 
-    .hot-wallet-rank.gold { background: linear-gradient(135deg, #f59e0b, #d97706); color: white; }
-    .hot-wallet-rank.silver { background: linear-gradient(135deg, #9ca3af, #6b7280); color: white; }
-    .hot-wallet-rank.bronze { background: linear-gradient(135deg, #f97316, #ea580c); color: white; }
-    .hot-wallet-rank.default { background: #374151; color: #9ca3af; }
+    .hot-wallet-rank.gold { background: var(--accent-warning); color: white; }
+    .hot-wallet-rank.silver { background: var(--bg-hover); color: white; }
+    .hot-wallet-rank.bronze { background: var(--accent-warning); color: white; }
+    .hot-wallet-rank.default { background: var(--bg-hover); color: var(--text-secondary); }
 
     .hot-wallet-header {
         display: flex;
@@ -149,7 +115,7 @@
 
     .hot-wallet-stats {
         display: grid;
-        grid-template-columns: repeat(3, 1fr);
+        grid-template-columns: repeat(3, minmax(0, 1fr));
         gap: 8px;
     }
 
@@ -174,61 +140,6 @@
         font-size: 0.75rem;
         color: var(--text-secondary);
         margin-left: auto;
-    }
-
-    .btn {
-        display: inline-flex;
-        align-items: center;
-        gap: 6px;
-        padding: 10px 20px;
-        border-radius: 8px;
-        font-size: 0.9rem;
-        font-weight: 500;
-        cursor: pointer;
-        border: none;
-        transition: all 0.2s;
-    }
-
-    .btn-primary {
-        background: linear-gradient(135deg, #8b5cf6, #6366f1);
-        color: white;
-    }
-
-    .btn-primary:hover {
-        transform: translateY(-1px);
-        box-shadow: 0 4px 12px rgba(139, 92, 246, 0.4);
-    }
-
-    .btn-secondary {
-        background: #6b7280;
-        color: white;
-    }
-
-    .btn-success {
-        background: #10b981;
-        color: white;
-    }
-
-    .btn-success:hover {
-        background: #059669;
-    }
-
-    .section-card {
-        background: var(--card-bg);
-        border: 1px solid var(--border-color);
-        border-radius: 12px;
-        padding: 24px;
-        margin-bottom: 24px;
-    }
-
-    .section-title {
-        font-size: 1.25rem;
-        font-weight: 600;
-        color: var(--text-primary);
-        margin-bottom: 20px;
-        display: flex;
-        align-items: center;
-        gap: 10px;
     }
 
     .wallet-table {
@@ -257,14 +168,10 @@
         background: var(--metric-bg);
     }
 
-    .table-responsive {
-        overflow-x: auto;
-    }
-
     .wallet-address {
         font-family: monospace;
         font-size: 0.85rem;
-        color: #8b5cf6;
+        color: var(--accent-primary);
     }
 
     .score-badge {
@@ -276,36 +183,27 @@
 
     .score-excellent {
         background: rgba(16, 185, 129, 0.2);
-        color: #10b981;
+        color: var(--accent-success);
     }
 
     .score-good {
         background: rgba(59, 130, 246, 0.2);
-        color: #3b82f6;
+        color: var(--accent-primary);
     }
 
     .score-average {
         background: rgba(245, 158, 11, 0.2);
-        color: #f59e0b;
+        color: var(--accent-warning);
     }
 
     .score-poor {
         background: rgba(239, 68, 68, 0.2);
-        color: #ef4444;
-    }
-
-    .positive { color: #10b981; }
-    .negative { color: #ef4444; }
-
-    .loading-state {
-        text-align: center;
-        padding: 60px 20px;
-        color: var(--text-secondary);
+        color: var(--accent-danger);
     }
 
     .loading-spinner {
         border: 3px solid var(--border-color);
-        border-top: 3px solid #8b5cf6;
+        border-top: 3px solid var(--accent-primary);
         border-radius: 50%;
         width: 40px;
         height: 40px;
@@ -318,62 +216,16 @@
         100% { transform: rotate(360deg); }
     }
 
-    .stats-row {
-        display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-        gap: 16px;
-        margin-bottom: 24px;
-    }
-
-    .stat-card {
-        background: var(--metric-bg);
-        border-radius: 10px;
-        padding: 16px;
-        text-align: center;
-    }
-
-    .stat-label {
-        font-size: 0.75rem;
-        color: var(--text-secondary);
-        text-transform: uppercase;
-        margin-bottom: 6px;
-    }
-
-    .stat-value {
-        font-size: 1.5rem;
-        font-weight: 700;
-        color: var(--text-primary);
-    }
-
-    .empty-state {
-        text-align: center;
-        padding: 60px 20px;
-        color: var(--text-secondary);
-    }
-
-    .empty-state i {
-        font-size: 3rem;
-        margin-bottom: 16px;
-        opacity: 0.5;
-    }
-
     [data-theme="dark"] {
-        --card-bg: #1f2937;
-        --border-color: #374151;
-        --text-primary: #f9fafb;
-        --text-secondary: #9ca3af;
-        --metric-bg: #111827;
-        --input-bg: #374151;
+        --card-bg: var(--bg-secondary);
+        --border-color: var(--border-color);
+        --text-primary: var(--text-primary);
+        --text-secondary: var(--text-secondary);
+        --metric-bg: var(--bg-primary);
+        --input-bg: var(--text-muted);
     }
 
-    [data-theme="light"] {
-        --card-bg: #ffffff;
-        --border-color: #e5e7eb;
-        --text-primary: #111827;
-        --text-secondary: #6b7280;
-        --metric-bg: #f3f4f6;
-        --input-bg: #ffffff;
-    }
+
 </style>
 {% endblock %}
 
@@ -393,7 +245,7 @@
     <!-- Hot Wallets Section - Auto-discovered profitable wallets -->
     <div class="hot-wallets-section">
         <div class="section-title" style="margin-bottom: 16px;">
-            <i class="fas fa-fire" style="color: #f59e0b;"></i>
+            <i class="fas fa-fire" style="color: var(--accent-warning);"></i>
             Hot Wallets This Week
             <span class="refresh-info" id="hotWalletsRefreshInfo">Auto-refreshes every 5 min</span>
         </div>
@@ -504,6 +356,65 @@
             </div>
         </div>
     </div>
+
+    <!-- Copy Trading v3 pipeline (fail-soft: section hides itself when
+         the v3 tables don't exist yet). -->
+    <div class="section-card" id="cv3-section" style="display:none;">
+        <div class="section-title">
+            <i class="fas fa-diagram-project"></i>
+            Copy v3 Pipeline
+            <a href="/proposals" style="font-size:0.75rem; margin-left:10px;">review candidates →</a>
+        </div>
+        <div id="cv3-tables"></div>
+    </div>
+    <script>
+    (function () {
+        'use strict';
+        async function loadV3() {
+            let data;
+            try {
+                const r = await fetch('/api/copytrading/v3-surface');
+                if (!r.ok) return;
+                data = await r.json();
+            } catch (e) { return; }
+            const tables = (data && data.tables) || [];
+            if (!tables.length) return;
+            const host = document.getElementById('cv3-tables');
+            host.innerHTML = tables.map(function (t) {
+                const cols = (t.columns || []).slice(0, 8);
+                let h = '<div style="margin-bottom:14px;">'
+                    + '<div style="font-size:0.85rem; font-weight:600; margin-bottom:4px;">'
+                    + '<code>' + escHtml(t.table) + '</code>'
+                    + ' <span style="opacity:0.6; font-weight:400;">'
+                    + (t.rows_24h != null ? escHtml(t.rows_24h + ' rows / 24h · ') : '')
+                    + (t.total != null ? escHtml(t.total + ' total') : '') + '</span></div>';
+                if (!t.rows || !t.rows.length) {
+                    h += '<div style="opacity:0.6; font-size:0.8rem;">No rows yet.</div>';
+                } else {
+                    h += '<div style="overflow-x:auto;"><table style="width:100%; font-size:0.75rem; border-collapse:collapse;">'
+                        + '<thead><tr>' + cols.map(function (c) {
+                            return '<th style="text-align:left; padding:4px 8px; opacity:0.7;">' + escHtml(c) + '</th>';
+                        }).join('') + '</tr></thead><tbody>'
+                        + t.rows.map(function (row) {
+                            return '<tr>' + cols.map(function (c) {
+                                let v = row[c];
+                                if (v === null || v === undefined) v = '—';
+                                if (typeof v === 'object') v = JSON.stringify(v);
+                                v = String(v);
+                                return '<td style="padding:3px 8px; max-width:220px; overflow:hidden; '
+                                    + 'text-overflow:ellipsis; white-space:nowrap;" title="' + escHtml(v) + '">'
+                                    + escHtml(v.length > 40 ? v.slice(0, 37) + '…' : v) + '</td>';
+                            }).join('') + '</tr>';
+                        }).join('') + '</tbody></table></div>';
+                }
+                return h + '</div>';
+            }).join('');
+            document.getElementById('cv3-section').style.display = '';
+        }
+        document.addEventListener('DOMContentLoaded', loadV3);
+        setInterval(loadV3, 120000);
+    })();
+    </script>
 
     <!-- Info Section -->
     <div class="section-card">
@@ -625,7 +536,7 @@
         document.getElementById('stat-winrate').textContent = avgWinRate.toFixed(1) + '%';
 
         const avgPnl = wallets.reduce((a, w) => a + w.total_pnl, 0) / wallets.length;
-        document.getElementById('stat-pnl').textContent = '$' + avgPnl.toFixed(2);
+        document.getElementById('stat-pnl').textContent = formatCurrency(avgPnl, 2);
 
         const topScore = Math.max(...wallets.map(w => w.score));
         document.getElementById('stat-topscore').textContent = topScore.toFixed(0);
@@ -658,21 +569,21 @@
                 <tr>
                     <td>#${index + 1}</td>
                     <td>
-                        <span class="wallet-address" title="${wallet.address}">
-                            ${wallet.address.substring(0, 8)}...${wallet.address.slice(-6)}
+                        <span class="wallet-address" title="${escHtml(wallet.address)}">
+                            ${escHtml(wallet.address.substring(0, 8))}...${escHtml(wallet.address.slice(-6))}
                         </span>
-                        <a href="https://solscan.io/account/${wallet.address}" target="_blank" style="margin-left:8px;">
+                        <a href="https://solscan.io/account/${escHtml(wallet.address)}" target="_blank" style="margin-left:8px;">
                             <i class="fas fa-external-link-alt" style="font-size:0.75rem;"></i>
                         </a>
                     </td>
                     <td><span class="score-badge ${scoreClass}">${wallet.score.toFixed(0)}</span></td>
                     <td>${wallet.win_rate.toFixed(1)}%</td>
-                    <td>${wallet.total_trades}</td>
-                    <td class="${pnlClass}">$${wallet.total_pnl.toFixed(2)}</td>
-                    <td>$${wallet.avg_trade_size.toFixed(2)}</td>
-                    <td>${wallet.last_active}</td>
+                    <td>${escHtml(wallet.total_trades)}</td>
+                    <td class="${pnlClass}">${formatCurrency(wallet.total_pnl, 2)}</td>
+                    <td>${formatCurrency(wallet.avg_trade_size, 2)}</td>
+                    <td>${escHtml(wallet.last_active)}</td>
                     <td>
-                        <button class="btn btn-success btn-sm" onclick="addToTracking('${wallet.address}')">
+                        <button class="btn btn-success btn-sm" onclick="addToTracking('${escJs(wallet.address)}')">
                             <i class="fas fa-plus"></i> Track
                         </button>
                     </td>
@@ -711,9 +622,9 @@
         document.getElementById('resultsStats').style.display = 'none';
         document.getElementById('resultsContainer').innerHTML = `
             <div class="empty-state">
-                <i class="fas fa-exclamation-triangle" style="color: #ef4444;"></i>
+                <i class="fas fa-exclamation-triangle" style="color: var(--accent-danger);"></i>
                 <h3>Error</h3>
-                <p>${message}</p>
+                <p>${escHtml(message)}</p>
             </div>
         `;
     }
@@ -725,7 +636,7 @@
             const getData = await getResponse.json();
 
             if (!getData.success) {
-                alert('Failed to load current settings');
+                notify('Failed to load current settings');
                 return;
             }
 
@@ -733,7 +644,7 @@
 
             // Check if already tracked
             if (currentWallets.includes(address)) {
-                alert('This wallet is already being tracked!');
+                notify('This wallet is already being tracked!');
                 return;
             }
 
@@ -743,7 +654,7 @@
             // Save updated settings
             const saveResponse = await fetch('/api/copytrading/settings', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: window.withCsrfHeaders('POST'),
                 body: JSON.stringify({
                     ...getData.settings,
                     target_wallets: currentWallets
@@ -753,15 +664,15 @@
             const saveData = await saveResponse.json();
 
             if (saveData.success) {
-                alert('Wallet added to tracking list!');
+                notify('Wallet added to tracking list!');
                 // Refresh hot wallets to update tracking status
                 loadHotWallets();
             } else {
-                alert('Failed to add wallet: ' + saveData.error);
+                notify('Failed to add wallet: ' + saveData.error);
             }
         } catch (error) {
             console.error('Error adding wallet:', error);
-            alert('Failed to add wallet to tracking');
+            notify('Failed to add wallet to tracking');
         }
     }
 
@@ -841,7 +752,7 @@
             console.error('Error loading hot wallets:', error);
             container.innerHTML = `
                 <div style="text-align: center; padding: 30px; color: var(--text-secondary);">
-                    <i class="fas fa-exclamation-triangle" style="color: #f59e0b; font-size: 2rem; margin-bottom: 12px;"></i>
+                    <i class="fas fa-exclamation-triangle" style="color: var(--accent-warning); font-size: 2rem; margin-bottom: 12px;"></i>
                     <p>Failed to load hot wallets. Will retry shortly...</p>
                 </div>
             `;
@@ -863,29 +774,29 @@
             const pendingN = wallet.pending_count || 0;
             let pnlLabel = '';
             if (unrealized !== 0 && realized !== 0) {
-                pnlLabel = '<div style="font-size:0.65rem;color:var(--text-secondary);margin-top:2px;">R: $' + realized.toFixed(0) + ' + Live: $' + unrealized.toFixed(0) + '</div>';
+                pnlLabel = '<div style="font-size:0.65rem;color:var(--text-secondary);margin-top:2px;">R: ' + formatCurrency(realized, 0) + ' + Live: ' + formatCurrency(unrealized, 0) + '</div>';
             } else if (unrealized !== 0) {
                 pnlLabel = '<div style="font-size:0.65rem;color:var(--text-secondary);margin-top:2px;">(live)</div>';
             } else if (realized !== 0) {
                 pnlLabel = '<div style="font-size:0.65rem;color:var(--text-secondary);margin-top:2px;">(realized)</div>';
             }
             const pendingNote = pendingN > 0
-                ? `<div style="font-size:0.65rem;color:#f59e0b;margin-top:2px;">${pendingN} legacy row(s)</div>`
+                ? `<div style="font-size:0.65rem;color:var(--accent-warning);margin-top:2px;">${pendingN} legacy row(s)</div>`
                 : '';
 
             html += `
                 <div class="hot-wallet-card">
                     <div class="hot-wallet-header">
                         <span class="hot-wallet-rank ${rankClass}">${index + 1}</span>
-                        <span class="wallet-address" title="${wallet.address}" style="flex: 1;">
-                            ${wallet.address.substring(0, 6)}...${wallet.address.slice(-4)}
+                        <span class="wallet-address" title="${escHtml(wallet.address)}" style="flex: 1;">
+                            ${escHtml(wallet.address.substring(0, 6))}...${escHtml(wallet.address.slice(-4))}
                         </span>
-                        <a href="https://solscan.io/account/${wallet.address}" target="_blank" style="color: var(--text-secondary); margin-right: 8px;">
+                        <a href="https://solscan.io/account/${escHtml(wallet.address)}" target="_blank" style="color: var(--text-secondary); margin-right: 8px;">
                             <i class="fas fa-external-link-alt"></i>
                         </a>
                         ${isTracked ?
-                            '<span style="color: #10b981; font-size: 0.75rem;"><i class="fas fa-check-circle"></i> Tracked</span>' :
-                            `<button class="btn btn-success" style="padding: 4px 8px; font-size: 0.7rem;" onclick="addToTracking('${wallet.address}')">
+                            '<span style="color: var(--accent-success); font-size: 0.75rem;"><i class="fas fa-check-circle"></i> Tracked</span>' :
+                            `<button class="btn btn-success" style="padding: 4px 8px; font-size: 0.7rem;" onclick="addToTracking('${escJs(wallet.address)}')">
                                 <i class="fas fa-plus"></i> Track
                             </button>`
                         }
@@ -897,11 +808,11 @@
                         </div>
                         <div class="hot-wallet-stat">
                             <div class="hot-wallet-stat-label">Trades</div>
-                            <div class="hot-wallet-stat-value">${wallet.total_trades}</div>
+                            <div class="hot-wallet-stat-value">${escHtml(wallet.total_trades)}</div>
                         </div>
                         <div class="hot-wallet-stat">
                             <div class="hot-wallet-stat-label">PnL</div>
-                            <div class="hot-wallet-stat-value ${pnlClass}">$${wallet.total_pnl.toFixed(0)}</div>
+                            <div class="hot-wallet-stat-value ${pnlClass}">${formatCurrency(wallet.total_pnl, 0)}</div>
                             ${pnlLabel}
                             ${pendingNote}
                         </div>

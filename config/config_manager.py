@@ -3,15 +3,14 @@ Configuration Manager for DexScreener Trading Bot
 Centralized configuration management with validation, hot-reloading, and environment handling
 """
 from __future__ import annotations
-from typing import Tuple, List, Dict, Any, Optional, Callable, Union
+from typing import List, Dict, Any, Optional, Callable
 
 import os
 import json
 import yaml
 import asyncio
-import hashlib
 from datetime import datetime
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass
 from pathlib import Path
 import logging
 from enum import Enum
@@ -19,7 +18,6 @@ from enum import Enum
 import aiofiles
 from pydantic import BaseModel, ValidationError, validator, Field
 from pydantic.types import SecretStr
-from jsonschema import validate, ValidationError as JsonValidationError
 
 from security.encryption import EncryptionManager
 
@@ -106,6 +104,14 @@ class RiskManagementConfig(BaseModel):
     max_position_size_percent: int = 10
     max_daily_loss_percent: int = 10
     max_drawdown_percent: int = 25
+    # Week-1 live tuning (migration 095): realized stop-loss avg was -14.5%
+    # against a 12% stop (polling latency + gap/slippage on thin pairs). The
+    # buffer makes the stop FIRE early by the measured overshoot so the
+    # REALIZED loss lands near stop_loss_pct (trigger at -(stop-buffer)).
+    sl_trigger_buffer_pct: float = 0.02
+    # When an open position's PnL is within this band ABOVE the stop trigger,
+    # the monitor loop drops to rapid (3s) polling to cut detection latency.
+    sl_fast_poll_band_pct: float = 0.04
 
 class TradingConfig(BaseModel):
     max_slippage_bps: int = 50
@@ -114,6 +120,54 @@ class TradingConfig(BaseModel):
     dex_fee_bps: int = 30
     min_opportunity_score: float = 0.25
     solana_min_opportunity_score: float = 0.20
+    # Week-1 live tuning (migration 095): daily entry budget across all DEX
+    # chains. 0 = unlimited. The engine processes opportunities sorted by
+    # score, so the budget keeps the highest-conviction entries.
+    max_trades_per_day: int = 100
+    # LIVE execution knobs (migration 105). Defaults mirror the previously
+    # hardcoded engine values exactly — seeding them changes no behavior.
+    live_entry_slippage_pct: float = 0.05   # was hardcoded 0.05 in _execute_opportunity
+    live_exit_slippage_pct: float = 0.05    # was hardcoded 0.05 in _close_position
+    # Executor in-flight retry count. WARNING: a receipt-timeout retry can
+    # RE-BROADCAST the swap (duplicate buy); 1 is the safe live setting.
+    live_max_execute_retries: int = 3       # current executor default
+    # Startup on-chain vs DB position reconcile (LIVE only, logging +
+    # metadata flag only — never closes anything).
+    live_reconcile_enabled: bool = True
+    # Per-chain capital weights (migration 095). 0 disables the chain in
+    # discovery AND execution; (0,1] scales position size. Chains absent
+    # from the map default to 1.0. Week-1 live data: solana avg -2.24/trade
+    # (n=388), monad avg -16.64 (n=2) -> default 0.
+    chain_weights: Dict[str, float] = Field(default_factory=lambda: {
+        'ethereum': 1.0, 'base': 1.0, 'bsc': 1.0,
+        'pulsechain': 1.0, 'solana': 0.0, 'monad': 0.0,
+    })
+
+    @validator('chain_weights', pre=True)
+    def _parse_chain_weights(cls, v):
+        # DB rows arrive as dict (value_type=json); env/file overrides may
+        # arrive as a JSON string. Never raise: a malformed override falls
+        # back to the safe default map.
+        if isinstance(v, str):
+            try:
+                v = json.loads(v)
+            except Exception:
+                return {
+                    'ethereum': 1.0, 'base': 1.0, 'bsc': 1.0,
+                    'pulsechain': 1.0, 'solana': 0.0, 'monad': 0.0,
+                }
+        if not isinstance(v, dict):
+            return {
+                'ethereum': 1.0, 'base': 1.0, 'bsc': 1.0,
+                'pulsechain': 1.0, 'solana': 0.0, 'monad': 0.0,
+            }
+        out = {}
+        for k, val in v.items():
+            try:
+                out[str(k).lower()] = max(0.0, float(val))
+            except (TypeError, ValueError):
+                continue
+        return out
 
 class StrategiesConfig(BaseModel):
     """Trading strategies configuration"""
@@ -199,8 +253,11 @@ class ChainConfig(BaseModel):
     base_enabled: bool = True
     arbitrum_enabled: bool = False  # Low activity
     polygon_enabled: bool = False
-    solana_enabled: bool = True
-    monad_enabled: bool = True       # Monad - supported by DexScreener Nov 2025
+    # Week-1 live data (migration 095): solana avg -2.24/trade over n=388,
+    # monad avg -16.64 over n=2 — both default OFF. Operator can re-enable
+    # via config_settings chain.{solana,monad}_enabled.
+    solana_enabled: bool = False
+    monad_enabled: bool = False      # Monad - supported by DexScreener Nov 2025
     pulsechain_enabled: bool = True
     fantom_enabled: bool = False
     cronos_enabled: bool = False
@@ -303,6 +360,19 @@ class TradingLimitsConfig(BaseModel):
 class MLModelsConfig(BaseModel):
     ml_retrain_interval_hours: int = 24
     ml_min_confidence: float = 0.7
+    # Migration 036 seeded these keys but the model lacked the fields, so
+    # pydantic dropped them and the engine never saw the DB values (it fell
+    # back to its own code defaults). Added so the seeds actually flow.
+    ml_retrain_enabled: bool = False
+    ml_retrain_days: int = 90
+    ml_retrain_min_trades: int = 50
+    # Week-1 live tuning (migration 095): per-head quality auto-gate. An
+    # ensemble head (pump/rug) may only VOTE on entries when its persisted
+    # cross-validated AUC (config_settings ml_models/ensemble_version, written
+    # by scripts/train_ensemble.py) clears this floor. Below the floor the
+    # head is advisory-only (logged, never gating). Week-1: rug head CV AUC
+    # 0.5498 = a coin flip; it must not veto trades.
+    ml_quality_auc_floor: float = 0.6
 
 class BacktestingConfig(BaseModel):
     backtest_start_date: str = "2024-01-01"
@@ -367,7 +437,6 @@ class APIConfig(BaseModel):
     debug: bool = False
     cors_origins: List[str] = ["*"]
     cors_methods: List[str] = ["GET", "POST", "PUT", "DELETE"]
-    jwt_secret: SecretStr = SecretStr("ti4o1XMf9NWB35RzTFvE0nqrCHblvviJC-N878PWoPs")
     jwt_expiry: int = 3600
     rate_limit_requests: int = 100
     rate_limit_window: int = 60
@@ -650,15 +719,25 @@ class ConfigManager:
             config_data = self._decrypt_sensitive_values(config_data)
         
         if schema_class:
-            try:
-                validated_config = schema_class(**config_data)
-                self.configs[config_type] = validated_config
-                logger.info(f"Loaded {config_type.value} configuration")
-            except ValidationError as e:
-                logger.error(f"Validation error in {config_type.value} config: {e}")
-                raise
+            self.configs[config_type] = self._validated(config_type, schema_class, config_data)
+            logger.info(f"Loaded {config_type.value} configuration")
         else:
             logger.warning(f"No schema defined for {config_type.value}")
+
+    @staticmethod
+    def _validated(config_type: ConfigType, schema_class, config_data: Dict) -> BaseModel:
+        """Build the config. A bad value falls back to its own default instead of
+        throwing away every other setting, stop-losses included."""
+        try:
+            return schema_class(**config_data)
+        except ValidationError as e:
+            bad = {err['loc'][0] for err in e.errors() if err['loc']}
+            if not bad:
+                raise
+            logger.error(
+                f"❌ Invalid {config_type.value} settings, using their defaults: "
+                + "; ".join(f"{'.'.join(map(str, err['loc']))}: {err['msg']}" for err in e.errors()))
+            return schema_class(**{k: v for k, v in config_data.items() if k not in bad})
 
     async def _load_config_from_file(self, config_type: ConfigType) -> Optional[Dict]:
         """Load configuration from file"""
@@ -733,18 +812,19 @@ class ConfigManager:
                     value = row['value']
                     value_type = row['value_type']
 
-                    # Convert value based on type
-                    if value_type == 'int':
-                        config_data[key] = int(value)
-                    elif value_type == 'float':
-                        config_data[key] = float(value)
-                    elif value_type == 'bool':
-                        config_data[key] = value.lower() in ('true', '1', 'yes', 'on')
-                    elif value_type == 'json':
-                        import json
-                        config_data[key] = json.loads(value)
-                    else:
-                        config_data[key] = value
+                    try:
+                        if value_type == 'int':
+                            config_data[key] = int(value)
+                        elif value_type == 'float':
+                            config_data[key] = float(value)
+                        elif value_type == 'bool':
+                            config_data[key] = value.strip().lower() in ('true', '1', 'yes', 'on')
+                        elif value_type == 'json':
+                            config_data[key] = json.loads(value)
+                        else:
+                            config_data[key] = value
+                    except (TypeError, ValueError, AttributeError):
+                        logger.error(f"❌ {config_type.value}.{key} is not a valid {value_type}, ignored")
 
                 return config_data
 
@@ -837,6 +917,7 @@ class ConfigManager:
                         last_rotated = NOW(),
                         rotation_interval_days = $4,
                         updated_by = $5,
+                        is_active = TRUE,
                         updated_at = NOW()
                 """, key, encrypted_value, description, rotation_days, user_id)
 
@@ -921,7 +1002,6 @@ class ConfigManager:
                         value_str = str(value)
                     elif isinstance(value, (dict, list)):
                         value_type = 'json'
-                        import json
                         value_str = json.dumps(value)
                     else:
                         value_type = 'string'
@@ -1105,7 +1185,7 @@ class ConfigManager:
 
     async def _check_for_changes(self) -> None:
         """Check for configuration file changes"""
-        for file_path, last_modified in self.file_watchers.items():
+        for file_path, last_modified in list(self.file_watchers.items()):
             try:
                 current_modified = Path(file_path).stat().st_mtime
                 
@@ -1169,7 +1249,9 @@ class ConfigManager:
                 )
                 
                 self.change_history.append(change)
-                logger.info(f"Config change detected: {config_type.value}.{key} = {new_value}")
+                secret = any(w in key.lower() for w in ('password', 'secret', 'token', 'key'))
+                logger.info(f"Config change detected: {config_type.value}.{key} = "
+                            f"{'***' if secret else new_value}")
 
     async def _notify_config_watchers(self, config_type: ConfigType, new_config: BaseModel) -> None:
         """Notify registered watchers about configuration changes"""

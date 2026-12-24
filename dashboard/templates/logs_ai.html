@@ -4,92 +4,6 @@
 
 {% block extra_head %}
 <style>
-    .page-container {
-        padding: 20px;
-    }
-
-    .page-header {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        margin-bottom: 30px;
-        flex-wrap: wrap;
-        gap: 16px;
-    }
-
-    .page-title {
-        font-size: 2rem;
-        font-weight: 700;
-        color: var(--text-primary);
-        margin-bottom: 8px;
-    }
-
-    .page-subtitle {
-        color: var(--text-secondary);
-        font-size: 1rem;
-    }
-
-    .stats-grid {
-        display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-        gap: 16px;
-        margin-bottom: 30px;
-    }
-
-    .stat-card {
-        background: var(--card-bg);
-        border: 1px solid var(--border-color);
-        border-radius: 12px;
-        padding: 16px;
-    }
-
-    .stat-label {
-        font-size: 0.875rem;
-        color: var(--text-secondary);
-        margin-bottom: 6px;
-        font-weight: 500;
-    }
-
-    .stat-value {
-        font-size: 1.5rem;
-        font-weight: 700;
-        color: var(--text-primary);
-    }
-
-    .section-card {
-        background: var(--card-bg);
-        border: 1px solid var(--border-color);
-        border-radius: 12px;
-        padding: 24px;
-        margin-bottom: 24px;
-    }
-
-    .section-title {
-        font-size: 1.25rem;
-        font-weight: 600;
-        color: var(--text-primary);
-        margin-bottom: 20px;
-        display: flex;
-        align-items: center;
-        gap: 10px;
-    }
-
-    .btn {
-        display: inline-flex;
-        align-items: center;
-        gap: 6px;
-        padding: 8px 16px;
-        border-radius: 6px;
-        font-size: 0.875rem;
-        font-weight: 500;
-        cursor: pointer;
-        border: none;
-        transition: all 0.2s;
-    }
-
-    .btn-secondary { background: #6b7280; color: white; }
-    .btn-secondary:hover { background: #4b5563; }
-
     .log-table {
         width: 100%;
         border-collapse: collapse;
@@ -114,10 +28,6 @@
 
     .log-table tr:hover {
         background: var(--metric-bg);
-    }
-
-    .table-responsive {
-        overflow-x: auto;
     }
 
     .log-entry {
@@ -162,7 +72,7 @@
 
     .model-claude {
         background: rgba(217, 119, 6, 0.2);
-        color: #d97706;
+        color: var(--accent-warning);
     }
 
     .log-score {
@@ -174,17 +84,17 @@
 
     .score-positive {
         background: rgba(16, 185, 129, 0.2);
-        color: #10b981;
+        color: var(--accent-success);
     }
 
     .score-negative {
         background: rgba(239, 68, 68, 0.2);
-        color: #ef4444;
+        color: var(--accent-danger);
     }
 
     .score-neutral {
         background: rgba(107, 114, 128, 0.2);
-        color: #6b7280;
+        color: var(--text-muted);
     }
 
     .log-headlines {
@@ -214,7 +124,7 @@
 
     .log-details {
         display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+        grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr));
         gap: 12px;
     }
 
@@ -236,24 +146,12 @@
         color: var(--text-primary);
     }
 
-    .empty-state {
-        text-align: center;
-        padding: 60px 20px;
-        color: var(--text-secondary);
-    }
-
-    .empty-state i {
-        font-size: 3rem;
-        margin-bottom: 20px;
-        opacity: 0.5;
-    }
-
     [data-theme="dark"] {
-        --card-bg: #1f2937;
-        --border-color: #374151;
-        --text-primary: #f9fafb;
-        --text-secondary: #d1d5db;
-        --metric-bg: #111827;
+        --card-bg: var(--bg-secondary);
+        --border-color: var(--border-color);
+        --text-primary: var(--text-primary);
+        --text-secondary: var(--text-secondary);
+        --metric-bg: var(--bg-primary);
     }
 </style>
 {% endblock %}
@@ -292,8 +190,8 @@
             <div class="stat-value" id="stat-avg-sentiment">0.00</div>
         </div>
         <div class="stat-card">
-            <div class="stat-label">Est. API Cost (24h)</div>
-            <div class="stat-value" id="stat-est-cost">$0.00</div>
+            <div class="stat-label">API cost of these calls</div>
+            <div class="stat-value" id="stat-est-cost">-</div>
         </div>
     </div>
 
@@ -342,32 +240,10 @@ function updateStats(logs) {
     const avgSentiment = logs.reduce((sum, log) => sum + (log.sentiment_score || 0), 0) / logs.length;
     document.getElementById('stat-avg-sentiment').textContent = avgSentiment.toFixed(2);
 
-    // Cost estimate uses a per-model rate table because GPT-3.5's
-    // $0.002/1K is no longer representative (gpt-4o-mini is ~$0.15/1M
-    // in + $0.60/1M out, Claude Haiku ~$0.25/1M in + $1.25/1M out).
-    // Hardcoded blended rate gave wildly wrong dollar figures for any
-    // model other than gpt-3.5-turbo. The blended rate per row is the
-    // average of input + output costs; we don't have token split per
-    // log, so the estimate is necessarily approximate — better than
-    // assuming gpt-3.5 across the board.
-    const COST_PER_1K = {
-        'gpt-3.5-turbo': 0.002,
-        'gpt-4o-mini':   0.000375,   // (0.15 + 0.60) / 2 per 1M -> /1000
-        'gpt-4o':        0.0125,     // (2.50 + 10.00) / 2 per 1M -> /1000
-        'gpt-4-turbo':   0.020,
-        'gpt-4':         0.045,
-        'claude-3-haiku': 0.000750,
-        'claude-3.5-haiku': 0.0020,
-        'claude-3-sonnet': 0.0090,
-        'claude-3.5-sonnet': 0.009,
-        'claude-3-opus':   0.0450,
-    };
-    const estCost = logs.reduce((sum, log) => {
-        const model = (log.model || 'gpt-3.5-turbo').toLowerCase();
-        const rate = COST_PER_1K[model] || 0.002;  // fallback to gpt-3.5
-        return sum + ((log.tokens_used || 0) / 1000) * rate;
-    }, 0);
-    document.getElementById('stat-est-cost').textContent = '$' + estCost.toFixed(4);
+    // Rows written before the cost was recorded have none.
+    const priced = logs.filter(log => log.cost_usd !== null && log.cost_usd !== undefined);
+    const cost = priced.reduce((sum, log) => sum + Number(log.cost_usd), 0);
+    document.getElementById('stat-est-cost').textContent = priced.length ? formatCurrency(cost, 4) : '-';
 }
 
 function renderLogs(logs) {
@@ -384,9 +260,10 @@ function renderLogs(logs) {
         if (score > 0.3) scoreClass = 'score-positive';
         else if (score < -0.3) scoreClass = 'score-negative';
 
-        const headlines = JSON.parse(log.headlines || '[]');
+        const parsed = JSON.parse(log.headlines || '[]');
+        const headlines = Array.isArray(parsed) ? parsed : [];
         const headlinesHtml = headlines.slice(0, 5).map(h =>
-            `<div class="headline-item">${escapeHtml(h)}</div>`
+            `<div class="headline-item">${escHtml(h)}</div>`
         ).join('');
 
         const timestamp = new Date(log.timestamp).toLocaleString();
@@ -402,7 +279,7 @@ function renderLogs(logs) {
                     <div class="log-timestamp">
                         <i class="fas fa-clock"></i> ${timestamp}
                         <span class="model-badge ${modelBadgeClass}">
-                            <i class="fas ${modelIcon}"></i> ${modelName}
+                            <i class="fas ${modelIcon}"></i> ${escHtml(modelName)}
                         </span>
                     </div>
                     <div class="log-score ${scoreClass}">
@@ -419,7 +296,7 @@ function renderLogs(logs) {
                 <div class="log-details">
                     <div class="log-detail">
                         <div class="log-detail-label">Raw Response</div>
-                        <div class="log-detail-value">${log.raw_response || 'N/A'}</div>
+                        <div class="log-detail-value">${escHtml(log.raw_response || 'N/A')}</div>
                     </div>
                     <div class="log-detail">
                         <div class="log-detail-label">Response Time</div>
@@ -458,14 +335,9 @@ function showEmptyState() {
     document.getElementById('stat-total-tokens').textContent = '0';
     document.getElementById('stat-avg-response').textContent = '0.0s';
     document.getElementById('stat-avg-sentiment').textContent = '0.00';
-    document.getElementById('stat-est-cost').textContent = '$0.00';
+    document.getElementById('stat-est-cost').textContent = '-';
 }
 
-function escapeHtml(text) {
-    const div = document.createElement('div');
-    div.textContent = text;
-    return div.innerHTML;
-}
 
 // Load on page load
 loadLogs();

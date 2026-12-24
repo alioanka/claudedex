@@ -5,7 +5,6 @@
 import asyncio
 import aiohttp
 import os
-from datetime import datetime
 
 async def test_apis():
     """Test all API connections"""

@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 
-{% block title %}Logs - DexScreener Trading Bot{% endblock %}
+{% block title %}Logs - ClaudeDex{% endblock %}
 
 {% block content %}
 <div class="page-header">
@@ -17,6 +17,30 @@
             <option value="arbitrage">Arbitrage</option>
             <option value="copy_trading">Copy Trading</option>
             <option value="ai">AI</option>
+            <option value="polymarket">Polymarket</option>
+            <option value="advisor">Advisor</option>
+            <option value="stat_arb">Stat Arb</option>
+            <option value="trend_desk">Trend Desk</option>
+            <option value="capital_guard">Capital Guard</option>
+            <option value="options_vol">Options Vol</option>
+            <option value="sentinel">Sentinel</option>
+            <option value="meta_controller">Meta Controller</option>
+            <option value="orchestrator_ai">Orchestrator Ai</option>
+            <option value="portfolio_allocator">Portfolio Allocator</option>
+            <option value="regime_allocator">Regime Allocator</option>
+            <option value="param_tuner">Param Tuner</option>
+            <option value="execution_quality">Execution Quality</option>
+            <option value="execution_gateway">Execution Gateway</option>
+            <option value="treasury">Treasury</option>
+            <option value="yield_treasury">Yield Treasury</option>
+            <option value="market_data_warehouse">Market Data Warehouse</option>
+            <option value="catalyst_calendar">Catalyst Calendar</option>
+            <option value="basis_desk">Basis Desk</option>
+            <option value="clmm_lp">Clmm Lp</option>
+            <option value="intent_solver">Intent Solver</option>
+            <option value="smart_money">Smart Money</option>
+            <option value="pool_engine">Pool Engine</option>
+            <option value="notifications">Notifications</option>
         </select>
         <select id="logLevelFilter" class="form-control" style="width: auto;">
             <option value="all">All Levels</option>
@@ -50,5 +74,5 @@
 {% endblock %}
 
 {% block extra_js %}
-<script src="/static/js/logs.js"></script>
+<script src="/static/js/logs.js?v={{ asset_version or 'dev' }}"></script>
 {% endblock %}

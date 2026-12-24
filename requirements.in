@@ -1,0 +1,69 @@
+# Direct dependencies. After a change, rebuild the lock file:
+#   uv pip compile --python-version 3.11.9 --python-platform linux \
+#       --generate-hashes requirements.in -o requirements.txt
+# torch is installed separately (Dockerfile): its CPU wheels live on another index.
+
+# runtime
+python-dotenv
+pyyaml
+psutil
+pydantic>=2.5,<3
+loguru
+aiofiles
+
+# http
+aiohttp>=3.13,<4
+aiohttp-cors
+httpx
+requests
+jinja2
+websockets>=14,<16
+
+# storage
+asyncpg>=0.30,<0.32
+redis>=5,<6
+
+# chains and exchanges
+# 4.4.26 is the version the futures order paths have run on in production.
+ccxt==4.4.26
+web3>=7.14,<8
+eth-account
+eth-abi
+eth-utils
+hexbytes
+py-clob-client-v2>=1.2,<2
+solana
+solders
+base58
+
+# data and ML
+numpy>=1.26,<2
+pandas>=2.2,<3
+scipy>=1.13,<1.15
+scikit-learn>=1.5,<1.6
+joblib
+xgboost-cpu>=3.2,<4
+lightgbm>=4.6,<5
+TA-Lib==0.6.7
+
+# advisor
+yfinance
+anthropic
+openai
+borsapy
+soupsieve>=4.0.1  # CVE-2026-126190, -126191, -126193
+tefas-crawler
+tefasfon
+einops
+huggingface-hub
+safetensors
+tqdm
+
+# security
+cryptography
+bcrypt>=4.1,<5
+pyjwt
+pyotp
+
+# reports
+openpyxl

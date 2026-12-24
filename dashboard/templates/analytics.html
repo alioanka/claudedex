@@ -3,7 +3,7 @@
 {% block title %}Advanced Analytics - ClaudeDex{% endblock %}
 
 {% block extra_head %}
-<link rel="stylesheet" href="/static/css/analytics.css">
+<link rel="stylesheet" href="/static/css/analytics.css?v={{ asset_version or 'dev' }}">
 <style>
     .portfolio-summary {
         margin-bottom: 24px;
@@ -11,7 +11,7 @@
 
     .summary-stats {
         display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+        grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
         gap: 20px;
     }
 
@@ -20,27 +20,6 @@
         padding: 16px;
         border-radius: 8px;
         text-align: center;
-    }
-
-    .stat-label {
-        font-size: 0.875rem;
-        color: var(--text-secondary);
-        margin-bottom: 8px;
-        display: block;
-    }
-
-    .stat-value {
-        font-size: 1.5rem;
-        font-weight: 700;
-        color: var(--text-primary);
-    }
-
-    .pnl-positive {
-        color: var(--accent-success) !important;
-    }
-
-    .pnl-negative {
-        color: var(--accent-danger) !important;
     }
 
     .module-tabs {
@@ -68,21 +47,21 @@
     }
 
     .tab-button.active {
-        background: var(--accent-primary);
+        background: var(--solid-primary);
         color: white;
         border-color: var(--accent-primary);
     }
 
     .analytics-grid {
         display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(400px, 1fr));
+        grid-template-columns: repeat(auto-fit, minmax(min(100%, 400px), 1fr));
         gap: 24px;
         margin-bottom: 24px;
     }
 
     .metrics-grid {
         display: grid;
-        grid-template-columns: repeat(3, 1fr);
+        grid-template-columns: repeat(3, minmax(0, 1fr));
         gap: 16px;
     }
 
@@ -93,46 +72,11 @@
         border-radius: 8px;
     }
 
-    .metric-label {
-        font-size: 0.75rem;
-        color: var(--text-secondary);
-        margin-bottom: 4px;
-        display: block;
-    }
-
-    .metric-value {
-        font-size: 1.25rem;
-        font-weight: 600;
-        color: var(--text-primary);
-    }
-
     .charts-grid {
         display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(500px, 1fr));
+        grid-template-columns: repeat(auto-fit, minmax(min(100%, 500px), 1fr));
         gap: 24px;
         margin-bottom: 24px;
-    }
-
-    .chart-card .card-body {
-        height: 300px;
-    }
-
-    .trades-table {
-        width: 100%;
-        border-collapse: collapse;
-    }
-
-    .trades-table th,
-    .trades-table td {
-        padding: 12px;
-        text-align: left;
-        border-bottom: 1px solid var(--border-color);
-    }
-
-    .trades-table th {
-        font-weight: 600;
-        color: var(--text-secondary);
-        font-size: 0.875rem;
     }
 
     .no-data {
@@ -345,7 +289,7 @@
 {% endblock %}
 
 {% block extra_js %}
-<script src="/static/js/analytics.js"></script>
+<script src="/static/js/analytics.js?v={{ asset_version or 'dev' }}"></script>
 <script>
 function refreshAnalytics() {
     if (typeof initializeDashboard === 'function') {

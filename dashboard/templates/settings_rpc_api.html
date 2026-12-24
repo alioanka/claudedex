@@ -5,21 +5,6 @@
 {% block extra_head %}
 <style>
     /* Page-specific styles for RPC/API Settings */
-    .settings-section {
-        background: var(--card-bg);
-        border: 1px solid var(--border-color);
-        border-radius: 12px;
-        padding: 24px;
-        margin-bottom: 24px;
-    }
-    .settings-title {
-        font-size: 1.1rem;
-        font-weight: 600;
-        margin-bottom: 20px;
-        display: flex;
-        align-items: center;
-        gap: 10px;
-    }
     .endpoint-card {
         background: var(--metric-bg);
         border: 1px solid var(--border-color);
@@ -29,30 +14,23 @@
         transition: all 0.2s;
     }
     .endpoint-card:hover {
-        border-color: #3b82f6;
+        border-color: var(--accent-primary);
     }
     .endpoint-card.rate-limited {
-        border-color: #f59e0b;
+        border-color: var(--accent-warning);
         background: rgba(245, 158, 11, 0.1);
     }
     .endpoint-card.unhealthy {
-        border-color: #ef4444;
+        border-color: var(--accent-danger);
         background: rgba(239, 68, 68, 0.1);
     }
     .endpoint-card.disabled {
         opacity: 0.5;
     }
-    .status-badge {
-        display: inline-block;
-        padding: 4px 12px;
-        border-radius: 20px;
-        font-size: 0.75rem;
-        font-weight: 600;
-    }
-    .status-active { background: rgba(16, 185, 129, 0.2); color: #10b981; }
-    .status-rate_limited { background: rgba(245, 158, 11, 0.2); color: #f59e0b; }
-    .status-unhealthy { background: rgba(239, 68, 68, 0.2); color: #ef4444; }
-    .status-disabled { background: rgba(107, 114, 128, 0.2); color: #6b7280; }
+    .status-active { background: rgba(16, 185, 129, 0.2); color: var(--accent-success); }
+    .status-rate_limited { background: rgba(245, 158, 11, 0.2); color: var(--accent-warning); }
+    .status-unhealthy { background: rgba(239, 68, 68, 0.2); color: var(--accent-danger); }
+    .status-disabled { background: rgba(107, 114, 128, 0.2); color: var(--text-muted); }
     .provider-icon {
         width: 40px;
         height: 40px;
@@ -62,13 +40,13 @@
         justify-content: center;
         font-size: 1rem;
     }
-    .provider-icon.ethereum { background: linear-gradient(135deg, #627eea, #3c3c3d); color: white; }
-    .provider-icon.solana { background: linear-gradient(135deg, #9945FF, #14F195); color: white; }
-    .provider-icon.bsc { background: linear-gradient(135deg, #f3ba2f, #c99d2f); color: black; }
-    .provider-icon.polygon { background: linear-gradient(135deg, #8247e5, #6f3dac); color: white; }
-    .provider-icon.arbitrum { background: linear-gradient(135deg, #28a0f0, #1d7db5); color: white; }
-    .provider-icon.base { background: linear-gradient(135deg, #0052ff, #0041cc); color: white; }
-    .provider-icon.api { background: linear-gradient(135deg, #3b82f6, #8b5cf6); color: white; }
+    .provider-icon.ethereum { background: #627eea; color: white; }
+    .provider-icon.solana { background: var(--solid-primary); color: white; }
+    .provider-icon.bsc { background: #f3ba2f; color: black; }
+    .provider-icon.polygon { background: #8247e5; color: white; }
+    .provider-icon.arbitrum { background: #28a0f0; color: white; }
+    .provider-icon.base { background: #0052ff; color: white; }
+    .provider-icon.api { background: var(--solid-primary); color: white; }
     .health-bar {
         height: 6px;
         background: var(--border-color);
@@ -81,32 +59,9 @@
         border-radius: 3px;
         transition: width 0.3s;
     }
-    .health-good { background: #10b981; }
-    .health-warning { background: #f59e0b; }
-    .health-bad { background: #ef4444; }
-    .stats-grid {
-        display: grid;
-        grid-template-columns: repeat(4, 1fr);
-        gap: 16px;
-        margin-bottom: 24px;
-    }
-    .stat-card {
-        background: var(--metric-bg);
-        border: 1px solid var(--border-color);
-        border-radius: 12px;
-        padding: 20px;
-        text-align: center;
-    }
-    .stat-value {
-        font-size: 2rem;
-        font-weight: 700;
-        color: #3b82f6;
-    }
-    .stat-label {
-        font-size: 0.85rem;
-        color: var(--text-secondary);
-        margin-top: 4px;
-    }
+    .health-good { background: var(--solid-success); }
+    .health-warning { background: var(--accent-warning); }
+    .health-bad { background: var(--solid-danger); }
     .provider-section {
         margin-bottom: 32px;
     }
@@ -142,20 +97,6 @@
         display: flex;
         gap: 8px;
     }
-    .endpoint-actions .btn {
-        padding: 6px 12px;
-        font-size: 0.8rem;
-    }
-    .empty-state {
-        text-align: center;
-        padding: 40px;
-        color: var(--text-secondary);
-    }
-    .empty-state i {
-        font-size: 3rem;
-        margin-bottom: 16px;
-        opacity: 0.5;
-    }
     /* Page-specific: usage chart */
     .usage-chart {
         height: 200px;
@@ -173,6 +114,9 @@
             <p class="text-muted mb-0">Manage RPC and API endpoints with intelligent load balancing and health monitoring</p>
         </div>
         <div class="d-flex gap-2">
+            <button class="btn btn-outline-info" onclick="testAllEndpoints()">
+                <i class="fas fa-vials me-2"></i>Test All
+            </button>
             <button class="btn btn-outline-secondary" onclick="runHealthCheck()">
                 <i class="fas fa-heartbeat me-2"></i>Run Health Check
             </button>
@@ -323,6 +267,46 @@
                             </div>
                         </div>
                     </div>
+                </div>
+            </div>
+
+            <!-- Wave-F7: Per-module governor consumption + throttle state -->
+            <div class="settings-section">
+                <div class="settings-title d-flex justify-content-between align-items-center">
+                    <span>
+                        <i class="fas fa-traffic-light text-primary"></i>
+                        Per-Module Consumption &amp; Governor Throttle State
+                    </span>
+                    <button class="btn btn-outline-secondary btn-sm" onclick="loadGovernorStatus()">
+                        <i class="fas fa-sync me-1"></i>Refresh
+                    </button>
+                </div>
+                <p class="text-muted small mb-2">
+                    Each module gets its own adaptive rate per provider (AIMD): a 429 halves that
+                    module's rate; clean traffic recovers it up to the provider ceiling. A module
+                    exceeding its request/credit budget is <span class="badge bg-danger">CLAMPED</span>
+                    to the floor and named in the logs. Execution/quote calls have a reserved share
+                    and are never starved by scans. Rows refresh from each module process every ~30s.
+                </p>
+                <div class="table-responsive">
+                    <table class="table table-sm table-hover align-middle" id="governorTable">
+                        <thead>
+                            <tr>
+                                <th>Module</th>
+                                <th>Provider</th>
+                                <th class="text-end">Req/min</th>
+                                <th class="text-end">Credits/min</th>
+                                <th class="text-end">429-rate</th>
+                                <th class="text-end">Current rps</th>
+                                <th class="text-end">Ceiling rps</th>
+                                <th>State</th>
+                                <th>Updated</th>
+                            </tr>
+                        </thead>
+                        <tbody id="governorRows">
+                            <tr><td colspan="9" class="text-muted text-center">Loading…</td></tr>
+                        </tbody>
+                    </table>
                 </div>
             </div>
         </div>
@@ -653,7 +637,63 @@ let endpoints = [];
 document.addEventListener('DOMContentLoaded', function() {
     loadEndpoints();
     loadUsageStats();
+    loadGovernorStatus();
+    // Keep the governor panel live while the page is open (30s cadence
+    // matches the per-process flush interval).
+    setInterval(loadGovernorStatus, 30000);
 });
+
+// Wave-F7: per-module consumption + governor throttle-state panel.
+async function loadGovernorStatus() {
+    const tbody = document.getElementById('governorRows');
+    if (!tbody) return;
+    try {
+        const response = await fetch('/api/rpc-pool/governor');
+        const data = await response.json();
+        const rows = (data && data.rows) || [];
+        if (!rows.length) {
+            tbody.innerHTML = `
+                <tr><td colspan="9" class="text-muted text-center">
+                    No governor activity yet — rows appear once modules make RPC/API
+                    calls (each module process reports every ~30s; requires migration 151).
+                </td></tr>`;
+            return;
+        }
+        tbody.innerHTML = rows.map(r => {
+            const state = (r.state || 'OK').toUpperCase();
+            const badge = state === 'CLAMPED' ? 'bg-danger'
+                        : state === 'THROTTLED' ? 'bg-warning text-dark'
+                        : 'bg-success';
+            const r429 = Number(r.rate429_pct || 0);
+            const r429Cls = r429 >= 25 ? 'text-danger fw-bold'
+                          : r429 >= 5 ? 'text-warning' : 'text-muted';
+            let updated = '';
+            if (r.updated_at) {
+                const ageS = Math.max(0, (Date.now() - new Date(r.updated_at).getTime()) / 1000);
+                updated = ageS < 90 ? `${Math.round(ageS)}s ago` : `${Math.round(ageS / 60)}m ago`;
+            }
+            return `
+                <tr>
+                    <td><strong>${escHtml(r.module)}</strong></td>
+                    <td>${escHtml(r.provider_type)}</td>
+                    <td class="text-end">${Number(r.requests_per_min || 0).toFixed(0)}</td>
+                    <td class="text-end">${Number(r.credits_per_min || 0).toFixed(0)}</td>
+                    <td class="text-end ${r429Cls}">${r429.toFixed(1)}%</td>
+                    <td class="text-end">${Number(r.current_rps || 0).toFixed(2)}</td>
+                    <td class="text-end text-muted">${r.ceiling_rps != null ? Number(r.ceiling_rps).toFixed(1) : '-'}</td>
+                    <td><span class="badge ${badge}">${escHtml(state)}</span></td>
+                    <td class="text-muted small">${escHtml(updated)}</td>
+                </tr>`;
+        }).join('');
+    } catch (error) {
+        console.error('Failed to load governor status:', error);
+        tbody.innerHTML = `
+            <tr><td colspan="9" class="text-muted text-center">
+                Governor status unavailable (network error) —
+                <a href="#" onclick="loadGovernorStatus(); return false;">retry</a>
+            </td></tr>`;
+    }
+}
 
 async function loadEndpoints() {
     try {
@@ -670,7 +710,7 @@ async function loadEndpoints() {
             document.getElementById('rpcEndpointsList').innerHTML = `
                 <div class="empty-state">
                     <i class="fas fa-exclamation-triangle text-warning"></i>
-                    <p>Error: ${data.error || 'Failed to load endpoints'}</p>
+                    <p>Error: ${escHtml(data.error || 'Failed to load endpoints')}</p>
                     <p class="small text-muted">Please check if the Pool Engine is initialized properly.</p>
                     <button class="btn btn-primary btn-sm mt-2" onclick="loadEndpoints()">
                         <i class="fas fa-sync me-2"></i>Retry
@@ -680,7 +720,7 @@ async function loadEndpoints() {
             document.getElementById('apiEndpointsList').innerHTML = `
                 <div class="empty-state">
                     <i class="fas fa-exclamation-triangle text-warning"></i>
-                    <p>Error: ${data.error || 'Failed to load API endpoints'}</p>
+                    <p>Error: ${escHtml(data.error || 'Failed to load API endpoints')}</p>
                 </div>
             `;
         }
@@ -722,9 +762,9 @@ function renderEndpointList(containerId, endpointList, type) {
         container.innerHTML = `
             <div class="empty-state">
                 <i class="fas fa-${type === 'RPC' ? 'server' : type === 'WebSocket' ? 'plug' : 'key'}"></i>
-                <p>No ${type} endpoints configured</p>
+                <p>No ${escHtml(type)} endpoints configured</p>
                 <button class="btn btn-primary btn-sm mt-2" data-bs-toggle="modal" data-bs-target="#addEndpointModal">
-                    Add ${type} Endpoint
+                    Add ${escHtml(type)} Endpoint
                 </button>
             </div>
         `;
@@ -752,10 +792,10 @@ function renderEndpointList(containerId, endpointList, type) {
                         <div class="provider-icon ${iconClass}">
                             <i class="fas fa-${type === 'API' ? 'key' : 'link'}"></i>
                         </div>
-                        <span>${formatProviderType(providerType)}</span>
+                        <span>${escHtml(formatProviderType(providerType))}</span>
                         <span class="badge bg-secondary">${eps.length}</span>
                     </div>
-                    <button class="btn btn-outline-primary btn-sm" onclick="addEndpointForProvider('${providerType}')">
+                    <button class="btn btn-outline-primary btn-sm" onclick="addEndpointForProvider('${escJs(providerType)}')">
                         <i class="fas fa-plus me-1"></i>Add
                     </button>
                 </div>
@@ -773,30 +813,31 @@ function renderEndpointCard(endpoint) {
     const healthClass = endpoint.health_score >= 80 ? 'health-good' : endpoint.health_score >= 50 ? 'health-warning' : 'health-bad';
 
     return `
-        <div class="${cardClass}">
+        <div class="${escHtml(cardClass)}">
             <div class="d-flex justify-content-between align-items-start">
                 <div class="flex-grow-1">
                     <div class="d-flex align-items-center gap-2 mb-2">
-                        <strong>${endpoint.name}</strong>
-                        <span class="status-badge ${statusClass}">${endpoint.status}</span>
+                        <strong>${escHtml(endpoint.name)}</strong>
+                        <span class="status-badge ${escHtml(statusClass)}">${escHtml(endpoint.status)}</span>
                         ${endpoint.is_enabled ? '' : '<span class="badge bg-secondary">Disabled</span>'}
+                        ${(endpoint.priority || 0) > 150 ? '<span class="badge bg-warning text-dark" title="Fallback tier: priority > 150 (free/public endpoint, lower quality)"><i class="fas fa-layer-group me-1"></i>fallback</span>' : ''}
                     </div>
-                    <div class="endpoint-url" title="${endpoint.url}">${maskUrl(endpoint.url)}</div>
+                    <div class="endpoint-url" title="${escHtml(endpoint.url)}">${escHtml(maskUrl(endpoint.url))}</div>
                     <div class="d-flex gap-4 mt-2 small text-muted">
-                        <span><i class="fas fa-sort-numeric-up me-1"></i>Priority: ${endpoint.priority}</span>
-                        <span><i class="fas fa-check-circle text-success me-1"></i>${endpoint.success_count || 0}</span>
-                        <span><i class="fas fa-times-circle text-danger me-1"></i>${endpoint.failure_count || 0}</span>
+                        <span><i class="fas fa-sort-numeric-up me-1"></i>Priority: ${escHtml(endpoint.priority)}</span>
+                        <span><i class="fas fa-check-circle text-success me-1"></i>${escHtml(endpoint.success_count || 0)}</span>
+                        <span><i class="fas fa-times-circle text-danger me-1"></i>${escHtml(endpoint.failure_count || 0)}</span>
                         ${endpoint.avg_latency_ms ? `<span><i class="fas fa-clock me-1"></i>${endpoint.avg_latency_ms.toFixed(0)}ms</span>` : ''}
                     </div>
                     <div class="health-bar">
-                        <div class="health-bar-fill ${healthClass}" style="width: ${endpoint.health_score || 100}%"></div>
+                        <div class="health-bar-fill ${healthClass}" style="width: ${escHtml(endpoint.health_score || 100)}%"></div>
                     </div>
                 </div>
                 <div class="endpoint-actions">
-                    <button class="btn btn-outline-secondary btn-sm" onclick="editEndpoint(${endpoint.id})" title="Edit">
+                    <button class="btn btn-outline-secondary btn-sm" onclick="editEndpoint(${escJs(endpoint.id)})" title="Edit">
                         <i class="fas fa-edit"></i>
                     </button>
-                    <button class="btn btn-outline-primary btn-sm" onclick="testEndpoint(${endpoint.id})" title="Test">
+                    <button class="btn btn-outline-primary btn-sm" onclick="testEndpoint(${escJs(endpoint.id)})" title="Test">
                         <i class="fas fa-vial"></i>
                     </button>
                 </div>
@@ -845,10 +886,10 @@ async function loadUsageStats() {
             if (perProvider.length > 0) {
                 const html = perProvider.map(p => `
                     <div class="d-flex justify-content-between align-items-center mb-2 p-2 rounded" style="background: var(--metric-bg);">
-                        <span>${formatProviderType(p.provider_type)}</span>
+                        <span>${escHtml(formatProviderType(p.provider_type))}</span>
                         <div>
-                            <span class="badge bg-primary me-2">${p.requests} requests</span>
-                            <span class="badge bg-success me-2">${p.successful || 0} OK</span>
+                            <span class="badge bg-primary me-2">${escHtml(p.requests)} requests</span>
+                            <span class="badge bg-success me-2">${escHtml(p.successful || 0)} OK</span>
                             <span class="text-muted small">${p.avg_latency ? Math.round(p.avg_latency) + 'ms' : '-'}</span>
                         </div>
                     </div>
@@ -895,9 +936,11 @@ function formatProviderType(type) {
 }
 
 function maskUrl(url) {
-    // Mask sensitive parts of URL
-    return url.replace(/api[-_]?key=([^&]+)/i, 'api-key=***')
-              .replace(/\/v\d\/([a-f0-9]{20,})/i, '/v2/***');
+    // Mask sensitive parts of URL but keep the first 6 chars of the key so
+    // the operator can tell WHICH key a row uses (multi-key rotation rows
+    // are otherwise indistinguishable, e.g. 5 Helius endpoints).
+    return url.replace(/(api[-_]?key=)([^&]{6})[^&]*/i, '$1$2…')
+              .replace(/(\/v\d\/)([A-Za-z0-9_-]{6})[A-Za-z0-9_-]{10,}/, '$1$2…');
 }
 
 async function addEndpoint() {
@@ -987,7 +1030,7 @@ async function saveEndpoint() {
 async function deleteEndpoint() {
     const id = document.getElementById('editEndpointId').value;
 
-    if (!confirm('Are you sure you want to delete this endpoint?')) {
+    if (!(await uiConfirm('Are you sure you want to delete this endpoint?'))) {
         return;
     }
 
@@ -1111,6 +1154,82 @@ async function runHealthCheck() {
     }
 }
 
+async function testAllEndpoints() {
+    // FEATURE 5: ping every endpoint and report connectivity + latency.
+    const btn = document.querySelector('button[onclick="testAllEndpoints()"]');
+    if (btn) {
+        btn.innerHTML = '<i class="fas fa-spinner fa-spin me-2"></i>Testing all...';
+        btn.disabled = true;
+    }
+    showToast('Testing all endpoints (this may take a moment)...', 'info');
+    try {
+        const response = await fetch('/api/rpc-pool/test-all', {
+            method: 'POST',
+            headers: withCsrfHeaders('POST')
+        });
+        const result = await response.json();
+        if (result.success) {
+            const s = result.summary || {};
+            showToast(`Test All: ${s.passed||0} passed, ${s.failed||0} failed, ${s.rate_limited||0} rate-limited (of ${s.total||0})`,
+                      (s.failed||0) > 0 ? 'warning' : 'success');
+            showTestAllResults(result);
+            loadEndpoints();
+        } else {
+            showToast(result.error || 'Test All failed', 'error');
+        }
+    } catch (error) {
+        console.error('Test All failed:', error);
+        showToast(`Test All failed: ${error.message}`, 'error');
+    } finally {
+        if (btn) {
+            btn.innerHTML = '<i class="fas fa-vials me-2"></i>Test All';
+            btn.disabled = false;
+        }
+    }
+}
+
+function showTestAllResults(result) {
+    const s = result.summary || {};
+    const rows = (result.results || []).map(r => {
+        const stateBadge = r.success
+            ? '<span class="status-badge status-active">PASS</span>'
+            : (r.rate_limited
+                ? '<span class="status-badge status-rate_limited">RATE LIMITED</span>'
+                : '<span class="status-badge status-unhealthy">FAIL</span>');
+        const lat = r.success ? `${r.latency_ms} ms` : '-';
+        const err = r.error ? `<span class="text-muted small">${escHtml((r.error+'').slice(0,60))}</span>` : '';
+        return `<tr>
+            <td>${escHtml(r.provider_type || '')}</td>
+            <td>${escHtml(r.name || '')}</td>
+            <td>${stateBadge}</td>
+            <td>${escHtml(lat)}</td>
+            <td>${err}</td>
+        </tr>`;
+    }).join('');
+    const modalHtml = `
+    <div class="modal fade" id="testAllModal" tabindex="-1">
+      <div class="modal-dialog modal-lg modal-dialog-scrollable">
+        <div class="modal-content">
+          <div class="modal-header">
+            <h5 class="modal-title"><i class="fas fa-vials me-2"></i>Test All Results
+              &mdash; ${escHtml(s.passed||0)}/${escHtml(s.total||0)} passed, ${escHtml(s.rate_limited||0)} rate-limited</h5>
+            <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+          </div>
+          <div class="modal-body">
+            <table class="table table-sm">
+              <thead><tr><th>Provider</th><th>Name</th><th>State</th><th>Latency</th><th>Detail</th></tr></thead>
+              <tbody>${rows}</tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>`;
+    const existing = document.getElementById('testAllModal');
+    if (existing) existing.remove();
+    document.body.insertAdjacentHTML('beforeend', modalHtml);
+    new bootstrap.Modal(document.getElementById('testAllModal')).show();
+}
+
 function showHealthCheckResults(results) {
     // Create a summary alert
     const alertDiv = document.createElement('div');
@@ -1120,10 +1239,10 @@ function showHealthCheckResults(results) {
         <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
         <h5 class="alert-heading"><i class="fas fa-heartbeat me-2"></i>Health Check Complete</h5>
         <hr>
-        <p class="mb-1"><i class="fas fa-check-circle text-success me-2"></i><strong>${results.healthy || 0}</strong> Healthy</p>
-        <p class="mb-1"><i class="fas fa-exclamation-triangle text-warning me-2"></i><strong>${results.rate_limited || 0}</strong> Rate Limited</p>
-        <p class="mb-1"><i class="fas fa-times-circle text-danger me-2"></i><strong>${results.unhealthy || 0}</strong> Unhealthy</p>
-        <p class="mb-0"><i class="fas fa-sync text-info me-2"></i><strong>${results.recovered || 0}</strong> Recovered</p>
+        <p class="mb-1"><i class="fas fa-check-circle text-success me-2"></i><strong>${escHtml(results.healthy || 0)}</strong> Healthy</p>
+        <p class="mb-1"><i class="fas fa-exclamation-triangle text-warning me-2"></i><strong>${escHtml(results.rate_limited || 0)}</strong> Rate Limited</p>
+        <p class="mb-1"><i class="fas fa-times-circle text-danger me-2"></i><strong>${escHtml(results.unhealthy || 0)}</strong> Unhealthy</p>
+        <p class="mb-0"><i class="fas fa-sync text-info me-2"></i><strong>${escHtml(results.recovered || 0)}</strong> Recovered</p>
     `;
     document.body.appendChild(alertDiv);
 
@@ -1134,55 +1253,5 @@ function showHealthCheckResults(results) {
     }, 10000);
 }
 
-function showToast(message, type = 'info') {
-    // Create toast container if it doesn't exist
-    let container = document.getElementById('toast-container');
-    if (!container) {
-        container = document.createElement('div');
-        container.id = 'toast-container';
-        container.style.cssText = 'position: fixed; bottom: 20px; right: 20px; z-index: 9999; display: flex; flex-direction: column; gap: 10px;';
-        document.body.appendChild(container);
-    }
-
-    // Create toast element
-    const toast = document.createElement('div');
-    const bgColor = type === 'success' ? '#10b981' : type === 'error' ? '#ef4444' : type === 'warning' ? '#f59e0b' : '#3b82f6';
-    const icon = type === 'success' ? 'check-circle' : type === 'error' ? 'times-circle' : type === 'warning' ? 'exclamation-triangle' : 'info-circle';
-
-    toast.style.cssText = `
-        background: ${bgColor};
-        color: white;
-        padding: 12px 20px;
-        border-radius: 8px;
-        box-shadow: 0 4px 12px rgba(0,0,0,0.3);
-        display: flex;
-        align-items: center;
-        gap: 10px;
-        max-width: 400px;
-        animation: slideIn 0.3s ease;
-    `;
-    toast.innerHTML = `<i class="fas fa-${icon}"></i><span>${message}</span>`;
-    container.appendChild(toast);
-
-    // Add animation keyframes if not present
-    if (!document.getElementById('toast-animations')) {
-        const style = document.createElement('style');
-        style.id = 'toast-animations';
-        style.textContent = `
-            @keyframes slideIn { from { transform: translateX(100%); opacity: 0; } to { transform: translateX(0); opacity: 1; } }
-            @keyframes slideOut { from { transform: translateX(0); opacity: 1; } to { transform: translateX(100%); opacity: 0; } }
-        `;
-        document.head.appendChild(style);
-    }
-
-    // Auto-dismiss after 4 seconds
-    setTimeout(() => {
-        toast.style.animation = 'slideOut 0.3s ease';
-        setTimeout(() => toast.remove(), 300);
-    }, 4000);
-
-    // Also log to console
-    console.log(`[${type.toUpperCase()}] ${message}`);
-}
 </script>
 {% endblock %}

@@ -8,9 +8,6 @@ from __future__ import annotations
 from typing import Dict, Any, Optional, List, ClassVar, Set
 import os
 import logging
-from datetime import datetime
-from pydantic import BaseModel, Field
-from enum import Enum
 
 logger = logging.getLogger(__name__)
 
@@ -45,12 +42,6 @@ CONFIG_KEY_MAPPING = {
     'jupiter_tokens': ('solana_jupiter', 'string'),  # Comma-separated token list
     'jupiter_position_size': ('solana_jupiter', 'float'),  # Position size for Jupiter trades (0 = use default)
 
-    # Drift settings
-    'drift_enabled': ('solana_drift', 'bool'),
-    'drift_leverage': ('solana_drift', 'int'),
-    'drift_markets': ('solana_drift', 'string'),
-    'drift_margin': ('solana_drift', 'string'),
-
     # Pump.fun settings
     'pumpfun_enabled': ('solana_pumpfun', 'bool'),
     'pumpfun_buy_amount': ('solana_pumpfun', 'float'),
@@ -64,6 +55,7 @@ CONFIG_KEY_MAPPING = {
     'pumpfun_stop_loss': ('solana_pumpfun', 'float'),
     'pumpfun_take_profit': ('solana_pumpfun', 'float'),
     'pumpfun_max_positions': ('solana_pumpfun', 'int'),  # Separate position limit for pump.fun
+    'pumpfun_live_enabled': ('solana_pumpfun', 'bool'),  # Per-strategy LIVE-broadcast kill knob (DRY_RUN unaffected)
     'pumpfun_trailing_enabled': ('solana_pumpfun', 'bool'),  # Enable/disable trailing stops
     'pumpfun_tier0_sl': ('solana_pumpfun', 'float'),  # Tier 0 stop loss % (default -12)
     'pumpfun_partial_exit_pct': ('solana_pumpfun', 'float'),  # % to exit per tier (default 20)
@@ -85,6 +77,35 @@ CONFIG_KEY_MAPPING = {
     # vanilla JupiterHelper.execute_swap path.
     'solana_jito_bundle_enabled': ('solana_jupiter', 'bool'),
     'solana_jito_tip_lamports': ('solana_jupiter', 'int'),
+
+    # Wave-16: Jupiter partial-take + trail remainder (mig 050)
+    'jupiter_partial_take_enabled':        ('solana_jupiter', 'bool'),
+    'jupiter_partial_take_pct':            ('solana_jupiter', 'float'),
+    'jupiter_trail_after_partial_enabled': ('solana_jupiter', 'bool'),
+    'jupiter_trail_after_partial_pct':     ('solana_jupiter', 'float'),
+
+    # Engine tuning (mig 157)
+    'solana_monitor_interval_s':      ('solana_general', 'float'),
+    'solana_paper_priority_fee_lamports': ('solana_general', 'int'),
+    'solana_paper_failed_tx_rate':    ('solana_general', 'float'),
+    'solana_paper_latency_s':         ('solana_general', 'float'),
+    'solana_price_soft_jump_ratio':   ('solana_general', 'float'),
+    'solana_price_hard_jump_ratio':   ('solana_general', 'float'),
+    'solana_price_jump_confirmations': ('solana_general', 'int'),
+    'solana_price_hard_jump_confirmations': ('solana_general', 'int'),
+    'solana_price_lastgood_ttl_s':    ('solana_general', 'int'),
+    'solana_price_pending_window_s':  ('solana_general', 'int'),
+    'solana_price_quorum_required':   ('solana_general', 'bool'),
+    'pumpfun_max_hold_seconds':       ('solana_pumpfun', 'int'),
+    'pumpfun_stale_timeout':          ('solana_pumpfun', 'int'),
+    'jupiter_live_enabled':           ('solana_jupiter', 'bool'),
+    'jupiter_min_momentum_pct':       ('solana_jupiter', 'float'),
+    'jupiter_max_round_trip_pct':     ('solana_jupiter', 'float'),
+    'pumpfun_max_round_trip_pct':     ('solana_pumpfun', 'float'),
+
+    # Wave-16: kill-switch thresholds surfaced in DB (mig 050)
+    'solana_max_drawdown_pct':       ('solana_general', 'float'),
+    'solana_max_consecutive_losses': ('solana_general', 'int'),
 }
 
 
@@ -110,7 +131,6 @@ class SolanaConfigManager:
         'HELIUS_API_KEY',
         'JUPITER_API_KEY',
         'JUPITER_API_URL',
-        'DRIFT_API_KEY',
         'JITO_TIP_ACCOUNT',
         'JITO_BLOCK_ENGINE_URL',
         'DRY_RUN',
@@ -144,12 +164,6 @@ class SolanaConfigManager:
         'jupiter_position_size': 0.0,  # 0 = use default position_size
         'jupiter_max_positions': 0,  # 0 = use general max_positions
 
-        # Drift
-        'drift_enabled': False,
-        'drift_leverage': 5,
-        'drift_markets': 'SOL-PERP,BTC-PERP,ETH-PERP',
-        'drift_margin': 'cross',
-
         # Pump.fun - IMPROVED trailing stop system for capturing 10x-100x gains
         'pumpfun_enabled': False,
         'pumpfun_buy_amount': 0.05,  # Reduced to 0.05 SOL per trade (limit scam losses)
@@ -163,6 +177,7 @@ class SolanaConfigManager:
         'pumpfun_stop_loss': 25.0,  # Fixed SL when trailing disabled (wider for volatility)
         'pumpfun_take_profit': 50.0,  # Fixed TP when trailing disabled (take profits earlier)
         'pumpfun_max_positions': 2,  # Reduced to 2 to limit exposure
+        'pumpfun_live_enabled': False,
         'pumpfun_trailing_enabled': True,  # Enable trailing stops (recommended)
         'pumpfun_tier0_sl': 20.0,  # Tier 0 stop loss % (wider for pump.fun volatility)
         'pumpfun_partial_exit_pct': 20.0,  # Exit 20% per tier to let winners run
@@ -182,6 +197,33 @@ class SolanaConfigManager:
         # for everything else and avoids Jito's global rate-limit window.
         'solana_jito_bundle_enabled': False,
         'solana_jito_tip_lamports': 50_000,  # arbitrage uses 10k default; 50k is the documented competitive floor
+
+        # Wave-16 (mig 050): Jupiter partial-take + trail remainder.
+        # Off by default; flip on once LIVE confirms fill quality.
+        # When enabled, _check_exit_conditions sells jupiter_partial_take_pct
+        # of the position at the TP level and holds the remainder with a
+        # trailing stop at jupiter_trail_after_partial_pct below the peak.
+        'jupiter_partial_take_enabled':        False,
+        'jupiter_partial_take_pct':            50.0,   # % of position to exit at TP
+        'jupiter_trail_after_partial_enabled': False,
+        'jupiter_trail_after_partial_pct':     3.0,    # trail % below peak for remainder
+
+        'solana_monitor_interval_s': 5.0,
+        'solana_paper_priority_fee_lamports': 200_000,
+        'solana_paper_failed_tx_rate': 0.15,
+        'solana_paper_latency_s': 2.0,
+        # Real-money entries stay off per strategy until paper results net of
+        # all costs are positive. Exits never depend on these.
+        'jupiter_live_enabled': False,
+        'jupiter_min_momentum_pct': 1.0,
+        'jupiter_max_round_trip_pct': 1.5,
+        'pumpfun_max_round_trip_pct': 10.0,
+
+        # Wave-16 (mig 050): kill-switch thresholds surfaced in DB.
+        # Engine reads these in _check_daily_loss_limit (drawdown) and
+        # _open_position (consecutive losses). Conservative defaults.
+        'solana_max_drawdown_pct':       15.0,  # daily drawdown % of starting capital
+        'solana_max_consecutive_losses': 8,     # consecutive losses before pause
     }
 
     def __init__(self, db_pool=None):
@@ -246,39 +288,38 @@ class SolanaConfigManager:
                     ORDER BY config_type, key
                 """)
 
-                # Start with defaults
-                self._config_cache = self.DEFAULTS.copy()
-                self._db_loaded_keys = set()  # Reset loaded keys tracking
-
-                # Override with database values
+                # Several solana_* types hold the same key (max_positions is in
+                # three). The type the dashboard writes to must win, whatever
+                # its place in the alphabet.
+                cache, loaded, owned = self.DEFAULTS.copy(), set(), set()
                 for row in rows:
-                    key = row['key']
-                    value = row['value']
-                    value_type = row['value_type']
-
-                    # Convert value based on type
+                    key, value, value_type = row['key'], row['value'], row['value_type']
+                    is_owner = CONFIG_KEY_MAPPING.get(key, (None,))[0] == row['config_type']
+                    if key in owned and not is_owner:
+                        continue
                     try:
                         if value_type == 'int':
-                            self._config_cache[key] = int(value)
+                            cache[key] = int(value)
                         elif value_type == 'float':
-                            self._config_cache[key] = float(value)
+                            cache[key] = float(value)
                         elif value_type == 'bool':
-                            self._config_cache[key] = value.lower() in ('true', '1', 'yes')
+                            cache[key] = value.lower() in ('true', '1', 'yes')
                         else:
-                            self._config_cache[key] = value
-                        # Track that this key was explicitly loaded from DB
-                        self._db_loaded_keys.add(key)
-                    except (ValueError, TypeError) as e:
+                            cache[key] = value
+                    except (ValueError, TypeError, AttributeError) as e:
                         logger.warning(f"Error parsing config {key}: {e}")
-
-                self._cache_loaded = True
-                logger.debug(f"Loaded {len(rows)} Solana config values from database: {self._db_loaded_keys}")
+                        continue
+                    loaded.add(key)
+                    if is_owner:
+                        owned.add(key)
+                self._config_cache, self._db_loaded_keys, self._cache_loaded = cache, loaded, True
 
         except Exception as e:
             logger.error(f"Database error loading Solana config: {e}")
-            self._config_cache = self.DEFAULTS.copy()
-            self._db_loaded_keys = set()
-            self._cache_loaded = True
+            if not self._cache_loaded:  # a failed reload keeps the last good values
+                self._config_cache = self.DEFAULTS.copy()
+                self._db_loaded_keys = set()
+                self._cache_loaded = True
 
     async def reload(self) -> None:
         """Reload configuration from database"""
@@ -419,22 +460,6 @@ class SolanaConfigManager:
         return max_pos
 
     @property
-    def drift_enabled(self) -> bool:
-        """Check if Drift strategy is enabled"""
-        return self.get('drift_enabled', False)
-
-    @property
-    def drift_leverage(self) -> int:
-        """Get Drift default leverage"""
-        return self.get('drift_leverage', 5)
-
-    @property
-    def drift_markets(self) -> List[str]:
-        """Get Drift markets list"""
-        markets_str = self.get('drift_markets', 'SOL-PERP,BTC-PERP,ETH-PERP')
-        return [m.strip() for m in markets_str.split(',') if m.strip()]
-
-    @property
     def pumpfun_enabled(self) -> bool:
         """Check if Pump.fun strategy is enabled"""
         return self.get('pumpfun_enabled', False)
@@ -529,6 +554,40 @@ class SolanaConfigManager:
         """Tip lamports attached to each Jito bundle (min enforced by JitoClient = 1000)."""
         return int(self.get('solana_jito_tip_lamports', 50_000))
 
+    # ---- Wave-16: Jupiter partial-take + trail remainder properties ----------
+
+    @property
+    def jupiter_partial_take_enabled(self) -> bool:
+        """Wave-16: sell partial at TP then trail remainder (off by default)."""
+        return bool(self.get('jupiter_partial_take_enabled', False))
+
+    @property
+    def jupiter_partial_take_pct(self) -> float:
+        """Wave-16: percentage of Jupiter position to exit at TP (default 50%)."""
+        return float(self.get('jupiter_partial_take_pct', 50.0))
+
+    @property
+    def jupiter_trail_after_partial_enabled(self) -> bool:
+        """Wave-16: trail remaining Jupiter position after partial TP exit."""
+        return bool(self.get('jupiter_trail_after_partial_enabled', False))
+
+    @property
+    def jupiter_trail_after_partial_pct(self) -> float:
+        """Wave-16: trail stop pct below peak after Jupiter partial TP exit (default 3%)."""
+        return float(self.get('jupiter_trail_after_partial_pct', 3.0))
+
+    # ---- Wave-16: kill-switch thresholds ------------------------------------
+
+    @property
+    def solana_max_drawdown_pct(self) -> float:
+        """Wave-16: daily drawdown % of starting capital that triggers pause."""
+        return float(self.get('solana_max_drawdown_pct', 15.0))
+
+    @property
+    def solana_max_consecutive_losses(self) -> int:
+        """Wave-16: consecutive losses before the strategy pauses new entries."""
+        return int(self.get('solana_max_consecutive_losses', 8))
+
     @property
     def priority_fee_lamports(self) -> int:
         """Get priority fee in lamports"""
@@ -563,8 +622,6 @@ class SolanaConfigManager:
         strategies = []
         if self.jupiter_enabled:
             strategies.append('jupiter')
-        if self.drift_enabled:
-            strategies.append('drift')
         if self.pumpfun_enabled:
             strategies.append('pumpfun')
         return strategies

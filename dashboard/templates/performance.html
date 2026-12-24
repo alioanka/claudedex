@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 
-{% block title %}Performance Analytics - DexScreener Trading Bot{% endblock %}
+{% block title %}Performance Analytics - ClaudeDex{% endblock %}
 
 {% block content %}
 <div class="page-header">
@@ -25,9 +25,7 @@
         <i class="fas fa-dollar-sign stat-icon"></i>
         <div class="stat-label">Total Profit</div>
         <div class="stat-value" id="totalProfit">$0.00</div>
-        <div class="stat-change positive" id="profitChange">
-            <i class="fas fa-arrow-up"></i> 0%
-        </div>
+        <div class="stat-change">All time</div>
     </div>
     
     <div class="stat-card">
@@ -56,7 +54,7 @@
 <div class="grid grid-2">
     <div class="card">
         <div class="card-header">
-            <h3 class="card-title">Equity Curve</h3>
+            <h3 class="card-title">Equity Curve <small class="all-modules"></small></h3>
         </div>
         <div class="card-body">
             <canvas id="equityCurveChart" height="300"></canvas>
@@ -65,7 +63,7 @@
     
     <div class="card">
         <div class="card-header">
-            <h3 class="card-title">Cumulative P&L</h3>
+            <h3 class="card-title">Cumulative P&L <small class="all-modules"></small></h3>
         </div>
         <div class="card-body">
             <canvas id="cumulativePnlChart" height="300"></canvas>
@@ -117,10 +115,6 @@
                     <span class="metric-label">Worst Trade</span>
                     <span class="metric-value text-danger" id="worstTrade">$0.00</span>
                 </div>
-                <div class="metric-row">
-                    <span class="metric-label">Avg Duration</span>
-                    <span class="metric-value" id="avgDuration">0h</span>
-                </div>
             </div>
             <div>
                 <div class="metric-row">
@@ -144,7 +138,7 @@
 <div class="grid grid-3">
     <div class="card">
         <div class="card-header">
-            <h3 class="card-title">Strategy Performance</h3>
+            <h3 class="card-title">P&L by Module <small class="all-modules"></small></h3>
         </div>
         <div class="card-body">
             <canvas id="strategyChart" height="250"></canvas>
@@ -153,7 +147,7 @@
     
     <div class="card">
         <div class="card-header">
-            <h3 class="card-title">Win/Loss Distribution</h3>
+            <h3 class="card-title">Win/Loss Distribution <small class="all-modules"></small></h3>
         </div>
         <div class="card-body">
             <canvas id="winLossChart" height="250"></canvas>
@@ -162,7 +156,7 @@
     
     <div class="card">
         <div class="card-header">
-            <h3 class="card-title">Monthly Performance</h3>
+            <h3 class="card-title">Monthly Performance <small class="all-modules"></small></h3>
         </div>
         <div class="card-body">
             <canvas id="monthlyChart" height="250"></canvas>
@@ -209,14 +203,6 @@
                     <span class="metric-label">Max Drawdown</span>
                     <span class="metric-value text-danger" id="maxDrawdownDetail">0%</span>
                 </div>
-                <div class="metric-row">
-                    <span class="metric-label">Avg Drawdown</span>
-                    <span class="metric-value" id="avgDrawdown">0%</span>
-                </div>
-                <div class="metric-row">
-                    <span class="metric-label">Recovery Time</span>
-                    <span class="metric-value" id="recoveryTime">0 days</span>
-                </div>
             </div>
         </div>
     </div>
@@ -224,5 +210,5 @@
 {% endblock %}
 
 {% block extra_js %}
-<script src="/static/js/performance.js"></script>
+<script src="/static/js/performance.js?v={{ asset_version or 'dev' }}"></script>
 {% endblock %}

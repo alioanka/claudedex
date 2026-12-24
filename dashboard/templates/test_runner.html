@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 
-{% block title %}Test Runner - DexScreener Trading Bot{% endblock %}
+{% block title %}Test Runner - ClaudeDex{% endblock %}
 
 {#
   Single-screen verification page for the session-18 fixes.
@@ -13,11 +13,11 @@
 {% block extra_css %}
 <style>
   .tr-page {
-    color: var(--text-primary, #f1f5f9);
+    color: var(--text-primary, var(--text-primary));
   }
   .tr-section {
-    background: var(--bg-secondary, #1e293b);
-    border: 1px solid var(--border-color, #334155);
+    background: var(--bg-secondary, var(--bg-secondary));
+    border: 1px solid var(--border-color, var(--border-color));
     border-radius: 10px;
     padding: 16px 18px;
     margin-bottom: 18px;
@@ -25,22 +25,22 @@
   .tr-section h2 {
     font-size: 1.1rem;
     margin: 0 0 6px 0;
-    color: var(--text-primary, #f1f5f9);
+    color: var(--text-primary, var(--text-primary));
     pointer-events: auto;
   }
   .tr-section .tr-sub {
-    color: var(--text-secondary, #94a3b8);
+    color: var(--text-secondary, var(--text-secondary));
     font-size: 0.85rem;
     margin-bottom: 14px;
   }
   .tr-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
     gap: 14px;
   }
   .tr-card {
-    background: var(--bg-tertiary, #0f172a);
-    border: 1px solid var(--border-color, #334155);
+    background: var(--bg-tertiary, var(--bg-primary));
+    border: 1px solid var(--border-color, var(--border-color));
     border-radius: 8px;
     padding: 12px 14px;
   }
@@ -51,7 +51,7 @@
   }
   .tr-expected {
     font-size: 0.8rem;
-    color: var(--text-secondary, #94a3b8);
+    color: var(--text-secondary, var(--text-secondary));
     margin-top: 8px;
     font-style: italic;
   }
@@ -64,10 +64,10 @@
     margin-left: 6px;
     vertical-align: middle;
   }
-  .chip-pass    { background: #10b981; color: #fff; }
-  .chip-fail    { background: #ef4444; color: #fff; }
-  .chip-pending { background: #64748b; color: #fff; }
-  .chip-warn    { background: #f59e0b; color: #fff; }
+  .chip-pass    { background: var(--solid-success); color: var(--text-primary); }
+  .chip-fail    { background: var(--solid-danger); color: var(--text-primary); }
+  .chip-pending { background: var(--bg-hover); color: var(--text-primary); }
+  .chip-warn    { background: var(--accent-warning); color: var(--text-primary); }
 
   /* Tag pills — small badges next to each test title so the operator
      can spot must-run / new / p0 / flaky / expected-empty entries at
@@ -89,21 +89,21 @@
     letter-spacing: 0.02em;
     line-height: 1.3;
     text-transform: uppercase;
-    color: #fff;
+    color: var(--text-primary);
     white-space: nowrap;
   }
-  .tag-must            { background: #dc2626; }              /* red    */
-  .tag-new             { background: #16a34a; }              /* green  */
+  .tag-must            { background: var(--solid-danger); }              /* red    */
+  .tag-new             { background: var(--solid-success); }              /* green  */
   .tag-p0              { background: #ea580c; }              /* orange */
   .tag-flaky           { background: #eab308; color: #1f2937; } /* yellow */
-  .tag-expected-empty  { background: #64748b; }              /* grey   */
+  .tag-expected-empty  { background: var(--bg-hover); }              /* grey   */
 
   .tr-output {
     background: #0a0f1c;
-    color: #cbd5e1;
+    color: var(--text-secondary);
     padding: 10px;
     border-radius: 6px;
-    border: 1px solid #1e293b;
+    border: 1px solid var(--bg-secondary);
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     font-size: 0.78rem;
     white-space: pre-wrap;
@@ -130,8 +130,8 @@
     position: sticky;
     top: 0;
     z-index: 50;
-    background: var(--bg-primary, #0f172a);
-    border-bottom: 1px solid var(--border-color, #334155);
+    background: var(--bg-primary, var(--bg-primary));
+    border-bottom: 1px solid var(--border-color, var(--border-color));
     padding: 10px 12px 12px 12px;
     margin: -8px -8px 14px -8px;
     box-shadow: 0 4px 10px -6px rgba(0,0,0,0.5);
@@ -139,15 +139,15 @@
   .tr-toolbar input[type="search"] {
     width: 100%;
     background: var(--bg-tertiary, #0a0f1c);
-    color: var(--text-primary, #f1f5f9);
-    border: 1px solid var(--border-color, #334155);
+    color: var(--text-primary, var(--text-primary));
+    border: 1px solid var(--border-color, var(--border-color));
     border-radius: 8px;
     padding: 8px 12px;
     font-size: 0.95rem;
     outline: none;
   }
   .tr-toolbar input[type="search"]:focus {
-    border-color: #3b82f6;
+    border-color: var(--accent-primary);
     box-shadow: 0 0 0 2px rgba(59,130,246,0.25);
   }
   .tr-filter-row {
@@ -167,22 +167,22 @@
     font-weight: 600;
     cursor: pointer;
     user-select: none;
-    border: 1px solid var(--border-color, #334155);
-    background: var(--bg-secondary, #1e293b);
-    color: var(--text-secondary, #94a3b8);
+    border: 1px solid var(--border-color, var(--border-color));
+    background: var(--bg-secondary, var(--bg-secondary));
+    color: var(--text-secondary, var(--text-secondary));
     transition: background 120ms, color 120ms, border-color 120ms;
   }
-  .tr-filter-chip:hover { color: var(--text-primary, #f1f5f9); }
+  .tr-filter-chip:hover { color: var(--text-primary, var(--text-primary)); }
   .tr-filter-chip.active {
-    background: #3b82f6;
-    color: #fff;
-    border-color: #3b82f6;
+    background: var(--solid-primary);
+    color: var(--text-primary);
+    border-color: var(--accent-primary);
   }
-  .tr-filter-chip[data-filter="must"].active     { background:#dc2626;border-color:#dc2626; }
-  .tr-filter-chip[data-filter="new"].active      { background:#16a34a;border-color:#16a34a; }
+  .tr-filter-chip[data-filter="must"].active     { background:var(--solid-danger);border-color:var(--accent-danger); }
+  .tr-filter-chip[data-filter="new"].active      { background:var(--solid-success);border-color:var(--accent-success); }
   .tr-filter-chip[data-filter="p0"].active       { background:#ea580c;border-color:#ea580c; }
   .tr-filter-chip[data-filter="flaky"].active    { background:#eab308;border-color:#eab308;color:#1f2937; }
-  .tr-filter-chip[data-filter="expected-empty"].active { background:#64748b;border-color:#64748b; }
+  .tr-filter-chip[data-filter="expected-empty"].active { background:var(--bg-hover);border-color:var(--border-color); }
   .tr-filter-chip .count {
     font-size: 0.65rem;
     opacity: 0.8;
@@ -190,16 +190,16 @@
   }
   .tr-toolbar-progress {
     font-size: 0.78rem;
-    color: var(--text-secondary, #94a3b8);
+    color: var(--text-secondary, var(--text-secondary));
     margin-left: auto;
   }
   .tr-count-chip {
     display: inline-block;
     padding: 1px 8px;
     border-radius: 999px;
-    background: var(--bg-tertiary, #0f172a);
-    border: 1px solid var(--border-color, #334155);
-    color: var(--text-secondary, #94a3b8);
+    background: var(--bg-tertiary, var(--bg-primary));
+    border: 1px solid var(--border-color, var(--border-color));
+    color: var(--text-secondary, var(--text-secondary));
     font-size: 0.72rem;
     font-weight: 600;
     margin-left: 8px;
@@ -219,7 +219,7 @@
   .tr-recent:empty { display: none; }
   .tr-recent-label {
     font-size: 0.7rem;
-    color: var(--text-secondary, #94a3b8);
+    color: var(--text-secondary, var(--text-secondary));
     margin-right: 4px;
     align-self: center;
   }
@@ -231,9 +231,9 @@
     border-radius: 999px;
     font-size: 0.68rem;
     font-weight: 600;
-    border: 1px solid var(--border-color, #334155);
-    background: var(--bg-tertiary, #0f172a);
-    color: var(--text-primary, #f1f5f9);
+    border: 1px solid var(--border-color, var(--border-color));
+    background: var(--bg-tertiary, var(--bg-primary));
+    color: var(--text-primary, var(--text-primary));
     cursor: pointer;
     max-width: 220px;
     overflow: hidden;
@@ -244,10 +244,10 @@
     width: 7px; height: 7px; border-radius: 50%;
     display: inline-block;
   }
-  .tr-recent-pill .dot.pass { background: #10b981; }
-  .tr-recent-pill .dot.fail { background: #ef4444; }
+  .tr-recent-pill .dot.pass { background: var(--solid-success); }
+  .tr-recent-pill .dot.fail { background: var(--solid-danger); }
   .tr-recent-pill .age {
-    color: var(--text-secondary, #94a3b8);
+    color: var(--text-secondary, var(--text-secondary));
     font-weight: 500;
     margin-left: 4px;
   }
@@ -264,7 +264,7 @@
     <input id="tr-search" type="search" autocomplete="off"
            placeholder="Search by title or description…">
     <div class="tr-filter-row" id="tr-filter-row">
-      <span style="font-size:0.75rem;color:var(--text-secondary,#94a3b8);">Filter:</span>
+      <span style="font-size:0.75rem;color:var(--text-secondary,var(--text-secondary));">Filter:</span>
       <span class="tr-filter-chip" data-filter="__all" title="Show every test (clear all tag filters)">All</span>
       <span class="tr-filter-chip" data-filter="must"           title="Must-run sanity tests">Must <span class="count" data-tag-count="must">0</span></span>
       <span class="tr-filter-chip" data-filter="new"            title="Wave-3 + Wave-4 additions">New <span class="count" data-tag-count="new">0</span></span>
@@ -285,7 +285,7 @@
 
   <div style="margin-bottom: 14px;">
     <h1 style="pointer-events:auto;margin:0;">Test Runner</h1>
-    <div style="color: var(--text-secondary, #94a3b8); font-size: 0.9rem;">
+    <div style="color: var(--text-secondary, var(--text-secondary)); font-size: 0.9rem;">
       One-screen verification with tag pills (Must / New / P0 / Flaky /
       Expected-empty). Backend contract:
       <code>/api/test-runner/{tests,run,probe/&lt;id&gt;}</code>
@@ -328,8 +328,8 @@
         <div class="tr-row">
           <div id="tr-sniper-cap"
                style="font-family:ui-monospace,Menlo,monospace;font-size:0.95rem;
-                      padding:6px 10px;border:1px solid var(--border-color,#334155);
-                      border-radius:6px;background:var(--bg-tertiary,#0f172a);">
+                      padding:6px 10px;border:1px solid var(--border-color,var(--border-color));
+                      border-radius:6px;background:var(--bg-tertiary,var(--bg-primary));">
             Active: …
           </div>
           <button type="button" class="btn btn-sm btn-primary" data-action="verify">
@@ -393,9 +393,9 @@
           <span class="tr-status"><span class="chip chip-pending">pending</span></span>
         </div>
         <div id="tr-module-grid" class="tr-grid"
-             style="grid-template-columns:repeat(auto-fit,minmax(180px,1fr));
+             style="grid-template-columns:repeat(auto-fit,minmax(min(100%, 180px), 1fr));
                     gap:8px;margin-top:8px;">
-          <span style="color:var(--text-secondary,#94a3b8);">loading…</span>
+          <span style="color:var(--text-secondary,var(--text-secondary));">loading…</span>
         </div>
         <div class="tr-expected">
           Expected (per VPS .env): Sniper=<code>ENABLED+RUNNING</code>,
