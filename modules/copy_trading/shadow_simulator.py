@@ -38,15 +38,20 @@ persisted cursor; an event with event_time > now is refused. The pure core
 """
 from __future__ import annotations
 
-import json
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Sequence
 
+from modules.copy_trading.pricing import PriceFetcher
+
 logger = logging.getLogger("CopyShadowSim")
 
 DUST_QTY = 1e-9
+EQUITY_RETENTION_DAYS = 60
+# Gas of one swap in USD. Only mainnet gas is material at paper-trade sizes.
+GAS_USD = {'ethereum': 3.0, 'bsc': 0.1, 'solana': 0.05}
+DEFAULT_GAS_USD = 0.05
 
 
 @dataclass
@@ -56,6 +61,30 @@ class ShadowConfig:
     slippage_bps: float = 50.0
     max_adds_per_position: int = 3
     max_wallets: int = 40
+
+
+async def load_config(db_pool) -> ShadowConfig:
+    """Knobs from copytrading_config, clamped; missing ones keep their default."""
+    cfg = ShadowConfig()
+    knobs = {
+        'copy_shadow_sim_notional_usd': ('sim_notional_usd', 1, 10_000),
+        'copy_shadow_fee_bps': ('fee_bps', 0, 1000),
+        'copy_shadow_slippage_bps': ('slippage_bps', 0, 5000),
+        'copy_shadow_max_adds_per_position': ('max_adds_per_position', 1, 50),
+        'copy_shadow_max_wallets': ('max_wallets', 1, 500),
+    }
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT key, value FROM config_settings WHERE config_type = 'copytrading_config' "
+            "AND key = ANY($1::text[])", list(knobs))
+    for row in rows:
+        name, low, high = knobs[row['key']]
+        try:
+            value = max(low, min(high, float(row['value'])))
+        except (TypeError, ValueError):
+            continue
+        setattr(cfg, name, type(getattr(cfg, name))(value))
+    return cfg
 
 
 @dataclass
@@ -93,6 +122,7 @@ class ShadowBook:
     positions: Dict[str, ShadowPosition] = field(default_factory=dict)
     realized_pnl_usd: float = 0.0
     fills_count: int = 0
+    gas_usd: float = 0.0
     _last_event_time: Optional[datetime] = None
 
     def _cost_rate(self) -> float:
@@ -142,12 +172,12 @@ class ShadowBook:
             fill_price = price * (1.0 + cost_rate)
             notional = self.cfg.sim_notional_usd
             qty = notional / fill_price
-            fee = notional * (self.cfg.fee_bps / 10000.0)
+            fee = notional * (self.cfg.fee_bps / 10000.0) + self.gas_usd
             if pos is None:
                 pos = ShadowPosition(token=token, opened_at=ts, token_symbol=symbol)
                 self.positions[token] = pos
             pos.qty += qty
-            pos.cost_usd += notional
+            pos.cost_usd += notional + self.gas_usd
             pos.leader_qty += leader_qty
             pos.last_price_usd = price
             pos.adds_count += 1
@@ -167,10 +197,10 @@ class ShadowBook:
         if close_qty <= DUST_QTY:
             return None
         fill_price = price * (1.0 - cost_rate)
-        proceeds = close_qty * fill_price
+        proceeds = close_qty * fill_price - self.gas_usd
         basis = pos.cost_usd * (close_qty / pos.qty)
         realized = proceeds - basis
-        fee = proceeds * (self.cfg.fee_bps / 10000.0)
+        fee = close_qty * fill_price * (self.cfg.fee_bps / 10000.0) + self.gas_usd
         pos.qty -= close_qty
         pos.cost_usd -= basis
         pos.leader_qty = max(0.0, pos.leader_qty - leader_qty)
@@ -202,7 +232,7 @@ class ShadowBook:
 # -------------------------------------------------------------------------
 
 async def _load_book(db_pool, chain: str, wallet: str, cfg: ShadowConfig) -> ShadowBook:
-    book = ShadowBook(cfg=cfg)
+    book = ShadowBook(cfg=cfg, gas_usd=GAS_USD.get(chain, DEFAULT_GAS_USD))
     async with db_pool.acquire() as conn:
         rows = await conn.fetch(
             "SELECT token, token_symbol, qty, cost_usd, leader_qty, "
@@ -232,7 +262,8 @@ async def _load_book(db_pool, chain: str, wallet: str, cfg: ShadowConfig) -> Sha
 
 async def _persist(db_pool, chain: str, wallet: str, book: ShadowBook,
                    fills: Sequence[ShadowFill], cursor_time, cursor_id: int) -> None:
-    async with db_pool.acquire() as conn:
+    # One transaction: fills without the matching cursor would be applied twice.
+    async with db_pool.acquire() as conn, conn.transaction():
         for f in fills:
             await conn.execute(
                 """
@@ -338,50 +369,12 @@ async def record_events(db_pool, chain: str, wallet: str,
         return 0
 
 
-async def _fetch_solana_prices(mints: Sequence[str]) -> Dict[str, float]:
-    """Best-effort Jupiter Price v3 lookup (free, no key) for Solana mints.
-    Returns {mint: usd_price}; empty dict on any failure (caller keeps the
-    last observed mark). Bounded to 100 mints per call."""
-    mints = [m for m in dict.fromkeys(mints) if m]
-    if not mints:
-        return {}
-    try:
-        import aiohttp  # local import: module stays importable without aiohttp
-    except ImportError:
-        return {}
-    url = "https://lite-api.jup.ag/price/v3?ids=" + ",".join(mints[:100])
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, timeout=10) as resp:
-                if resp.status != 200:
-                    return {}
-                data = await resp.json(content_type=None)
-    except Exception as e:  # noqa: BLE001
-        logger.debug(f"jupiter price fetch failed: {e}")
-        return {}
-    if not isinstance(data, dict):
-        return {}
-    # v3 shape: {mint: {usdPrice: x}}; some deployments nest under 'data'.
-    root = data.get("data") if isinstance(data.get("data"), dict) else data
-    out: Dict[str, float] = {}
-    for mint, rec in (root or {}).items():
-        if not isinstance(rec, dict):
-            continue
-        try:
-            px = float(rec.get("usdPrice") or rec.get("price") or 0)
-        except (TypeError, ValueError):
-            continue
-        if px > 0:
-            out[mint] = px
-    return out
-
-
 async def mark_to_market(db_pool, cfg: ShadowConfig) -> int:
     """AI-Trader port: continuously re-mark OPEN shadow positions and write a
     fresh copy_shadow_equity snapshot per wallet, so equity curves are honest
     BETWEEN leader events (previously the mark was stale until the next event).
-    Solana marks are refreshed via Jupiter (free); other chains keep the last
-    observed price (documented limitation). Read-only on fills; fail-soft.
+    Prices come from DexScreener; a token without a price keeps its last mark.
+    Read-only on fills; fail-soft.
     Returns the number of wallets re-marked."""
     if db_pool is None:
         return 0
@@ -395,8 +388,10 @@ async def mark_to_market(db_pool, cfg: ShadowConfig) -> int:
         return 0
     if not rows:
         return 0
-    sol_mints = [r["token"] for r in rows if r["chain"] == "solana"]
-    prices = await _fetch_solana_prices(sol_mints)
+    fetcher = PriceFetcher()
+    prices = {chain: await fetcher.token_prices(
+        chain, sorted({r["token"] for r in rows if r["chain"] == chain}))
+        for chain in {r["chain"] for r in rows}}
     by_wallet: Dict[tuple, List] = {}
     for r in rows:
         by_wallet.setdefault((r["chain"], r["wallet_address"]), []).append(r)
@@ -406,7 +401,7 @@ async def mark_to_market(db_pool, cfg: ShadowConfig) -> int:
             unreal = 0.0
             async with db_pool.acquire() as conn:
                 for r in plist:
-                    px = prices.get(r["token"])
+                    px = prices[chain].get(r["token"])
                     if px and px > 0:
                         await conn.execute(
                             "UPDATE copy_shadow_positions SET last_price_usd=$1, "
@@ -434,6 +429,10 @@ async def mark_to_market(db_pool, cfg: ShadowConfig) -> int:
             marked += 1
         except Exception as e:  # noqa: BLE001
             logger.debug(f"mark_to_market {wallet[:8]}: {e}")
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            "DELETE FROM copy_shadow_equity WHERE snapshot_at < NOW() - make_interval(days => $1)",
+            EQUITY_RETENTION_DAYS)
     if marked:
         logger.info(f"[shadow-sim] marked-to-market {marked} wallet(s) with open positions")
     return marked
@@ -448,12 +447,12 @@ async def _shadow_watchlist(db_pool, max_wallets: int) -> List[Dict]:
     async with db_pool.acquire() as conn:
         r1 = await conn.fetch(
             "SELECT chain, wallet_address FROM copy_leader_candidates "
-            "WHERE status = 'pending' ORDER BY score DESC NULLS LAST LIMIT $1",
+            "WHERE status IN ('pending', 'approved') ORDER BY score DESC NULLS LAST LIMIT $1",
             max_wallets,
         )
         r2 = await conn.fetch(
             "SELECT chain, wallet_address FROM copy_discovered_wallets "
-            "WHERE status IN ('discovered', 'proposed') "
+            "WHERE status IN ('discovered', 'proposed', 'promoted') "
             "ORDER BY score DESC NULLS LAST LIMIT $1",
             max_wallets,
         )
@@ -494,7 +493,7 @@ async def tick(db_pool, cfg: ShadowConfig) -> Dict:
                     FROM smart_money_wallet_events
                     WHERE chain = $1 AND wallet = $2 AND id > $3
                       AND block_time <= NOW()
-                    ORDER BY block_time ASC, id ASC
+                    ORDER BY id ASC
                     LIMIT 500
                     """,
                     chain, wallet, last_id,
@@ -506,7 +505,7 @@ async def tick(db_pool, cfg: ShadowConfig) -> Dict:
             now = datetime.now(timezone.utc)
             max_t = cur["last_event_time"] if cur else None
             max_id = last_id
-            for r in evs:
+            for r in sorted(evs, key=lambda e: (e['block_time'], e['id'])):
                 price = float(r["price_usd_at_event"] or 0)
                 usd = float(r["amount_usd"] or 0)
                 if price <= 0 or usd <= 0:

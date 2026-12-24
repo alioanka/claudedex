@@ -596,8 +596,9 @@ async def _load_leader_trades(db_pool, chain: str, wallet: str, *, lookback_days
                 """
                 SELECT entry_timestamp, exit_timestamp, profit_loss, entry_usd
                 FROM copytrading_trades
-                WHERE chain = $1 AND source_wallet = $2
-                  AND exit_timestamp IS NOT NULL
+                WHERE chain = $1 AND lower(source_wallet) = lower($2)
+                  AND status = 'closed' AND exit_timestamp IS NOT NULL
+                  AND NOT COALESCE((metadata->>'excluded')::boolean, false)
                   AND exit_timestamp > NOW() - ($3::int || ' days')::interval
                 ORDER BY exit_timestamp DESC
                 """,

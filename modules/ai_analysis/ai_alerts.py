@@ -1,36 +1,12 @@
-"""
-Telegram Alerts for the AI Analysis Module
-===========================================
-Engine-routed alert helper that mirrors ``futures_alerts.py`` /
-``solana_alerts.py`` so AI trade events land in the AI forum topic with the
-``[AI]`` module header via the shared :class:`TelegramNotificationEngine`.
+"""Telegram alerts for AI trades, sent through the shared notification engine.
 
-Why this exists
----------------
-The AI engine (``core/sentiment_engine.py`` / ``core/ai_trading_engine.py``)
-historically emitted NOTHING to Telegram — only the module startup/shutdown
-banner went out via ``telegram_bot``. This helper gives the engine a ready,
-topic-routed alert object so per-trade entries/exits and errors reach the AI
-topic. It is fail-soft and DRY_RUN-safe: every send is best-effort and never
-raises into the trading loop.
-
-Wire-in (one line in the engine, owning agent):
-    from modules.ai_analysis.ai_alerts import AITelegramAlerts
-    self.telegram_alerts = AITelegramAlerts()
-    ...
-    await self.telegram_alerts.send_entry_alert(AITradeAlert(...))
-    await self.telegram_alerts.send_exit_alert(AITradeAlert(...))
-
-Routing: every message goes through ``TelegramNotificationEngine.notify`` with
-module='ai' so the engine prepends ``format_header('ai', ...)`` and routes to
-``topic_thread_id_ai`` (thread 15). When the group is not configured the engine
-falls back to the single-DM chat automatically.
+Best effort: a failed send never reaches the trading loop.
 """
 
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Optional, Dict, Any
+from typing import Optional, Any
 
 logger = logging.getLogger("ai.alerts")
 

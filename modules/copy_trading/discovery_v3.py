@@ -37,7 +37,7 @@ import asyncio
 import json
 import logging
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -46,6 +46,7 @@ try:
 except ImportError:  # pragma: no cover
     aiohttp = None  # type: ignore
 
+from modules.copy_trading.chains import SOLANA_USD_MINTS
 from modules.copy_trading.wallet_profitability import (
     WalletScore,
     score_wallet,
@@ -70,12 +71,7 @@ def _warn_rate_limited(source: str, msg: str) -> None:
         logger.debug(msg)
 
 SOL_MINT = "So11111111111111111111111111111111111111112"
-STABLE_MINTS = {
-    SOL_MINT,
-    "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",  # USDC
-    "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",  # USDT
-}
-DEFAULT_SOL_PRICE_USD = 150.0
+STABLE_MINTS = {SOL_MINT} | set(SOLANA_USD_MINTS)
 
 
 @dataclass
@@ -102,6 +98,7 @@ class DiscoveryV3Config:
     discovery_min_swaps: int = 3
     sm_min_score: float = 0.6
     helius_api_key: Optional[str] = None
+    sol_price_usd: Optional[float] = None
     shadow_cfg: Optional[object] = None  # shadow_simulator.ShadowConfig
 
 
@@ -198,6 +195,16 @@ async def _smart_money_events(db_pool, chain: str, wallet: str,
     return out
 
 
+async def _oldest_scored_first(db_pool, keys: List[Tuple[str, str]]) -> List[Tuple[str, str]]:
+    """Never-scored wallets first, then the longest unscored, so the few
+    enrichment calls per sweep rotate through the whole universe."""
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT chain, wallet_address, last_scored_at FROM copy_discovered_wallets")
+    seen = {(r["chain"], r["wallet_address"]): r["last_scored_at"].timestamp() for r in rows}
+    return sorted(keys, key=lambda k: seen.get(k, 0.0))
+
+
 async def _onchain_candidates(db_pool, limit: int = 100) -> List[Tuple[str, str]]:
     async with db_pool.acquire() as conn:
         rows = await conn.fetch(
@@ -221,7 +228,8 @@ async def _onchain_events(db_pool, chain: str, wallet: str,
                    token_address
             FROM copytrading_trades
             WHERE chain = $1 AND source_wallet = $2
-              AND exit_timestamp IS NOT NULL
+              AND status = 'closed' AND exit_timestamp IS NOT NULL
+              AND NOT COALESCE((metadata->>'excluded')::boolean, false)
               AND exit_timestamp <= NOW()
               AND exit_timestamp > NOW() - ($3::int || ' days')::interval
             """,
@@ -265,15 +273,42 @@ async def _dexscreener_candidates(cfg: DiscoveryV3Config) -> List[Tuple[str, str
 
 # --- Solana RPC enrichment (Helius enhanced-tx REST; bounded) -------------
 
+def _wallet_legs(swap: Dict, key: str, wallet: str) -> List[Tuple[str, float]]:
+    """(mint, quantity) of the wallet's own token legs in a swap event."""
+    legs = []
+    for leg in swap.get(key) or []:
+        if not isinstance(leg, dict) or leg.get("userAccount") != wallet or not leg.get("mint"):
+            continue
+        raw = leg.get("rawTokenAmount") or {}
+        try:
+            qty = float(raw.get("tokenAmount") or 0) / 10 ** int(raw.get("decimals") or 0)
+        except (TypeError, ValueError):
+            continue
+        if qty > 0:
+            legs.append((leg["mint"], qty))
+    return legs
+
+
+def _native_leg(swap: Dict, key: str, wallet: str) -> float:
+    leg = swap.get(key) or {}
+    try:
+        return float(leg.get("amount") or 0) / 1e9 if leg.get("account") == wallet else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def parse_helius_swaps(wallet: str, txs: Sequence[Dict],
                        sol_price_usd: float) -> List[Dict]:
-    """Pure: Helius enhanced transactions → scorer events for `wallet`.
+    """Helius enhanced transactions -> scorer events for `wallet`.
 
-    SOL-numeraire: a buy is SOL out / token in; price_usd is derived from
-    the SOL leg at a SINGLE current SOL price — an approximation that keeps
-    relative ranking honest but absolute USD noisy (pnl_basis flag set by
-    the caller). Stable-mint legs are treated as quote, never as the token.
+    A swap counts when one side is SOL or a dollar stablecoin and the other a
+    token. SOL legs use ONE current SOL price: rankings stay comparable, the
+    USD level is approximate (the caller flags it with pnl_basis).
     """
+    def usd(native: float, legs: List[Tuple[str, float]]) -> float:
+        sol = native + sum(q for m, q in legs if m == SOL_MINT)
+        return sol * sol_price_usd + sum(q for m, q in legs if m in SOLANA_USD_MINTS)
+
     events: List[Dict] = []
     for tx in txs:
         if not isinstance(tx, dict):
@@ -282,49 +317,24 @@ def parse_helius_swaps(wallet: str, txs: Sequence[Dict],
         ts = tx.get("timestamp")
         if not swap or not isinstance(ts, (int, float)):
             continue
-        when = datetime.fromtimestamp(float(ts), tz=timezone.utc)
-        sig = str(tx.get("signature") or "")
-
-        sol_in = sol_out = 0.0
-        ni, no = swap.get("nativeInput") or {}, swap.get("nativeOutput") or {}
-        try:
-            if ni.get("account") == wallet:
-                sol_in = float(ni.get("amount") or 0) / 1e9   # wallet SPENT sol
-            if no.get("account") == wallet:
-                sol_out = float(no.get("amount") or 0) / 1e9  # wallet RECEIVED sol
-        except (TypeError, ValueError):
+        paid = _wallet_legs(swap, "tokenInputs", wallet)
+        received = _wallet_legs(swap, "tokenOutputs", wallet)
+        bought = [leg for leg in received if leg[0] not in STABLE_MINTS]
+        sold = [leg for leg in paid if leg[0] not in STABLE_MINTS]
+        if bool(bought) == bool(sold):
             continue
-
-        def _legs(key: str) -> List[Tuple[str, float]]:
-            out = []
-            for leg in swap.get(key) or []:
-                if not isinstance(leg, dict) or leg.get("userAccount") != wallet:
-                    continue
-                mint = leg.get("mint")
-                raw = leg.get("rawTokenAmount") or {}
-                try:
-                    qty = float(raw.get("tokenAmount") or 0) / (10 ** int(raw.get("decimals") or 0))
-                except (TypeError, ValueError):
-                    continue
-                if mint and mint not in STABLE_MINTS and qty > 0:
-                    out.append((mint, qty))
-            return out
-
-        token_paid = _legs("tokenInputs")     # wallet sent these tokens
-        token_recv = _legs("tokenOutputs")    # wallet received these tokens
-
-        if sol_in > 0 and token_recv:         # BUY: paid SOL, received token
-            mint, qty = max(token_recv, key=lambda x: x[1])
-            price = (sol_in * sol_price_usd) / qty
-            if price > 0:
-                events.append({"token": mint, "side": "buy", "qty": qty,
-                               "price_usd": price, "ts": when, "source_ref": sig})
-        elif sol_out > 0 and token_paid:      # SELL: paid token, received SOL
-            mint, qty = max(token_paid, key=lambda x: x[1])
-            price = (sol_out * sol_price_usd) / qty
-            if price > 0:
-                events.append({"token": mint, "side": "sell", "qty": qty,
-                               "price_usd": price, "ts": when, "source_ref": sig})
+        if bought:
+            side, legs = "buy", bought
+            value = usd(_native_leg(swap, "nativeInput", wallet), paid)
+        else:
+            side, legs = "sell", sold
+            value = usd(_native_leg(swap, "nativeOutput", wallet), received)
+        mint, qty = max(legs, key=lambda leg: leg[1])
+        if value > 0:
+            events.append({
+                "token": mint, "side": side, "qty": qty, "price_usd": value / qty,
+                "ts": datetime.fromtimestamp(float(ts), tz=timezone.utc),
+                "source_ref": str(tx.get("signature") or "")})
     events.sort(key=lambda e: e["ts"])
     return events
 
@@ -738,9 +748,13 @@ async def _shadow_quality(db_pool, chain: str, wallet: str) -> Tuple[int, float]
     """(simulated fill count, realized shadow PnL) for the promotion gate."""
     async with db_pool.acquire() as conn:
         row = await conn.fetchrow(
-            "SELECT COUNT(*) AS n, COALESCE(SUM(realized_pnl_usd), 0) AS pnl "
-            "FROM copy_shadow_fills "
-            "WHERE chain = $1 AND wallet_address = $2 AND is_simulated",
+            # Only fills after the wallet was found: its earlier ones are the very
+            # results it was picked for.
+            "SELECT COUNT(*) AS n, COALESCE(SUM(f.realized_pnl_usd), 0) AS pnl "
+            "FROM copy_shadow_fills f JOIN copy_discovered_wallets d "
+            "  ON d.chain = f.chain AND d.wallet_address = f.wallet_address "
+            "WHERE f.chain = $1 AND f.wallet_address = $2 AND f.is_simulated "
+            "  AND f.event_time > d.first_seen_at",
             chain, wallet,
         )
     return (int(row["n"] or 0), float(row["pnl"] or 0)) if row else (0, 0.0)
@@ -874,7 +888,8 @@ async def run_discovery_sweep(db_pool, cfg: Optional[DiscoveryV3Config] = None) 
     scored: List[Tuple[WalletScore, List[str], str]] = []
     enriched = 0
     try:
-        for (chain, wallet), sources in provenance.items():
+        for chain, wallet in await _oldest_scored_first(db_pool, list(provenance)):
+            sources = provenance[(chain, wallet)]
             try:
                 events: List[Dict] = []
                 pnl_basis = "usd"
@@ -882,11 +897,13 @@ async def run_discovery_sweep(db_pool, cfg: Optional[DiscoveryV3Config] = None) 
                     events += await _smart_money_events(db_pool, chain, wallet, cfg.window_days)
                 if "onchain" in cfg.sources:
                     events += await _onchain_events(db_pool, chain, wallet, cfg.window_days)
-                if (not events and chain == "solana" and session is not None
-                        and enriched < cfg.max_rpc_enrich_wallets):
+                if not events and chain == "solana":
+                    if (session is None or not cfg.sol_price_usd
+                            or enriched >= cfg.max_rpc_enrich_wallets):
+                        continue  # no history read: keep the wallet's earlier score
                     enriched += 1
                     events = await _helius_enrich(
-                        session, wallet, cfg.helius_api_key, DEFAULT_SOL_PRICE_USD,
+                        session, wallet, cfg.helius_api_key, cfg.sol_price_usd,
                         db_pool=db_pool, cfg=cfg)
                     if events:
                         pnl_basis = "sol_numeraire"

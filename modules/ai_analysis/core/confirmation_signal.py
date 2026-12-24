@@ -33,7 +33,7 @@ Self-test: `python -m modules.ai_analysis.core.confirmation_signal`.
 """
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, Optional, Sequence
 
 
 def _clamp(x: float, lo: float = -1.0, hi: float = 1.0) -> float:

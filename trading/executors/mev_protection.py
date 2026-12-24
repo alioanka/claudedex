@@ -82,18 +82,7 @@ class MEVProtectionLayer(BaseExecutor):
     def __init__(self, config: Dict[str, Any]):
         super().__init__(config)
         
-        from trading.orders.order_manager import OrderStatus
-        self.active_orders = {}
-        
-        # ✅ ADD THIS LINE
         self.dry_run = config.get('dry_run', True)
-        
-        # Protection configuration
-        self.protection_level = MEVProtectionLevel[
-            config.get('protection_level', 'ADVANCED').upper()
-        ]
-        
-        from ..orders.order_manager import OrderStatus  # Import at top of file
         self.active_orders = {}  # Track active orders
 
         # Protection configuration

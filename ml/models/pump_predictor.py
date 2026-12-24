@@ -1,25 +1,19 @@
 # ml/models/pump_predictor.py
 
-import asyncio
 import logging
 from typing import Dict, List, Optional, Any, Tuple
 import numpy as np
 import pandas as pd
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 import pickle
 import joblib
 
 from sklearn.ensemble import RandomForestRegressor, GradientBoostingRegressor
 from sklearn.preprocessing import StandardScaler, MinMaxScaler
-from sklearn.model_selection import train_test_split, TimeSeriesSplit
 from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
 import xgboost as xgb
 import lightgbm as lgb
-from tensorflow.keras.models import Sequential, load_model
-from tensorflow.keras.layers import LSTM, Dense, Dropout, BatchNormalization
-from tensorflow.keras.optimizers import Adam
-from tensorflow.keras.callbacks import EarlyStopping, ReduceLROnPlateau
 
 logger = logging.getLogger(__name__)
 
@@ -101,8 +95,9 @@ class PumpPredictor:
     def _initialize_models(self):
         """Initialize ensemble of prediction models."""
         
-        # LSTM model for time-series prediction
-        self.models['lstm'] = self._build_lstm_model()
+        # Built on training or loaded with a trained model: importing
+        # tensorflow costs several hundred MB and it is optional in the image.
+        self.models['lstm'] = None
         
         # XGBoost regressor
         self.models['xgboost'] = xgb.XGBRegressor(
@@ -155,8 +150,11 @@ class PumpPredictor:
         self.scalers['price'] = MinMaxScaler(feature_range=(0, 1))
         self.scalers['features'] = StandardScaler()
     
-    def _build_lstm_model(self) -> Sequential:
+    def _build_lstm_model(self):
         """Build LSTM neural network for pump prediction."""
+        from tensorflow.keras.layers import LSTM, BatchNormalization, Dense, Dropout
+        from tensorflow.keras.models import Sequential
+        from tensorflow.keras.optimizers import Adam
         model = Sequential([
             LSTM(128, return_sequences=True, 
                  input_shape=(self.sequence_length, len(self.price_features))),
@@ -185,6 +183,14 @@ class PumpPredictor:
         
         return model
     
+    @staticmethod
+    def _training_callbacks() -> list:
+        from tensorflow.keras.callbacks import EarlyStopping, ReduceLROnPlateau
+        return [
+            EarlyStopping(monitor='val_loss', patience=10, restore_best_weights=True),
+            ReduceLROnPlateau(monitor='val_loss', factor=0.5, patience=5, min_lr=0.00001),
+        ]
+
     def fit_price_scaler_train_only(
         self,
         price_data: pd.DataFrame,
@@ -441,12 +447,11 @@ class PumpPredictor:
         # Train LSTM
         logger.info("Training LSTM model...")
         
-        callbacks = [
-            EarlyStopping(monitor='val_loss', patience=10, restore_best_weights=True),
-            ReduceLROnPlateau(monitor='val_loss', factor=0.5, patience=5, min_lr=0.00001)
-        ]
+        callbacks = self._training_callbacks()
+        if self.models['lstm'] is None:
+            self.models['lstm'] = self._build_lstm_model()
         
-        history = self.models['lstm'].fit(
+        self.models['lstm'].fit(
             X_lstm_train, y_train,
             validation_data=(X_lstm_val, y_val),
             epochs=50,
@@ -834,7 +839,7 @@ class PumpPredictor:
         if not model_path.exists():
             raise FileNotFoundError(f"Model version {version} not found")
         
-        # Load LSTM model
+        from tensorflow.keras.models import load_model
         self.models['lstm'] = load_model(model_path / "lstm_model.h5")
         
         # Load tree-based models
@@ -882,10 +887,9 @@ class PumpPredictor:
         Matches documented signature
         """
         # Configure callbacks
-        callbacks = [
-            EarlyStopping(monitor='val_loss', patience=10, restore_best_weights=True),
-            ReduceLROnPlateau(monitor='val_loss', factor=0.5, patience=5, min_lr=0.00001)
-        ]
+        callbacks = self._training_callbacks()
+        if self.models['lstm'] is None:
+            self.models['lstm'] = self._build_lstm_model()
         
         # Split for validation
         split_idx = int(len(sequences) * 0.8)

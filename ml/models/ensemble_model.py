@@ -5,31 +5,28 @@ Combines multiple models for robust predictions
 
 import numpy as np
 import pandas as pd
-from typing import Dict, List, Optional, Tuple, Any
-from datetime import datetime, timedelta
+from typing import Dict, List, Optional, Any
+from datetime import datetime
 import joblib
 import json
+import logging
 from pathlib import Path
 
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-from torch.utils.data import DataLoader, TensorDataset
-
 from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier, IsolationForest
-from sklearn.preprocessing import StandardScaler, RobustScaler
-from sklearn.model_selection import cross_val_score, TimeSeriesSplit
+from sklearn.preprocessing import RobustScaler
+from sklearn.utils.validation import check_is_fitted
 import xgboost as xgb
 import lightgbm as lgb
 
 from dataclasses import dataclass
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Wave-9 quant: CANONICAL feature contract.
 # This list mirrors `EnsemblePredictor.extract_features()` EXACTLY — same
-# fields, same order, same count (95). It is the single source of truth that
+# fields, same order, same count (82). It is the single source of truth that
 # binds the TRAINING feature matrix to the INFERENCE feature vector. The
 # scaler is fitted at train time and `.transform()`'d at inference; if the two
 # sides disagree on column order or count the model silently consumes garbage.
@@ -98,117 +95,6 @@ class PredictionResult:
     def __post_init__(self):
         if self.prediction_timestamp is None:
             self.prediction_timestamp = datetime.now()
-
-class LSTMPricePredictor(nn.Module):
-    """LSTM model for price movement prediction"""
-    
-    def __init__(self, input_dim: int = 82, hidden_dim: int = 256, num_layers: int = 3, dropout: float = 0.3):
-        # input_dim defaults to the canonical 82-feature contract
-        # (ENSEMBLE_FEATURE_NAMES). Must match extract_features() / the fitted
-        # scaler width, or load_state_dict on a trained checkpoint mismatches.
-        super().__init__()
-
-        self.hidden_dim = hidden_dim
-        self.num_layers = num_layers
-        
-        # LSTM layers
-        self.lstm = nn.LSTM(
-            input_dim, 
-            hidden_dim, 
-            num_layers, 
-            batch_first=True,
-            dropout=dropout if num_layers > 1 else 0,
-            bidirectional=True
-        )
-        
-        # Attention mechanism
-        self.attention = nn.MultiheadAttention(
-            hidden_dim * 2,  # Bidirectional
-            num_heads=8,
-            dropout=dropout
-        )
-        
-        # Fully connected layers
-        self.fc = nn.Sequential(
-            nn.Linear(hidden_dim * 2, hidden_dim),
-            nn.ReLU(),
-            nn.Dropout(dropout),
-            nn.Linear(hidden_dim, 128),
-            nn.ReLU(),
-            nn.Dropout(dropout),
-            nn.Linear(128, 64),
-            nn.ReLU(),
-            nn.Linear(64, 3)  # 3 outputs: pump_prob, rug_prob, expected_return
-        )
-        
-    def forward(self, x):
-        # LSTM forward pass
-        lstm_out, _ = self.lstm(x)
-        
-        # Apply attention
-        attn_out, _ = self.attention(lstm_out, lstm_out, lstm_out)
-        
-        # Take the last output
-        last_output = attn_out[:, -1, :]
-        
-        # Fully connected layers
-        output = self.fc(last_output)
-        
-        # Apply sigmoid to probabilities, leave expected return as is
-        output[:, :2] = torch.sigmoid(output[:, :2])
-        
-        return output
-
-class TransformerPredictor(nn.Module):
-    """Transformer model for pattern recognition"""
-    
-    def __init__(self, input_dim: int = 82, d_model: int = 256, nhead: int = 8, num_layers: int = 4):
-        # input_dim defaults to the canonical 82-feature contract — see
-        # LSTMPricePredictor note above.
-        super().__init__()
-
-        self.input_projection = nn.Linear(input_dim, d_model)
-        self.positional_encoding = nn.Parameter(torch.randn(1, 100, d_model))
-        
-        encoder_layer = nn.TransformerEncoderLayer(
-            d_model=d_model,
-            nhead=nhead,
-            dim_feedforward=1024,
-            dropout=0.2,
-            activation='gelu'
-        )
-        
-        self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
-        
-        self.classifier = nn.Sequential(
-            nn.Linear(d_model, 128),
-            nn.ReLU(),
-            nn.Dropout(0.3),
-            nn.Linear(128, 64),
-            nn.ReLU(),
-            nn.Linear(64, 3)
-        )
-        
-    def forward(self, x):
-        # Project input to d_model dimensions
-        x = self.input_projection(x)
-        
-        # Add positional encoding
-        seq_len = x.size(1)
-        x = x + self.positional_encoding[:, :seq_len, :]
-        
-        # Transformer encoding
-        x = x.transpose(0, 1)  # Transformer expects seq_len first
-        encoded = self.transformer(x)
-        
-        # Global average pooling
-        pooled = encoded.mean(dim=0)
-        
-        # Classification
-        output = self.classifier(pooled)
-        output[:, :2] = torch.sigmoid(output[:, :2])
-        
-        return output
 
 class EnsemblePredictor:
     """Main ensemble prediction system"""
@@ -306,130 +192,66 @@ class EnsemblePredictor:
         # Performance tracking
         self.model_performance = {}
         
-        # Thread pool for parallel predictions
-        self.executor = ThreadPoolExecutor(max_workers=4)
         
+    _TREE_MODELS = (
+        'xgboost_rug', 'xgboost_pump', 'lightgbm_rug', 'lightgbm_pump',
+        'random_forest', 'gradient_boosting', 'isolation_forest',
+    )
+    _NEURAL_FILES = {'lstm': 'lstm_model.pt', 'transformer': 'transformer_model.pt'}
+
     async def load_models(self):
-        """Load all trained models"""
+        """Load the trained artifacts that exist. A model without one stays
+        None and gets no vote: a fresh random network is not a prediction."""
+        for name in self._TREE_MODELS:
+            self.models[name] = self._load_pickle(f"{name}.pkl")
+        for name, filename in self._NEURAL_FILES.items():
+            path = self.model_dir / filename
+            if not path.exists():
+                self.models[name] = None
+                continue
+            try:
+                from ml.models.neural import load_network
+                self.models[name] = load_network(name, path)
+            except Exception as e:
+                logger.warning("%s not usable (%s); leaving it out", filename, e)
+                self.models[name] = None
+        self.scaler = self._load_pickle("scaler.pkl") or RobustScaler()
         try:
-            # XGBoost models
-            xgb_rug_path = self.model_dir / "xgboost_rug.pkl"
-            if xgb_rug_path.exists():
-                self.models['xgboost_rug'] = joblib.load(xgb_rug_path)
-            else:
-                self.models['xgboost_rug'] = self._create_xgboost_model()
-                
-            xgb_pump_path = self.model_dir / "xgboost_pump.pkl"
-            if xgb_pump_path.exists():
-                self.models['xgboost_pump'] = joblib.load(xgb_pump_path)
-            else:
-                self.models['xgboost_pump'] = self._create_xgboost_model()
-                
-            # LightGBM models
-            lgb_rug_path = self.model_dir / "lightgbm_rug.pkl"
-            if lgb_rug_path.exists():
-                self.models['lightgbm_rug'] = joblib.load(lgb_rug_path)
-            else:
-                self.models['lightgbm_rug'] = self._create_lightgbm_model()
-                
-            lgb_pump_path = self.model_dir / "lightgbm_pump.pkl"
-            if lgb_pump_path.exists():
-                self.models['lightgbm_pump'] = joblib.load(lgb_pump_path)
-            else:
-                self.models['lightgbm_pump'] = self._create_lightgbm_model()
-                
-            # Random Forest
-            rf_path = self.model_dir / "random_forest.pkl"
-            if rf_path.exists():
-                self.models['random_forest'] = joblib.load(rf_path)
-            else:
-                self.models['random_forest'] = self._create_random_forest_model()
-                
-            # Gradient Boosting
-            gb_path = self.model_dir / "gradient_boosting.pkl"
-            if gb_path.exists():
-                self.models['gradient_boosting'] = joblib.load(gb_path)
-            else:
-                self.models['gradient_boosting'] = self._create_gradient_boosting_model()
-                
-            # LSTM — a stale/incompatible checkpoint (e.g. trained on a
-            # different feature width) must NOT crash the whole ensemble load.
-            # Fall back to a freshly-initialized model and keep going.
-            self.models['lstm'] = LSTMPricePredictor()
-            lstm_path = self.model_dir / "lstm_model.pt"
-            if lstm_path.exists():
-                try:
-                    self.models['lstm'].load_state_dict(torch.load(lstm_path))
-                    self.models['lstm'].eval()
-                except Exception as e:
-                    print(f"LSTM checkpoint incompatible ({e}); using fresh LSTM")
-                    self.models['lstm'] = LSTMPricePredictor()
+            self.feature_names = json.loads((self.model_dir / "features.json").read_text())
+        except (OSError, ValueError):
+            self.feature_names = []
+        if self.calibrated_predictions_enabled:
+            self._load_calibrated_models()
+        logger.info("ensemble: %s", 'trained artifacts loaded' if self.is_trained
+                    else 'no trained artifacts, predictions unavailable')
 
-            # Transformer — same fail-soft policy.
-            self.models['transformer'] = TransformerPredictor()
-            transformer_path = self.model_dir / "transformer_model.pt"
-            if transformer_path.exists():
-                try:
-                    self.models['transformer'].load_state_dict(torch.load(transformer_path))
-                    self.models['transformer'].eval()
-                except Exception as e:
-                    print(f"Transformer checkpoint incompatible ({e}); using fresh Transformer")
-                    self.models['transformer'] = TransformerPredictor()
-                
-            # Isolation Forest for anomaly detection
-            iso_path = self.model_dir / "isolation_forest.pkl"
-            if iso_path.exists():
-                self.models['isolation_forest'] = joblib.load(iso_path)
-            else:
-                self.models['isolation_forest'] = IsolationForest(
-                    contamination=0.1,
-                    random_state=42
-                )
-                
-            # Load scaler
-            scaler_path = self.model_dir / "scaler.pkl"
-            if scaler_path.exists():
-                self.scaler = joblib.load(scaler_path)
-                
-            # Load feature names
-            features_path = self.model_dir / "features.json"
-            if features_path.exists():
-                with open(features_path, 'r') as f:
-                    self.feature_names = json.load(f)
-
-            # AI-Q-05: load calibrated wrappers IF the flag is on. See
-            # `_load_calibrated_models` for the filename-pattern fallback.
-            if self.calibrated_predictions_enabled:
-                self._load_calibrated_models()
-
+    def _load_pickle(self, filename: str):
+        path = self.model_dir / filename
+        if not path.exists():
+            return None
+        try:
+            return joblib.load(path)
         except Exception as e:
-            print(f"Error loading models: {e}")
-            # Initialize with default models if loading fails
-            self._initialize_default_models()
+            logger.warning("%s not usable (%s); leaving it out", filename, e)
+            return None
 
-    def _initialize_default_models(self) -> None:
-        """Fail-soft fallback: build every model fresh (untrained) so the
-        ensemble object is structurally complete even when artifacts are
-        missing or unreadable. The scaler stays an unfitted RobustScaler — at
-        inference `_predict_from_features` raises NotFittedError, which
-        `predict_decoupled` catches and degrades to the neutral result, so the
-        engine's `_is_trustworthy_ml_result` rejects it and uses the heuristic
-        fallback (see ml/CLAUDE.md). No crash, no fabricated confident signal.
-        """
-        self.models['xgboost_rug'] = self._create_xgboost_model()
-        self.models['xgboost_pump'] = self._create_xgboost_model()
-        self.models['lightgbm_rug'] = self._create_lightgbm_model()
-        self.models['lightgbm_pump'] = self._create_lightgbm_model()
-        self.models['random_forest'] = self._create_random_forest_model()
-        self.models['gradient_boosting'] = self._create_gradient_boosting_model()
-        self.models['lstm'] = LSTMPricePredictor()
-        self.models['transformer'] = TransformerPredictor()
-        self.models['isolation_forest'] = IsolationForest(
-            contamination=0.1, random_state=42
-        )
-        # Unfitted scaler -> inference degrades to heuristic fallback safely.
-        self.scaler = RobustScaler()
-        self.feature_names = []
+    @property
+    def is_trained(self) -> bool:
+        """At least one fitted pump and one fitted rug model behind a fitted scaler."""
+        def fitted(name):
+            if self.models.get(name) is None:
+                return False
+            try:
+                check_is_fitted(self.models[name])
+                return True
+            except Exception:
+                return False
+        try:
+            check_is_fitted(self.scaler)
+        except Exception:
+            return False
+        return (any(map(fitted, ('xgboost_pump', 'lightgbm_pump', 'random_forest')))
+                and any(map(fitted, ('xgboost_rug', 'lightgbm_rug'))))
 
     # Eligible model names for AI-Q-05 calibration. Class-level so the
     # loader / persist helper / inference path stay in sync.
@@ -859,37 +681,13 @@ class EnsemblePredictor:
             Dictionary with prediction results
         """
         try:
-            # Import at runtime to avoid circular dependency
-            import sys
-            from pathlib import Path
-            
-            # Add parent directory to path if needed
-            current_dir = Path(__file__).parent
-            project_root = current_dir.parent.parent
-            if str(project_root) not in sys.path:
-                sys.path.insert(0, str(project_root))
-            
             from data.collectors.dexscreener import DexScreenerCollector
-            from config.config_manager import ConfigManager
-            
-            # ============================================
-            # FIX: Create config dict for DexScreenerCollector
-            # ============================================
-            config = {
-                'api_key': '',
-                'chains': ['ethereum', 'bsc', 'polygon', 'arbitrum', 'base'],
-                'rate_limit': 100,
-                'cache_duration': 60,
-                'min_liquidity': 10000,
-                'min_volume': 5000,
-                'max_age_hours': 24
-            }
-            
-            # Fetch token data - NOW WITH CONFIG PARAMETER
-            collector = DexScreenerCollector(config)
-            await collector.initialize()
-            token_data = await collector.get_token_info(token, chain)
-            
+            collector = DexScreenerCollector({})
+            try:
+                token_data = await collector.get_token_info(token, chain)
+            finally:
+                await collector.close()
+
             # Extract features and get prediction. cache_key feeds the
             # AI-Q-07 per-token LSTM rolling buffer; harmless when the
             # toggle is off.
@@ -968,7 +766,7 @@ class EnsemblePredictor:
             del buf[: len(buf) - seq_len]
         return np.asarray(buf, dtype=np.float32)
 
-    def _lstm_build_input(self, window: np.ndarray) -> 'torch.Tensor':
+    def _lstm_build_input(self, window: np.ndarray):
         """Pad or pass-through window to shape (1, T, F) for the LSTM.
 
         Pads with the earliest row (edge-pad) when buffer is shorter than
@@ -982,189 +780,70 @@ class EnsemblePredictor:
         if cur < seq_len:
             pad_rows = np.tile(window[0:1, :], (seq_len - cur, 1))
             window = np.concatenate([pad_rows, window], axis=0)
+        import torch
         return torch.from_numpy(window).float().unsqueeze(0)  # (1, T, F)
 
-    # Rename existing predict method to _predict_from_features:
+    # Which models vote on what, and with which weight. Random forest and
+    # gradient boosting are trained on the pump label only: "not a pump" is not
+    # "a rug", so they have no say on rug risk.
+    _PUMP_VOTES = {'xgboost_pump': 0.2, 'lightgbm_pump': 0.15, 'random_forest': 0.15,
+                   'gradient_boosting': 0.15, 'lstm': 0.2, 'transformer': 0.15}
+    _RUG_VOTES = {'xgboost_rug': 0.2, 'lightgbm_rug': 0.15, 'lstm': 0.2, 'transformer': 0.15}
+
     async def _predict_from_features(self, features: np.ndarray,
                                      cache_key: Optional[str] = None,
                                      ) -> PredictionResult:
-        """
-        Internal method for making predictions from feature array
-        (This is the current predict method, just renamed)
-        """
-        # ... existing implementation ...
-        try:
-            # Convert to numpy array if needed
-            if isinstance(features, dict):
-                features = self.extract_features(features)
-                
-            # Ensure 2D array
-            if len(features.shape) == 1:
-                features = features.reshape(1, -1)
-                
-            # Scale features
-            features_scaled = self.scaler.transform(features)
-            
-            # Get predictions from all models
-            predictions = {}
-            
-            # Tree-based models. AI-Q-05: route through
-            # `calibrated_predict_proba` so when the operator flips
-            # `ai_calibrated_predictions_enabled` on AND a
-            # `calibrated_<name>.pkl` sidecar is loaded, the ensemble
-            # consumes calibrated probabilities (Brier-improved for
-            # downstream confidence_threshold gating). Helper falls back
-            # to the raw booster otherwise — numerically identical to
-            # pre-AI-Q-05 when the flag is off.
-            predictions['xgboost_rug'] = self.calibrated_predict_proba(
-                'xgboost_rug', features_scaled
-            )
-            predictions['xgboost_pump'] = self.calibrated_predict_proba(
-                'xgboost_pump', features_scaled
-            )
-            predictions['lightgbm_rug'] = self.calibrated_predict_proba(
-                'lightgbm_rug', features_scaled
-            )
-            predictions['lightgbm_pump'] = self.calibrated_predict_proba(
-                'lightgbm_pump', features_scaled
-            )
-            # RF / GB use pump as primary target — derive rug as 1-pump.
-            predictions['random_forest_pump'] = self.calibrated_predict_proba(
-                'random_forest', features_scaled
-            )
-            predictions['random_forest_rug'] = (
-                1 - predictions['random_forest_pump']
-            )
-            predictions['gradient_boosting_pump'] = (
-                self.calibrated_predict_proba(
-                    'gradient_boosting', features_scaled
-                )
-            )
-            predictions['gradient_boosting_rug'] = (
-                1 - predictions['gradient_boosting_pump']
-            )
-                
-            # Neural network predictions
-            # AI-Q-07: when the rolling buffer is enabled AND we have a
-            # cache_key, feed real (1, seq_len, F) inputs to LSTM and
-            # Transformer. Both nets were trained on multi-step
-            # sequences; the legacy (1, 1, F) shape made their hidden
-            # state degenerate (1-step unroll) and silently emitted
-            # noise. Backward-compat path (no key OR toggle off) keeps
-            # the old shape.
-            use_seq = (
-                self.lstm_rolling_buffer_enabled and cache_key is not None
-            )
-            if use_seq:
-                window = self._lstm_push_features(cache_key, features_scaled)
-                seq_input = self._lstm_build_input(window)
-            else:
-                seq_input = None
+        """Weighted vote of the trained models. Raises when there are none."""
+        if isinstance(features, dict):
+            features = self.extract_features(features)
+        if not self.is_trained:
+            raise RuntimeError("ensemble is not trained")
+        if features.ndim == 1:
+            features = features.reshape(1, -1)
+        scaled = self.scaler.transform(features)
 
-            if self.models['lstm'] is not None:
-                with torch.no_grad():
-                    lstm_in = (
-                        seq_input
-                        if seq_input is not None
-                        else torch.FloatTensor(features_scaled).unsqueeze(0)
-                    )
-                    lstm_output = self.models['lstm'](lstm_in)
-                    predictions['lstm_pump'] = lstm_output[0][0].item()
-                    predictions['lstm_rug'] = lstm_output[0][1].item()
-                    predictions['lstm_return'] = lstm_output[0][2].item()
-            else:
-                predictions['lstm_pump'] = 0.5
-                predictions['lstm_rug'] = 0.5
-                predictions['lstm_return'] = 0.0
+        pump = {n: self.calibrated_predict_proba(n, scaled)
+                for n in self._PUMP_VOTES if n in self._TREE_MODELS and self.models[n] is not None}
+        rug = {n: self.calibrated_predict_proba(n, scaled)
+               for n in self._RUG_VOTES if n in self._TREE_MODELS and self.models[n] is not None}
+        returns = []
+        networks = [n for n in self._NEURAL_FILES if self.models[n] is not None]
+        if networks:
+            from ml.models.neural import run_network
+            sequence = scaled.reshape(1, 1, -1)
+            if self.lstm_rolling_buffer_enabled and cache_key is not None:
+                sequence = self._lstm_build_input(self._lstm_push_features(cache_key, scaled))
+            for name in networks:
+                pump[name], rug[name], value = run_network(self.models[name], sequence)
+                returns.append(value)
 
-            if self.models['transformer'] is not None:
-                with torch.no_grad():
-                    trans_in = (
-                        seq_input
-                        if seq_input is not None
-                        else torch.FloatTensor(features_scaled).unsqueeze(0)
-                    )
-                    trans_output = self.models['transformer'](trans_in)
-                    predictions['transformer_pump'] = trans_output[0][0].item()
-                    predictions['transformer_rug'] = trans_output[0][1].item()
-                    predictions['transformer_return'] = trans_output[0][2].item()
-            else:
-                predictions['transformer_pump'] = 0.5
-                predictions['transformer_rug'] = 0.5
-                predictions['transformer_return'] = 0.0
-                
-            # Anomaly detection
-            if self.models['isolation_forest'] is not None:
-                anomaly_score = self.models['isolation_forest'].decision_function(features_scaled)[0]
-                predictions['anomaly'] = 1 / (1 + np.exp(-anomaly_score))  # Convert to probability
-            else:
-                predictions['anomaly'] = 0.5
-                
-            # Calculate ensemble predictions
-            pump_probability = self._calculate_weighted_average(
-                [predictions.get(k, 0.5) for k in ['xgboost_pump', 'lightgbm_pump', 
-                 'random_forest_pump', 'gradient_boosting_pump', 'lstm_pump', 'transformer_pump']],
-                [0.2, 0.15, 0.15, 0.15, 0.2, 0.15]
-            )
-            
-            rug_probability = self._calculate_weighted_average(
-                [predictions.get(k, 0.5) for k in ['xgboost_rug', 'lightgbm_rug',
-                 'random_forest_rug', 'gradient_boosting_rug', 'lstm_rug', 'transformer_rug']],
-                [0.2, 0.15, 0.15, 0.15, 0.2, 0.15]
-            )
-            
-            # Adjust for anomaly
-            if predictions['anomaly'] > 0.7:
+        pump_probability = self._calculate_weighted_average(
+            list(pump.values()), [self._PUMP_VOTES[n] for n in pump])
+        rug_probability = self._calculate_weighted_average(
+            list(rug.values()), [self._RUG_VOTES[n] for n in rug])
+        votes = {f'{n}:pump': v for n, v in pump.items()}
+        votes.update({f'{n}:rug': v for n, v in rug.items()})
+
+        if self.models['isolation_forest'] is not None:
+            # decision_function is negative for outliers.
+            anomaly = float(self.models['isolation_forest'].decision_function(scaled)[0])
+            votes['anomaly'] = anomaly
+            if anomaly < 0:
                 rug_probability = min(rug_probability * 1.3, 1.0)
-                pump_probability = pump_probability * 0.8
-                
-            # Calculate expected return
-            expected_return = np.mean([
-                predictions.get('lstm_return', 0),
-                predictions.get('transformer_return', 0),
-                (pump_probability - rug_probability) * 100  # Simple estimate
-            ])
-            
-            # Calculate confidence
-            model_agreement = 1 - np.std([v for k, v in predictions.items() if 'pump' in k])
-            confidence = min(model_agreement * 1.2, 1.0)  # Scale up slightly
-            
-            # Calculate risk-adjusted score
-            risk_adjusted_score = (pump_probability * expected_return) / (rug_probability + 0.1)
-            
-            # Estimate time to pump (hours)
-            time_to_pump = None
-            if pump_probability > 0.6:
-                # Simple estimation based on patterns
-                time_to_pump = max(1, 24 * (1 - pump_probability) * 2)
-                
-            # Get feature importance
-            feature_importance = self._get_feature_importance(features_scaled)
-            
-            return PredictionResult(
-                pump_probability=pump_probability,
-                rug_probability=rug_probability,
-                expected_return=expected_return,
-                confidence=confidence,
-                time_to_pump=time_to_pump,
-                risk_adjusted_score=risk_adjusted_score,
-                model_agreements=predictions,
-                feature_importance=feature_importance
-            )
-            
-        except Exception as e:
-            # Return neutral prediction on error
-            return PredictionResult(
-                pump_probability=0.5,
-                rug_probability=0.5,
-                expected_return=0.0,
-                confidence=0.1,
-                time_to_pump=None,
-                risk_adjusted_score=0.0,
-                model_agreements={},
-                feature_importance={}
-            )
-            
+                pump_probability *= 0.8
+
+        expected_return = float(np.mean(returns)) if returns else 0.0
+        return PredictionResult(
+            pump_probability=float(pump_probability),
+            rug_probability=float(rug_probability),
+            expected_return=expected_return,
+            confidence=float(max(0.0, 1 - np.std(list(pump.values())))),
+            time_to_pump=None,
+            risk_adjusted_score=float(pump_probability * expected_return / (rug_probability + 0.1)),
+            model_agreements=votes,
+            feature_importance=self._get_feature_importance(scaled),
+        )
+
     def _calculate_weighted_average(self, values: List[float], weights: List[float]) -> float:
         """Calculate weighted average of predictions"""
         if not values:
@@ -1264,18 +943,14 @@ class EnsemblePredictor:
             new_models['gradient_boosting'] = self._create_gradient_boosting_model()
             new_models['gradient_boosting'].fit(X_scaled, y_pump)
             
-            # Train neural networks if enough data
             if len(training_data) > 1000:
-                # Prepare data for neural networks
-                X_tensor = torch.FloatTensor(X_scaled)
-                y_tensor = torch.FloatTensor(np.column_stack([y_pump, y_rug, training_data.get('returns', np.zeros(len(y_pump)))]))
-                
-                # Train LSTM
-                new_models['lstm'] = await self._train_lstm(X_tensor, y_tensor)
-                
-                # Train Transformer
-                new_models['transformer'] = await self._train_transformer(X_tensor, y_tensor)
-                
+                from ml.models.neural import train_network
+                targets = np.column_stack([
+                    y_pump, y_rug, training_data.get('returns', np.zeros(len(y_pump)))])
+                for name in self._NEURAL_FILES:
+                    new_models[name] = await asyncio.to_thread(
+                        train_network, name, X_scaled, targets)
+
             # Train Isolation Forest
             new_models['isolation_forest'] = IsolationForest(contamination=0.1, random_state=42)
             new_models['isolation_forest'].fit(X_scaled)
@@ -1286,54 +961,6 @@ class EnsemblePredictor:
             print(f"Error retraining models: {e}")
             return {}
             
-    async def _train_lstm(self, X: torch.Tensor, y: torch.Tensor, epochs: int = 50) -> LSTMPricePredictor:
-        """Train LSTM model"""
-        model = LSTMPricePredictor(input_dim=X.shape[1])
-        optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
-        criterion = nn.MSELoss()
-        
-        # Create data loader
-        dataset = TensorDataset(X.unsqueeze(1), y)  # Add sequence dimension
-        dataloader = DataLoader(dataset, batch_size=32, shuffle=True)
-        
-        model.train()
-        for epoch in range(epochs):
-            total_loss = 0
-            for batch_X, batch_y in dataloader:
-                optimizer.zero_grad()
-                outputs = model(batch_X)
-                loss = criterion(outputs, batch_y)
-                loss.backward()
-                optimizer.step()
-                total_loss += loss.item()
-                
-        model.eval()
-        return model
-        
-    async def _train_transformer(self, X: torch.Tensor, y: torch.Tensor, epochs: int = 50) -> TransformerPredictor:
-        """Train Transformer model"""
-        model = TransformerPredictor(input_dim=X.shape[1])
-        optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
-        criterion = nn.MSELoss()
-        
-        # Create data loader
-        dataset = TensorDataset(X.unsqueeze(1), y)  # Add sequence dimension
-        dataloader = DataLoader(dataset, batch_size=32, shuffle=True)
-        
-        model.train()
-        for epoch in range(epochs):
-            total_loss = 0
-            for batch_X, batch_y in dataloader:
-                optimizer.zero_grad()
-                outputs = model(batch_X)
-                loss = criterion(outputs, batch_y)
-                loss.backward()
-                optimizer.step()
-                total_loss += loss.item()
-                
-        model.eval()
-        return model
-        
     async def update_models(self, new_models: Dict[str, Any]):
         """Update ensemble with new models"""
         for name, model in new_models.items():
@@ -1352,13 +979,11 @@ class EnsemblePredictor:
                 if self.models[name] is not None:
                     joblib.dump(self.models[name], self.model_dir / f"{name}.pkl")
                     
-            # Save PyTorch models
-            if self.models['lstm'] is not None:
-                torch.save(self.models['lstm'].state_dict(), self.model_dir / "lstm_model.pt")
-                
-            if self.models['transformer'] is not None:
-                torch.save(self.models['transformer'].state_dict(), self.model_dir / "transformer_model.pt")
-                
+            for name, filename in self._NEURAL_FILES.items():
+                if self.models[name] is not None:
+                    from ml.models.neural import save_network
+                    save_network(self.models[name], self.model_dir / filename)
+
             # Save scaler
             joblib.dump(self.scaler, self.model_dir / "scaler.pkl")
             
@@ -1368,47 +993,6 @@ class EnsemblePredictor:
                 
         except Exception as e:
             print(f"Error saving models: {e}")
-
-    # Add these methods to the EnsemblePredictor class in ensemble_model.py
-
-    async def predict_from_token(self, token: str, chain: str) -> Dict:
-        """
-        Wrapper method to match documented signature
-        Fetches token data and makes prediction
-        
-        Args:
-            token: Token address
-            chain: Blockchain network
-            
-        Returns:
-            Prediction results dictionary
-        """
-        # This would fetch token data from collectors
-        # For now, return a placeholder
-        from data.collectors.dexscreener import DexScreenerCollector
-        from config.config_manager import ConfigManager
-
-        # Initialize config if needed
-        config = ConfigManager(config_dir="config")
-        await config.initialize()
-
-        # Fetch token data
-        collector = DexScreenerCollector(config)  # ← Line 938 - This is CORRECT
-        token_data = await collector.get_token_info(token, chain)
-        
-        # Extract features and predict
-        features = self.extract_features(token_data)
-        result = await self.predict(features)
-        
-        return {
-            'token': token,
-            'chain': chain,
-            'pump_probability': result.pump_probability,
-            'rug_probability': result.rug_probability,
-            'expected_return': result.expected_return,
-            'confidence': result.confidence,
-            'risk_adjusted_score': result.risk_adjusted_score
-        }
 
     async def combine_predictions(self, predictions: List[Dict]) -> Dict:
         """
@@ -1528,107 +1112,6 @@ class EnsemblePredictor:
         
         # Log weight updates
         print(f"Updated model weights: {self.model_weights}")
-
-    async def predict_decoupled(
-        self,
-        token: str,
-        chain: str,
-        features,  # np.ndarray or nested dict
-    ) -> Dict:
-        """Prediction path that does NOT fetch token data (wave-13 port).
-
-        `features` may be either:
-          * a numpy array of pre-extracted features (preferred)
-          * a dict matching the nested schema extract_features() consumes
-
-        Returns a dict with pump_probability, rug_probability, confidence,
-        expected_return, model_agreements, feature_importance, error (on fail).
-        Errors surface the exception message in 'error' key and return neutral
-        0.5/0.5 rather than crashing the caller.
-        """
-        try:
-            if isinstance(features, dict):
-                feat_arr = self.extract_features(features)
-            else:
-                feat_arr = np.asarray(features, dtype=np.float32)
-            result = await self._predict_from_features(feat_arr)
-            return {
-                'token': token,
-                'chain': chain,
-                'pump_probability': result.pump_probability,
-                'rug_probability': result.rug_probability,
-                'expected_return': result.expected_return,
-                'confidence': result.confidence,
-                'time_to_pump': result.time_to_pump,
-                'risk_adjusted_score': result.risk_adjusted_score,
-                'model_agreements': result.model_agreements,
-                'feature_importance': result.feature_importance,
-                'timestamp': result.prediction_timestamp.isoformat(),
-                'source': 'decoupled',
-            }
-        except Exception as e:
-            return {
-                'token': token,
-                'chain': chain,
-                'pump_probability': 0.5,
-                'rug_probability': 0.5,
-                'expected_return': 0.0,
-                'confidence': 0.1,
-                'time_to_pump': None,
-                'risk_adjusted_score': 0.0,
-                'model_agreements': {},
-                'feature_importance': {},
-                'timestamp': datetime.now().isoformat(),
-                'source': 'decoupled',
-                'error': str(e),
-            }
-
-
-# Canonical feature name list (82 features, same order as extract_features).
-# Used by the offline trainer to guarantee train-time column order matches
-# inference-time order (no silent train/inference skew).
-ENSEMBLE_FEATURE_NAMES: List[str] = [
-    # price_data (8)
-    'current_price', 'price_change_1h', 'price_change_24h', 'price_change_7d',
-    'volatility_24h', 'price_std', 'price_skew', 'price_kurtosis',
-    # volume_data (7)
-    'volume_24h', 'volume_change_24h', 'buy_volume_ratio', 'large_trades_ratio',
-    'unique_traders_24h', 'avg_trade_size', 'volume_to_mcap_ratio',
-    # liquidity_data (5)
-    'total_liquidity', 'liquidity_change_24h', 'liquidity_locked_percent',
-    'liquidity_to_mcap_ratio', 'impermanent_loss_risk',
-    # holder_data (6)
-    'total_holders', 'holder_growth_24h', 'top_10_holders_percent',
-    'whale_count', 'avg_holding_time', 'holder_concentration_index',
-    # contract_data (7)
-    'is_verified', 'has_mint_function', 'has_pause_function',
-    'ownership_renounced', 'is_proxy', 'contract_age_days', 'transaction_count',
-    # social_data (7)
-    'twitter_followers', 'twitter_engagement_rate', 'telegram_members',
-    'telegram_growth_rate', 'reddit_mentions', 'sentiment_score', 'fomo_index',
-    # technical_data (10)
-    'rsi', 'macd', 'macd_signal', 'bollinger_upper', 'bollinger_lower',
-    'ema_9', 'ema_21', 'ema_50', 'obv', 'adx',
-    # risk_data (6)
-    'liquidity_risk', 'developer_risk', 'contract_risk', 'volume_risk',
-    'holder_risk', 'honeypot_probability',
-    # market_data (5)
-    'btc_correlation', 'eth_correlation', 'market_cap',
-    'fully_diluted_valuation', 'circulating_supply_percent',
-    # time_data (5)
-    'hour_of_day', 'day_of_week', 'days_since_launch',
-    'hours_since_ath', 'hours_since_atl',
-    # pattern_data (8)
-    'has_cup_handle', 'has_ascending_triangle', 'has_double_bottom',
-    'has_golden_cross', 'has_death_cross', 'trend_strength',
-    'support_level_distance', 'resistance_level_distance',
-    # mempool_data (4)
-    'pending_buy_volume', 'pending_sell_volume', 'large_pending_trades',
-    'sandwich_attack_risk',
-    # whale_data (4)
-    'whale_accumulation_score', 'whale_distribution_score',
-    'smart_money_flow', 'institutional_interest',
-]
 
 
 # Create alias for backward compatibility

@@ -21,6 +21,10 @@ SIDE_SELL = "sell"
 # Logistic squash scale: a +10% avg forward return maps to ~0.73.
 _RETURN_SQUASH_SCALE_PCT = 10.0
 
+# Pseudo-observations of "no skill" (50% hit rate, 0% return) mixed into every
+# wallet, so a short lucky streak stays near the 0.5 score of an unknown wallet.
+PRIOR_EVENTS = 6.0
+
 
 @dataclass(frozen=True)
 class WalletEvent:
@@ -40,12 +44,12 @@ class WalletEvent:
 class WalletScore:
     wallet: str
     chain: str
-    events_scored: int
+    events_scored: int              # independent bets: distinct (token, UTC day)
     total_buy_usd: float
-    avg_fwd_return_pct: float       # decay-weighted mean across marked horizons
-    hit_rate: float                 # decay-weighted share of events with >0 blended return
-    confidence: float               # 0..1, saturates at n_target events
-    score: float                    # 0..1 final
+    avg_fwd_return_pct: float       # decay-weighted, shrunk toward 0
+    hit_rate: float                 # decay-weighted, shrunk toward 0.5
+    confidence: float               # 0..1, saturates at n_target events (informative)
+    score: float                    # 0..1; 0.5 = indistinguishable from no skill
 
 
 @dataclass
@@ -98,52 +102,43 @@ def crowding_factor(n_wallets: int, soft_cap: int) -> float:
 def score_wallet(events: Sequence[WalletEvent], *, now_ts: float,
                  horizons_minutes: Sequence[int], half_life_days: float,
                  min_events: int, n_target: int) -> Optional[WalletScore]:
-    """Score one wallet by realized FORWARD return of its past BUY events.
+    """Score one wallet by the realized FORWARD return of its past BUYs.
 
-    An event is scorable only if (a) it is a buy, (b) its LONGEST horizon has
-    fully elapsed (``ts + max_h*60 <= now_ts`` — the no-look-ahead gate), and
-    (c) at least one horizon mark is present. Returns None below min_events.
+    A buy counts only once its LONGEST horizon has elapsed and at least one
+    horizon is marked. Buys of one token on one UTC day are one bet: ten clips
+    of the same pump are not ten pieces of evidence. None below min_events bets.
     """
     if not horizons_minutes:
         return None
     max_h_secs = max(horizons_minutes) * 60.0
-    scorable: List[WalletEvent] = []
+    bets: Dict[tuple, List[tuple]] = {}
+    total_buy = 0.0
     for e in events:
-        if e.side != SIDE_BUY:
+        if e.side != SIDE_BUY or e.ts + max_h_secs > now_ts:
             continue
-        if e.ts + max_h_secs > now_ts:      # horizon not elapsed: NEVER scored
+        marks = [e.fwd_returns_pct[h] for h in horizons_minutes if h in e.fwd_returns_pct]
+        if not marks:
             continue
-        marked = [h for h in horizons_minutes if h in e.fwd_returns_pct]
-        if not marked:
-            continue
-        scorable.append(e)
-    if len(scorable) < max(1, min_events):
+        bets.setdefault((e.token, int(e.ts // 86400)), []).append(
+            (e.ts, sum(marks) / len(marks)))
+        total_buy += e.amount_usd
+    if len(bets) < max(1, min_events):
         return None
 
-    w_sum = 0.0
-    ret_sum = 0.0
-    hit_sum = 0.0
-    total_buy = 0.0
-    for e in scorable:
-        w = decay_weight(e.ts, now_ts, half_life_days)
-        marked = [e.fwd_returns_pct[h] for h in horizons_minutes
-                  if h in e.fwd_returns_pct]
-        blended = sum(marked) / len(marked)
+    w_sum = ret_sum = hit_sum = 0.0
+    for obs in bets.values():
+        blended = sum(r for _, r in obs) / len(obs)
+        w = decay_weight(max(ts for ts, _ in obs), now_ts, half_life_days)
         w_sum += w
         ret_sum += w * blended
         hit_sum += w * (1.0 if blended > 0 else 0.0)
-        total_buy += e.amount_usd
-    if w_sum <= 0:
-        return None
-    avg_ret = ret_sum / w_sum
-    hit_rate = hit_sum / w_sum
-    confidence = min(1.0, len(scorable) / float(max(1, n_target)))
-    raw = 0.5 * hit_rate + 0.5 * _squash_return_pct(avg_ret)
-    first = scorable[0]
+    avg_ret = ret_sum / (w_sum + PRIOR_EVENTS)
+    hit_rate = (hit_sum + 0.5 * PRIOR_EVENTS) / (w_sum + PRIOR_EVENTS)
     return WalletScore(
-        wallet=first.wallet, chain=first.chain, events_scored=len(scorable),
+        wallet=events[0].wallet, chain=events[0].chain, events_scored=len(bets),
         total_buy_usd=total_buy, avg_fwd_return_pct=avg_ret, hit_rate=hit_rate,
-        confidence=confidence, score=raw * confidence,
+        confidence=min(1.0, len(bets) / float(max(1, n_target))),
+        score=0.5 * hit_rate + 0.5 * _squash_return_pct(avg_ret),
     )
 
 
@@ -226,7 +221,7 @@ def _selftest() -> None:
     s_lose = score_wallet(loser, **common)
     assert s_win is not None and s_lose is not None
     assert s_win.score > s_lose.score, "winner must outscore loser"
-    assert s_win.hit_rate == 1.0 and s_lose.hit_rate == 0.0
+    assert s_win.hit_rate > 0.5 > s_lose.hit_rate
 
     # 2. NO LOOK-AHEAD: a recent event whose longest horizon has NOT elapsed
     #    is excluded even if a (bogus) mark claims a future return.
@@ -237,9 +232,9 @@ def _selftest() -> None:
     assert abs(s_with.score - s_win.score) < 1e-12, "unelapsed event leaked"
 
     # 3. Unmarked + sell events never score; min_events floor returns None.
-    unmarked = [ev("w3", "TOKA", now - 5 * day, {}) for _ in range(5)]
-    sells = [ev("w3", "TOKA", now - 5 * day, {60: 9.0, 360: 9.0}, side=SIDE_SELL)
-             for _ in range(5)]
+    unmarked = [ev("w3", "TOKA", now - (5 + i) * day, {}) for i in range(5)]
+    sells = [ev("w3", "TOKA", now - (5 + i) * day, {60: 9.0, 360: 9.0}, side=SIDE_SELL)
+             for i in range(5)]
     assert score_wallet(unmarked + sells, **common) is None
     assert score_wallet(winner[:2], **common) is None  # below min_events
 

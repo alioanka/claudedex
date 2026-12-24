@@ -5,7 +5,7 @@ import logging
 from typing import Dict, List, Optional, Tuple, Any
 from decimal import Decimal
 from datetime import datetime, timedelta
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 from scipy import stats
@@ -14,9 +14,6 @@ from core.event_bus import EventBus
 from data.storage.database import DatabaseManager
 from data.storage.cache import CacheManager
 from ml.models.ensemble_model import EnsembleModel
-from analysis.rug_detector import RugDetector
-from analysis.liquidity_monitor import LiquidityMonitor
-from analysis.market_analyzer import MarketAnalyzer
 
 logger = logging.getLogger(__name__)
 
@@ -57,9 +54,9 @@ class TokenScorer:
         db_manager: DatabaseManager,
         cache_manager: CacheManager,
         event_bus: EventBus,
-        rug_detector: RugDetector,
-        liquidity_monitor: LiquidityMonitor,
-        market_analyzer: MarketAnalyzer,
+        rug_detector: Any,
+        liquidity_monitor: Any,
+        market_analyzer: Any,
         ml_model: Optional[EnsembleModel],
         config: Dict[str, Any]
     ):

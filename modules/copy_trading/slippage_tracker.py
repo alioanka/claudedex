@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import logging
 import statistics
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Optional, Sequence
 

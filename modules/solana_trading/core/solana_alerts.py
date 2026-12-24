@@ -19,7 +19,7 @@ class SolanaTradeAlert:
     """Trade alert data structure for Solana trades"""
     token_symbol: str
     token_mint: str
-    strategy: str  # 'jupiter', 'pumpfun', 'drift'
+    strategy: str  # 'jupiter', 'pumpfun'
     action: str  # 'entry', 'exit', 'sl_hit', 'tp_hit', 'time_exit', 'manual_close'
     entry_price: float
     exit_price: Optional[float] = None
@@ -97,7 +97,6 @@ class SolanaTelegramAlerts:
         strategy_map = {
             'jupiter': '🪐',  # Jupiter planet
             'pumpfun': '🚀',  # Rocket for meme tokens
-            'drift': '📊',    # Chart for perps
         }
         return strategy_map.get(strategy.lower(), '💎')
 
@@ -106,7 +105,6 @@ class SolanaTelegramAlerts:
         strategy_map = {
             'jupiter': 'JUPITER',
             'pumpfun': 'PUMP.FUN',
-            'drift': 'DRIFT',
         }
         return strategy_map.get(strategy.lower(), strategy.upper())
 
@@ -126,12 +124,6 @@ class SolanaTelegramAlerts:
                 return "🪐✨ *JUPITER ENTRY* ✨🪐"
             else:
                 return "🌙💫 *JUPITER EXIT* 💫🌙"
-        elif strategy_lower == 'drift':
-            # Drift: Blue/chart theme
-            if is_entry:
-                return "📊📈 *DRIFT ENTRY* 📈📊"
-            else:
-                return "📉📊 *DRIFT EXIT* 📊📉"
         else:
             if is_entry:
                 return "☀️ *SOLANA ENTRY*"
@@ -145,8 +137,6 @@ class SolanaTelegramAlerts:
             return "🟣🟣🟣🟣🟣"  # Purple for meme vibes
         elif strategy_lower == 'jupiter':
             return "🟠🟠🟠🟠🟠"  # Orange for Jupiter
-        elif strategy_lower == 'drift':
-            return "🔵🔵🔵🔵🔵"  # Blue for perps
         return "🟢🟢🟢🟢🟢"  # Green default
 
     def _format_entry_alert(self, alert: SolanaTradeAlert) -> str:
@@ -260,7 +250,6 @@ class SolanaTelegramAlerts:
 📊 Strategies:
   🪐 Jupiter: {self._escape_markdown(str(stats.get('jupiter_trades', 0)))} trades
   🚀 Pump\\.fun: {self._escape_markdown(str(stats.get('pumpfun_trades', 0)))} trades
-  📊 Drift: {self._escape_markdown(str(stats.get('drift_trades', 0)))} trades
 
 📍 Active Positions: {self._escape_markdown(str(stats.get('active_positions', 0)))}
 

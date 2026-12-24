@@ -1,27 +1,21 @@
 # ml/ — Models, feature contract, and retraining (operator guide)
 
 This module owns the offline ML training/inference for the DEX entry path.
-The live (DRY_RUN) consumer is `core/engine.py::TradingBotEngine`, which calls
+The live consumer is `core/engine.py::TradingBotEngine`, which calls
 `EnsemblePredictor.predict_decoupled()` via `_ml_predict_opportunity()`.
 
-## Current activation state (read this first)
+## Current state
 
-The ensemble runs in **honest heuristic fallback** until trained artifacts
-exist on disk. With no artifacts:
+No trained artifacts ship, so the ensemble has no opinion: `is_trained` is false,
+`predict_decoupled()` returns an `error`, and the engine trades without ML
+(`metadata.ml_source = 'none'`). Only fitted models vote; an untrained network
+is never consulted. Once trained, and only if the validation AUC reaches
+`ml_models.ml_quality_auc_floor`, the ensemble may veto an entry with a rug
+probability above 0.5. It never adds entries.
 
-1. `EnsemblePredictor()` is built with the default `model_dir="models/"`
-   (repo-root relative — NOT `ml/models/`).
-2. `load_models()` finds no `scaler.pkl`, so `self.scaler` stays an unfitted
-   `RobustScaler`.
-3. At inference, `_predict_from_features()` calls `self.scaler.transform(...)`
-   which raises `NotFittedError`. `predict_decoupled()` catches it and returns
-   the degenerate `{pump=0.5, rug=0.5, confidence=0.1, error=...}`.
-4. `engine._is_trustworthy_ml_result()` rejects that (error key + neutral 0.5)
-   and the engine uses the heuristic fallback, labelled
-   `metadata.ml_source = 'heuristic_fallback'`.
-
-**Fail-soft is confirmed working** — a missing/unfitted artifact never crashes
-the path and never fabricates a confident ML signal.
+torch is imported only in `ml/models/neural.py` and tensorflow only inside
+`PumpPredictor` when an LSTM is trained or loaded. Both are optional.
+Model files are pickles: load only files this bot wrote.
 
 ## The feature contract (critical — train must match inference)
 
@@ -43,27 +37,16 @@ canonical names, `retrain()` fills the gaps with `0.0` and prints which
 features were missing — review that warning; large gaps mean the model is
 under-fed even if it activates.
 
-## GAP CLOSED — `scripts/train_ensemble.py` trains + activates the ensemble
+## Training
 
-The former gap (no DB→canonical-82 pipeline; `retrain_models.py` wrote 3
-*separate* legacy models to `ml/models/`, never built `EnsemblePredictor`, never
-wrote the `models/` artifacts the engine reads → could not flip `ml_source` off
-`heuristic_fallback`) is **CLOSED** by `scripts/train_ensemble.py` (Wave-10).
-
-`scripts/retrain_models.py` is **superseded for the ensemble** (it still trains
-the legacy `PumpPredictor`/`RugClassifier`/`VolumeValidatorML` to `ml/models/` —
-not deleted, out of scope — but it does NOT produce the ensemble artifacts and
-does NOT activate the live DEX ML path). Use `train_ensemble.py` for the
-ensemble.
+`scripts/train_ensemble.py` trains the ensemble from closed trades.
 
 ### Feature parity (train == inference, by construction)
 
 The trainer does NOT copy the feature mapping. The live inference path and the
 trainer BOTH call the shared pure function
 `ml.feature_builder.build_ml_feature_dict(pair, risk_score, patterns)` →
-`EnsemblePredictor.extract_features` → the canonical 82-vector. `core/engine.py`
-`_build_ml_feature_dict` is now a thin wrapper around that shared function
-(byte-identical output — verified). The trainer wraps each stored
+`EnsemblePredictor.extract_features` → the canonical 82-vector. The trainer wraps each stored
 `trades.metadata.risk_score` *dict* in a `SimpleNamespace` so the same
 `getattr`/`hasattr` branch runs. No skew possible.
 
@@ -111,10 +94,7 @@ reindexing to canonical order.
    `SELECT value FROM config_settings WHERE config_type='ml_models' AND
    key='ensemble_version'` to see the live version.
 4. **Restart the DEX module** so `load_models()` re-reads `models/`.
-5. **Confirm activation:** watch the DEX log for the per-opportunity line
-   `🤖 ML[ensemble] conf=... pump=... rug=...`. When it reads `ML[ensemble]`
-   (not `ML[heuristic_fallback]`), the trained ensemble is live; the same
-   provenance is persisted at `metadata.ml_source == 'ensemble'`.
+5. **Confirm activation:** new trades carry `metadata.ml_source == 'ensemble'`.
 6. **Keep DRY_RUN = true.** Activating the ensemble must NOT be paired with
    enabling LIVE — validate the signal in DRY_RUN first. The trainer itself is
    offline/analytical and never places trades or alters DRY_RUN.

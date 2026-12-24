@@ -15,11 +15,10 @@ Features:
 - Manual blacklist management
 """
 
-import asyncio
 import json
 import logging
 import re
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Dict, List, Optional, Set, Tuple
 from dataclasses import dataclass, field
 
@@ -117,9 +116,6 @@ class ScamBlacklist:
         self.rapid_crashes_blocked = 0
         self.pattern_matches_blocked = 0
 
-        # Rate limiting for database updates
-        self._last_db_sync = datetime.now()
-        self._db_sync_interval = timedelta(minutes=5)
         self._pending_writes: List[BlacklistEntry] = []
 
         logger.info("🚫 Scam Blacklist Engine initialized")
@@ -258,21 +254,9 @@ class ScamBlacklist:
         if loss_pct:
             logger.warning(f"   Loss: {loss_pct:.1f}%")
 
-        # Sync to database if interval passed
-        await self._maybe_sync_to_db()
+        await self._sync_to_db()
 
         return True
-
-    async def _maybe_sync_to_db(self):
-        """Sync pending writes to database if interval passed"""
-        if not self.db_pool or not self._pending_writes:
-            return
-
-        now = datetime.now()
-        if now - self._last_db_sync < self._db_sync_interval:
-            return
-
-        await self._sync_to_db()
 
     async def _sync_to_db(self):
         """Force sync pending writes to database"""
@@ -296,7 +280,6 @@ class ScamBlacklist:
 
             logger.info(f"💾 Synced {len(self._pending_writes)} blacklist entries to database")
             self._pending_writes = []
-            self._last_db_sync = datetime.now()
 
         except Exception as e:
             logger.error(f"Error syncing blacklist to database: {e}")

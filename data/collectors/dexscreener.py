@@ -1,1235 +1,498 @@
 """
-DexScreener API Integration
-Real-time DEX data collection and monitoring
+Chain-scoped DEX pair discovery and pricing.
+
+DexScreener's public API has no "list pairs on chain X" endpoint: its boost and
+profile lists are global and almost entirely Solana. Candidates are therefore
+collected per chain from GeckoTerminal (trending + new pools) together with the
+matching DexScreener boosts/profiles/search hits, then enriched in one batched
+DexScreener call so every pair carries the same fields and is priced by the
+same source that later monitors it.
 """
 
 import asyncio
-import aiohttp
-from typing import Dict, List, Optional, Any, AsyncGenerator
-from datetime import datetime, timedelta
-import json
-from dataclasses import dataclass, field
+import logging
+import re
 import time
-from collections import deque
-import numpy as np
+from collections import OrderedDict, deque
+from datetime import datetime, timezone
+from typing import Any, Dict, Iterable, List, Optional
 
-@dataclass
-class TokenPair:
-    """Token pair data structure"""
-    chain_id: str
-    dex_id: str
-    pair_address: str
-    base_token: Dict
-    quote_token: Dict
-    price_native: float
-    price_usd: float
-    liquidity_usd: float
-    liquidity_base: float
-    liquidity_quote: float
-    volume_24h: float
-    volume_change_24h: float
-    price_change_24h: float
-    price_change_1h: float
-    price_change_5m: float
-    trades_24h: int
-    buyers_24h: int
-    sellers_24h: int
-    created_at: int
-    pair_created_at: datetime
-    info: Dict = field(default_factory=dict)
-    
-    @property
-    def age_hours(self) -> float:
-        """Get pair age in hours"""
-        return (datetime.now() - self.pair_created_at).total_seconds() / 3600
-        
-    @property
-    def buy_sell_ratio(self) -> float:
-        """Calculate buy/sell ratio"""
-        total = self.buyers_24h + self.sellers_24h
-        if total == 0:
-            return 0.5
-        return self.buyers_24h / total
+import aiohttp
+
+logger = logging.getLogger(__name__)
+
+DEXSCREENER_URL = "https://api.dexscreener.com"
+GECKOTERMINAL_URL = "https://api.geckoterminal.com/api/v2"
+
+BATCH_SIZE = 30  # DexScreener's documented per-call address limit
+_ADDRESS_RE = re.compile(r"^[A-Za-z0-9]{20,66}$")
+
+# Assets that are quote currencies or pegs, never a trade target.
+_MAJOR_SYMBOLS = {
+    'ETH', 'WETH', 'BNB', 'WBNB', 'SOL', 'WSOL', 'POL', 'WPOL', 'MATIC', 'WMATIC',
+    'AVAX', 'WAVAX', 'PLS', 'WPLS', 'MON', 'WMON', 'FTM', 'WFTM', 'CRO', 'WCRO',
+    'BTC', 'WBTC', 'CBBTC', 'BTCB', 'TBTC',
+    'USDC', 'USDT', 'USDC.E', 'USDT0', 'USDBC', 'DAI', 'BUSD', 'FDUSD', 'USDE', 'SUSDE',
+    'USDS', 'USD1', 'PYUSD', 'FRAX', 'LUSD', 'CRVUSD', 'GHO', 'TUSD', 'EURC',
+    'STETH', 'WSTETH', 'CBETH', 'RETH', 'WEETH', 'EZETH', 'METH',
+}
+
+
+def _num(value: Any, default: float = 0.0) -> float:
+    """API numbers arrive as strings, numbers or null."""
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return default
+    return out if out == out and abs(out) != float('inf') else default
+
+
+class _RateLimiter:
+    """Sliding 60s window, safe for concurrent callers, with a 429 cool-down."""
+
+    def __init__(self, per_minute: int):
+        self.per_minute = max(1, int(per_minute))
+        self._times: deque = deque()
+        self._lock = asyncio.Lock()
+        self._blocked_until = 0.0
+
+    def penalise(self, seconds: float) -> None:
+        self._blocked_until = max(self._blocked_until, time.monotonic() + seconds)
+
+    async def acquire(self) -> None:
+        async with self._lock:
+            while True:
+                now = time.monotonic()
+                while self._times and self._times[0] <= now - 60:
+                    self._times.popleft()
+                wait = self._blocked_until - now
+                if wait <= 0 and len(self._times) < self.per_minute:
+                    self._times.append(now)
+                    return
+                if wait <= 0:
+                    wait = self._times[0] + 60 - now
+                await asyncio.sleep(max(wait, 0.01))
+
+
+class _TTLCache:
+    def __init__(self, max_entries: int = 2000):
+        self._data: OrderedDict = OrderedDict()
+        self._max = max_entries
+
+    def get(self, key, ttl: float):
+        hit = self._data.get(key)
+        if hit is None or time.monotonic() - hit[1] >= ttl:
+            return None
+        return hit[0]
+
+    def put(self, key, value) -> None:
+        self._data[key] = (value, time.monotonic())
+        self._data.move_to_end(key)
+        while len(self._data) > self._max:
+            self._data.popitem(last=False)
+
+    def __len__(self):
+        return len(self._data)
+
 
 class DexScreenerCollector:
-    """DexScreener data collector"""
-    
-    def __init__(self, config: Dict):
-        """
-        Initialize DexScreener collector
-        
-        Args:
-            config: Configuration dictionary
-        """
-        self.config = config
-        self.api_key = config.get('api_key', '')
-        self.base_url = "https://api.dexscreener.com"
-        
-        # Rate limiting
-        self.rate_limit = config.get('rate_limit', 100)
-        self.request_times = deque(maxlen=self.rate_limit)
-        
-        # Caching
-        self.cache = {}
-        self.cache_duration = config.get('cache_duration', 60)  # seconds
-        
-        # Monitoring
-        self.monitored_pairs = set()
-        self.new_pairs_queue = asyncio.Queue()
-        
-        # Filters
-        self.min_liquidity = config.get('min_liquidity', 10000)
-        self.min_volume = config.get('min_volume', 5000)
-        self.max_age_hours = config.get('max_age_hours', 24)
-        self.chains = config.get('chains', ['ethereum', 'bsc', 'polygon', 'arbitrum', 'base', 'solana'])
-        
-        # Session
-        self.session: Optional[aiohttp.ClientSession] = None
-        
-        # Statistics
-        self.stats = {
-            'total_requests': 0,
-            'successful_requests': 0,
-            'failed_requests': 0,
-            'pairs_found': 0,
-            'pairs_filtered': 0
-        }
+    """Pair discovery (per chain) and pair/token pricing."""
 
-    # Add this class-level constant after __init__:
     CHAIN_MAPPING = {
-        # EVM chains
-        'ethereum': 'ethereum',
-        'eth': 'ethereum',
-        'bsc': 'bsc',
-        'bnb': 'bsc',
-        'polygon': 'polygon',
-        'matic': 'polygon',
-        'arbitrum': 'arbitrum',
-        'arb': 'arbitrum',
-        'base': 'base',
-        'optimism': 'optimism',
-        'op': 'optimism',
-        'avalanche': 'avalanche',
-        'avax': 'avalanche',
-        'pulsechain': 'pulsechain',
-        'pls': 'pulsechain',
-        'fantom': 'fantom',
-        'ftm': 'fantom',
-        'cronos': 'cronos',
-        'cro': 'cronos',
-
-        # Monad - Supported by DexScreener since November 2025
-        'monad': 'monad',
-
-        # Solana - IMPORTANT: DexScreener uses 'solana' (lowercase)
-        'solana': 'solana',
-        'sol': 'solana',
+        'eth': 'ethereum', 'bnb': 'bsc', 'matic': 'polygon', 'arb': 'arbitrum',
+        'op': 'optimism', 'avax': 'avalanche', 'pls': 'pulsechain',
+        'ftm': 'fantom', 'cro': 'cronos', 'sol': 'solana',
     }
 
-    def _normalize_chain(self, chain: str) -> str:
-        """
-        Normalize chain name for DexScreener API
-        
-        Args:
-            chain: Chain name (can be 'solana', 'SOL', 'Solana', etc.)
-            
-        Returns:
-            Normalized chain name for API
-        """
-        chain_lower = chain.lower()
-        return self.CHAIN_MAPPING.get(chain_lower, chain_lower)
+    GECKO_NETWORKS = {
+        'ethereum': 'eth', 'bsc': 'bsc', 'polygon': 'polygon_pos',
+        'arbitrum': 'arbitrum', 'base': 'base', 'optimism': 'optimism',
+        'avalanche': 'avax', 'solana': 'solana', 'pulsechain': 'pulsechain',
+        'monad': 'monad', 'fantom': 'ftm', 'cronos': 'cro',
+    }
+
+    # Wrapped-native symbol used for the search fallback.
+    _SEARCH_QUOTES = {
+        'ethereum': 'WETH', 'base': 'WETH', 'arbitrum': 'WETH', 'optimism': 'WETH',
+        'bsc': 'WBNB', 'polygon': 'WPOL', 'avalanche': 'WAVAX', 'solana': 'SOL',
+        'pulsechain': 'WPLS', 'monad': 'WMON', 'fantom': 'WFTM', 'cronos': 'WCRO',
+    }
+
+    # (liquidity USD, 24h volume USD) floors below which a pair is not worth enriching.
+    _CHAIN_FLOORS = {
+        'ethereum': (10_000, 5_000), 'arbitrum': (10_000, 5_000),
+        'base': (5_000, 2_000), 'solana': (5_000, 2_000), 'monad': (5_000, 2_000),
+        'pulsechain': (2_000, 1_000), 'bsc': (1_000, 1_000), 'polygon': (1_000, 1_000),
+        'fantom': (1_000, 1_000), 'cronos': (1_000, 1_000),
+    }
+
+    PRICE_TTL_S = 3.0  # stop-loss polling runs every 3-5s; older quotes are stale
+
+    def __init__(self, config: Optional[Dict] = None):
+        config = config or {}
+        self.config = config
+        self.discovery_ttl = _num(config.get('cache_duration'), 60)
+        self.min_liquidity = _num(config.get('min_liquidity'), 10_000)
+        self.min_volume = _num(config.get('min_volume'), 5_000)
+        # 0 disables the age ceiling.
+        self.max_age_hours = _num(config.get('max_age_hours'), 24)
+
+        self._cache = _TTLCache()
+        self._limits = {
+            DEXSCREENER_URL: _RateLimiter(min(int(_num(config.get('rate_limit'), 240)), 280)),
+            GECKOTERMINAL_URL: _RateLimiter(int(_num(config.get('gecko_rate_limit'), 25))),
+        }
+        self.session: Optional[aiohttp.ClientSession] = None
+        self._last_ok: Dict[str, float] = {}
+        self._last_warn = 0.0
+        self.stats = {
+            'total_requests': 0, 'successful_requests': 0, 'failed_requests': 0,
+            'rate_limited': 0, 'pairs_found': 0, 'pairs_filtered': 0,
+        }
+
+    # ---- lifecycle ------------------------------------------------------
 
     async def initialize(self):
-        """Initialize the collector"""
-        if not self.session or self.session.closed:
-            timeout = aiohttp.ClientTimeout(total=30)
-            self.session = aiohttp.ClientSession(timeout=timeout)
+        if self.session is None or self.session.closed:
+            self.session = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=15, connect=5),
+                headers={'Accept': 'application/json'},
+            )
 
     async def close(self):
-        """Close the collector"""
-        if self.session and not self.session.closed:
+        if self.session is not None and not self.session.closed:
             await self.session.close()
-            self.session = None  # Clear reference to allow recreation
+        self.session = None
 
-    async def _ensure_session(self):
-        """Ensure session is available and not closed"""
-        if not self.session or self.session.closed:
+    def get_stats(self) -> Dict:
+        return dict(self.stats)
+
+    def price_feed_up(self, within_s: float = 60.0) -> bool:
+        """True when DexScreener answered recently. Lets a caller tell "this
+        pair is gone" apart from "the API is unreachable"."""
+        last = self._last_ok.get(DEXSCREENER_URL)
+        return last is not None and time.monotonic() - last <= within_s
+
+    async def test_connection(self) -> bool:
+        """One cheap request against a pool that has existed since 2021."""
+        pair = await self.get_pair_data(
+            '0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640', 'ethereum')
+        return pair is not None
+
+    def _normalize_chain(self, chain: str) -> str:
+        chain = (chain or '').strip().lower()
+        return self.CHAIN_MAPPING.get(chain, chain)
+
+    # ---- HTTP -----------------------------------------------------------
+
+    async def _make_request(self, endpoint: str, params: Optional[Dict] = None,
+                            base: str = DEXSCREENER_URL) -> Any:
+        """GET JSON; None on any failure. One retry after a 429/5xx."""
+        limiter = self._limits[base]
+        url = f"{base}/{endpoint.lstrip('/')}"
+        for attempt in range(2):
             await self.initialize()
-            
-    async def _rate_limit(self):
-        """Implement rate limiting"""
-        now = time.time()
-        
-        # Remove old requests outside the window
-        while self.request_times and self.request_times[0] < now - 60:
-            self.request_times.popleft()
-            
-        # Check if we need to wait
-        if len(self.request_times) >= self.rate_limit:
-            sleep_time = 60 - (now - self.request_times[0])
-            if sleep_time > 0:
-                await asyncio.sleep(sleep_time)
-                
-        self.request_times.append(now)
-        
-    async def _make_request(self, endpoint: str, params: Dict = None) -> Optional[Dict]:
-        """
-        Make API request with error handling
-
-        Args:
-            endpoint: API endpoint (without base URL)
-            params: Query parameters
-
-        Returns:
-            Response data or None
-        """
-        # Ensure session is available before making request
-        await self._ensure_session()
-        await self._rate_limit()
-
-        # Remove any leading slashes from endpoint
-        endpoint = endpoint.lstrip('/')
-
-        url = f"{self.base_url}/{endpoint}"
-        headers = {}
-
-        if self.api_key:
-            headers['X-API-KEY'] = self.api_key
-
-        try:
+            await limiter.acquire()
             self.stats['total_requests'] += 1
-
-            async with self.session.get(url, params=params, headers=headers) as response:
-                if response.status == 200:
-                    self.stats['successful_requests'] += 1
-                    data = await response.json()
-                    return data
-                else:
+            try:
+                async with self.session.get(url, params=params) as response:
+                    if response.status == 200:
+                        data = await response.json(content_type=None)
+                        self.stats['successful_requests'] += 1
+                        self._last_ok[base] = time.monotonic()
+                        return data
                     self.stats['failed_requests'] += 1
-                    print(f"API request failed: {response.status} - URL: {url}")
-                    return None
+                    if response.status == 404:
+                        # The host is up; it just does not know this address.
+                        self._last_ok[base] = time.monotonic()
+                        return None
+                    if response.status == 429:
+                        self.stats['rate_limited'] += 1
+                        limiter.penalise(min(max(
+                            _num(response.headers.get('Retry-After'), 10), 1), 60))
+                    elif response.status < 500:
+                        self._warn(f"HTTP {response.status} for {url}")
+                        return None
+                    self._warn(f"HTTP {response.status} for {url}")
+            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, OSError) as e:
+                self.stats['failed_requests'] += 1
+                self._warn(f"{type(e).__name__} for {url}: {e}")
+            if attempt == 0:
+                await asyncio.sleep(1)
+        return None
 
-        except asyncio.TimeoutError:
-            self.stats['failed_requests'] += 1
-            print("Request timeout")
-            return None
-        except Exception as e:
-            self.stats['failed_requests'] += 1
-            print(f"Request error: {e}")
-            return None
-            
-    # 1. Fix get_new_pairs signature (line ~165)
-    # REPLACE the existing method signature and update the implementation:
+    def _warn(self, message: str) -> None:
+        """One warning a minute; an outage must not flood the log."""
+        now = time.monotonic()
+        if now - self._last_warn >= 60:
+            self._last_warn = now
+            logger.warning("DEX data request failed: %s", message)
+        else:
+            logger.debug("DEX data request failed: %s", message)
 
-    # ============================================
-    # PATCH 2: Update get_new_pairs to normalize chain (line ~170)
-    # Replace the beginning of get_new_pairs method:
-    # ============================================
+    # ---- discovery ------------------------------------------------------
 
     async def get_new_pairs(self, chain: str = 'ethereum', limit: int = 100) -> List[Dict]:
-        """
-        Get newly created pairs using CORRECT DexScreener API v1 endpoints
-        
-        Args:
-            chain: Blockchain network (ethereum, bsc, solana, etc.)
-            limit: Maximum number of pairs to return
-            
-        Returns:
-            List of new pair data
-        """
-        # ✅ CRITICAL: Normalize chain name for DexScreener
+        """Tradeable pairs on `chain`, one (the deepest) per token, by volume."""
         chain = self._normalize_chain(chain)
-        
-        new_pairs = []
-        seen_addresses = set()
-        
-        # Check cache
-        cache_key = f"new_pairs_{chain}"
-        if cache_key in self.cache:
-            cached_data, cached_time = self.cache[cache_key]
-            if time.time() - cached_time < self.cache_duration:
-                print(f"✅ Using cached data for {chain}")
-                return cached_data
-        
-        try:
-            print(f"🔍 Fetching new pairs for {chain}...")
-            
-            # ✅ STRATEGY 1: Latest boosted tokens
-            try:
-                boosted_data = await self._make_request("/token-boosts/latest/v1")
-                
-                if boosted_data:
-                    print(f"  Found {len(boosted_data) if isinstance(boosted_data, list) else 1} boosted tokens")
-                    
-                    tokens_list = boosted_data if isinstance(boosted_data, list) else [boosted_data]
+        cached = self._cache.get(('discovery', chain), self.discovery_ttl)
+        if cached is not None:
+            return cached[:limit]
 
-                    # Wave-13: scan up to 30 (was 10) so EVM chains get coverage
-                    # even when Solana dominates the top-10 boost slots.
-                    for boost in tokens_list[:30]:
-                        try:
-                            # ✅ Normalize token chain too
-                            token_chain = self._normalize_chain(boost.get('chainId', ''))
-                            if token_chain != chain:
-                                continue
-                            
-                            token_address = boost.get('tokenAddress')
-                            if not token_address:
-                                continue
-                            
-                            # ✅ Get pairs for this token
-                            pairs_data = await self._make_request(
-                                f"/token-pairs/v1/{chain}/{token_address}"
-                            )
-                            
-                            if pairs_data and isinstance(pairs_data, list):
-                                for pair_data in pairs_data[:2]:
-                                    pair = self._parse_pair(pair_data)
-                                    if pair and self._filter_pair(pair):
-                                        pair_dict = self._pair_to_dict(pair)
-                                        if pair_dict['pair_address'] not in seen_addresses:
-                                            new_pairs.append(pair_dict)
-                                            seen_addresses.add(pair_dict['pair_address'])
-                                            self.stats['pairs_found'] += 1
-                                            
-                                            if len(new_pairs) >= limit:
-                                                break
-                        except Exception as e:
-                            print(f"  Error processing boosted token: {e}")
-                            continue
-                        
-                        if len(new_pairs) >= limit:
-                            break
-            except Exception as e:
-                print(f"  Boosted tokens strategy failed: {e}")
-            
-            print(f"  Strategy 1 (Boosted): {len(new_pairs)} pairs")
-            
-            # ✅ STRATEGY 2: Latest token profiles (CORRECT endpoint)
-            if len(new_pairs) < limit:
-                try:
-                    profiles_data = await self._make_request("/token-profiles/latest/v1")
-                    
-                    if profiles_data:
-                        profiles_list = profiles_data if isinstance(profiles_data, list) else [profiles_data]
-                        
-                        for profile in profiles_list[:15]:
-                            try:
-                                profile_chain = profile.get('chainId', '').lower()
-                                if profile_chain != chain.lower():
-                                    continue
-                                
-                                token_address = profile.get('tokenAddress')
-                                if not token_address or token_address in seen_addresses:
-                                    continue
-                                
-                                # Get pairs for this token
-                                pairs_data = await self._make_request(
-                                    f"/token-pairs/v1/{chain}/{token_address}"
-                                )
-                                
-                                if pairs_data and isinstance(pairs_data, list):
-                                    for pair_data in pairs_data[:1]:  # Main pair only
-                                        pair = self._parse_pair(pair_data)
-                                        if pair and self._filter_pair(pair):
-                                            pair_dict = self._pair_to_dict(pair)
-                                            if pair_dict['pair_address'] not in seen_addresses:
-                                                new_pairs.append(pair_dict)
-                                                seen_addresses.add(pair_dict['pair_address'])
-                                                self.stats['pairs_found'] += 1
-                                                
-                                                if len(new_pairs) >= limit:
-                                                    break
-                            except Exception as e:
-                                continue
-                            
-                            if len(new_pairs) >= limit:
-                                break
-                except Exception as e:
-                    print(f"  Token profiles strategy failed: {e}")
-            
-            print(f"  Strategy 2 (Profiles): {len(new_pairs)} pairs")
-            
-            # ✅ STRATEGY 3: Search common quote tokens (CORRECT endpoint)
-            # ============================================
-            # PATCH 3: Update search_pairs quote tokens for Solana (line ~310)
-            # In the STRATEGY 3 section of get_new_pairs, update quote_tokens dict:
-            # ============================================
+        sources = await asyncio.gather(
+            self._gecko_tokens(chain),
+            self._listed_tokens(chain),
+            return_exceptions=True,
+        )
+        tokens: "OrderedDict[str, None]" = OrderedDict()
+        for result in sources:
+            if isinstance(result, BaseException):
+                if isinstance(result, asyncio.CancelledError):
+                    raise result
+                logger.warning("discovery source failed on %s: %s", chain, result)
+                continue
+            for address in result:
+                tokens.setdefault(address, None)
 
-            # ✅ STRATEGY 3: Search common quote tokens
-            if len(new_pairs) < 10:
-                quote_tokens = {
-                    'ethereum': ['WETH', 'USDC', 'USDT'],
-                    'bsc': ['WBNB', 'BUSD', 'USDT'],
-                    'polygon': ['WMATIC', 'USDC'],
-                    'arbitrum': ['WETH', 'USDC'],
-                    'base': ['WETH', 'USDC'],
-                    # ✅ ADD SOLANA:
-                    'solana': ['SOL', 'USDC', 'USDT', 'RAY', 'BONK']
-                }
-                
-                for quote in quote_tokens.get(chain, ['USDC'])[:2]:
-                    if len(new_pairs) >= limit:
-                        break
-                    
-                    try:
-                        search_data = await self._make_request(
-                            "/latest/dex/search",
-                            params={'q': quote}
-                        )
-                        
-                        if search_data and 'pairs' in search_data:
-                            for pair_data in search_data['pairs'][:20]:
-                                # ✅ Normalize chain for comparison
-                                pair_chain = self._normalize_chain(pair_data.get('chainId', ''))
-                                if pair_chain != chain:
-                                    continue
-                                
-                                pair = self._parse_pair(pair_data)
-                                if pair and pair.volume_24h > 10000 and self._filter_pair(pair):
-                                    pair_dict = self._pair_to_dict(pair)
-                                    if pair_dict['pair_address'] not in seen_addresses:
-                                        new_pairs.append(pair_dict)
-                                        seen_addresses.add(pair_dict['pair_address'])
-                                        self.stats['pairs_found'] += 1
-                                        
-                                        if len(new_pairs) >= limit:
-                                            break
-                    except Exception as e:
-                        print(f"  Search for {quote} failed: {e}")
-                        continue
-            
-            print(f"  Strategy 3 (Search): {len(new_pairs)} pairs")
+        raw_pairs = await self._pairs_for_tokens(chain, list(tokens)[:BATCH_SIZE * 4])
+        if len(tokens) < 5:
+            raw_pairs += await self._search_raw(self._SEARCH_QUOTES.get(chain, 'USDC'))
 
-            # STRATEGY 4 (wave-13): DexScreener token-ranking endpoint.
-            # Strategies 1+2 scan global boosts (Solana dominates those lists
-            # so EVM chains return 0 pairs). Strategy 3 searches by quote-token
-            # name but the results are mostly old established pools that fail the
-            # max_age_hours filter. Strategy 4 fetches the top-ranked pairs on
-            # the requested chain directly, filtered to recent tokens only.
-            if len(new_pairs) < 10:
-                try:
-                    # /latest/dex/pairs/{chain} returns the most active pairs for
-                    # that chain. We filter to only new ones (< max_age_hours).
-                    rank_data = await self._make_request(
-                        f"/latest/dex/pairs/{chain}",
-                        params={'limit': 50}
-                    )
-                    if rank_data and 'pairs' in rank_data:
-                        for pair_data in rank_data['pairs'][:50]:
-                            pair = self._parse_pair(pair_data)
-                            if pair and self._filter_pair(pair):
-                                pair_dict = self._pair_to_dict(pair)
-                                if pair_dict['pair_address'] not in seen_addresses:
-                                    new_pairs.append(pair_dict)
-                                    seen_addresses.add(pair_dict['pair_address'])
-                                    self.stats['pairs_found'] += 1
-                                    if len(new_pairs) >= limit:
-                                        break
-                except Exception as e:
-                    print(f"  Strategy 4 (DexScreener pairs/{chain}) failed: {e}")
+        best: Dict[str, Dict] = {}
+        for raw in raw_pairs:
+            pair = self._parse_pair(raw)
+            if pair is None or self._normalize_chain(pair['chain']) != chain:
+                continue
+            if not self._filter_pair(pair):
+                self.stats['pairs_filtered'] += 1
+                continue
+            current = best.get(pair['token_address'])
+            if current is None or pair['liquidity_usd'] > current['liquidity_usd']:
+                best[pair['token_address']] = pair
 
-            print(f"  Strategy 4 (Chain pairs): {len(new_pairs)} pairs")
+        pairs = sorted(best.values(), key=lambda p: p['volume_24h'], reverse=True)
+        self.stats['pairs_found'] += len(pairs)
+        # An empty answer caused by an outage must not be cached as "no pairs".
+        if pairs or self.price_feed_up():
+            self._cache.put(('discovery', chain), pairs)
+        logger.info("discovery %s: %d candidate tokens -> %d pairs",
+                    chain, len(tokens), len(pairs))
+        return pairs[:limit]
 
-            # Sort by volume (highest first)
-            new_pairs.sort(key=lambda p: p.get('volume_24h', 0), reverse=True)
-            
-            # Cache results
-            final_pairs = new_pairs[:limit]
-            self.cache[cache_key] = (final_pairs, time.time())
-            
-            # Add to monitoring
-            for pair in final_pairs:
-                self.monitored_pairs.add(pair['pair_address'])
-            
-            print(f"✅ Total pairs found for {chain}: {len(final_pairs)}")
-            
-            return final_pairs
-            
-        except Exception as e:
-            print(f"❌ Error in get_new_pairs for {chain}: {e}")
-            import traceback
-            traceback.print_exc()
+    async def _gecko_tokens(self, chain: str) -> List[str]:
+        network = self.GECKO_NETWORKS.get(chain)
+        if not network:
             return []
-        
-    # ============================================
-    # PATCH 4: Update get_token_price to normalize chain (line ~370)
-    # ============================================
+        found: List[str] = []
+        for path, pages in (('trending_pools', 2), ('new_pools', 1), ('pools', 1)):
+            for page in range(1, pages + 1):
+                data = await self._make_request(
+                    f"networks/{network}/{path}", params={'page': str(page)},
+                    base=GECKOTERMINAL_URL)
+                pools = data.get('data') if isinstance(data, dict) else None
+                for pool in pools or []:
+                    try:
+                        token_id = pool['relationships']['base_token']['data']['id']
+                    except (KeyError, TypeError):
+                        continue
+                    # ids look like "eth_0xabc" / "polygon_pos_0xabc"
+                    found.append(token_id.rsplit('_', 1)[-1])
+        return found
+
+    async def _listed_tokens(self, chain: str) -> List[str]:
+        """Boosted / newly profiled tokens. The lists are global, so they are
+        cached once and filtered per chain."""
+        found: List[str] = []
+        for endpoint in ('token-boosts/latest/v1', 'token-boosts/top/v1',
+                         'token-profiles/latest/v1'):
+            rows = self._cache.get(('list', endpoint), 60)
+            if rows is None:
+                rows = await self._make_request(endpoint)
+                if isinstance(rows, dict):
+                    rows = [rows]
+                if not isinstance(rows, list):
+                    continue
+                self._cache.put(('list', endpoint), rows)
+            for row in rows:
+                if (isinstance(row, dict) and row.get('tokenAddress')
+                        and self._normalize_chain(row.get('chainId')) == chain):
+                    found.append(row['tokenAddress'])
+        return found
+
+    async def _pairs_for_tokens(self, chain: str, tokens: Iterable[str]) -> List[Dict]:
+        """Raw pairs for up to N tokens via the batched endpoint."""
+        valid = [t for t in tokens if _ADDRESS_RE.match(t or '')]
+        out: List[Dict] = []
+        for i in range(0, len(valid), BATCH_SIZE):
+            batch = ','.join(valid[i:i + BATCH_SIZE])
+            data = await self._make_request(f"tokens/v1/{chain}/{batch}")
+            out.extend(self._pair_list(data))
+        return out
+
+    @staticmethod
+    def _pair_list(data: Any) -> List[Dict]:
+        """v1 endpoints answer with a list, /latest/dex ones with {pairs, pair}."""
+        if isinstance(data, list):
+            rows = data
+        elif isinstance(data, dict):
+            rows = data.get('pairs') or ([data['pair']] if data.get('pair') else [])
+        else:
+            rows = []
+        return [r for r in rows if isinstance(r, dict)]
+
+    async def _search_raw(self, query: str) -> List[Dict]:
+        return self._pair_list(
+            await self._make_request('latest/dex/search', params={'q': query}))
+
+    async def search_pairs(self, query: str) -> List[Dict]:
+        pairs = (self._parse_pair(r) for r in await self._search_raw(query))
+        return [p for p in pairs if p]
+
+    # ---- pricing --------------------------------------------------------
+
+    async def get_pair_data(self, pair_address: str, chain: str) -> Optional[Dict]:
+        return (await self.get_pairs_data([pair_address], chain)).get((pair_address or '').lower())
+
+    async def get_pairs_data(self, pair_addresses: Iterable[str], chain: str) -> Dict[str, Dict]:
+        """Fresh data for many pairs of one chain, keyed by lower-case address."""
+        chain = self._normalize_chain(chain)
+        out: Dict[str, Dict] = {}
+        missing = []
+        for address in dict.fromkeys(pair_addresses):
+            if not _ADDRESS_RE.match(address or ''):
+                continue
+            cached = self._cache.get(('pair', chain, address.lower()), self.PRICE_TTL_S)
+            if cached is not None:
+                out[address.lower()] = cached
+            else:
+                missing.append(address)
+        for i in range(0, len(missing), BATCH_SIZE):
+            data = await self._make_request(
+                f"latest/dex/pairs/{chain}/{','.join(missing[i:i + BATCH_SIZE])}")
+            for raw in self._pair_list(data):
+                pair = self._parse_pair(raw)
+                if pair:
+                    key = pair['pair_address'].lower()
+                    out[key] = pair
+                    self._cache.put(('pair', chain, key), pair)
+        return out
+
+    async def get_token_pairs(self, token_address: str, chain: str = 'ethereum',
+                              strict: bool = False) -> List[Dict]:
+        """All pairs of a token on one chain, deepest first. With `strict` a
+        request that got no answer raises instead of looking like "no pairs"."""
+        chain = self._normalize_chain(chain)
+        if not _ADDRESS_RE.match(token_address or ''):
+            return []
+        key = ('token_pairs', chain, token_address.lower())
+        cached = self._cache.get(key, self.PRICE_TTL_S)
+        if cached is not None:
+            return cached
+        asked_at = time.monotonic()
+        data = await self._make_request(f"token-pairs/v1/{chain}/{token_address}")
+        if data is None:
+            # A 404 counts as an answer.
+            if strict and self._last_ok.get(DEXSCREENER_URL, -1.0) < asked_at:
+                raise ConnectionError("DexScreener did not answer")
+            return []
+        pairs = [p for p in (self._parse_pair(r) for r in self._pair_list(data)) if p]
+        pairs.sort(key=lambda p: p['liquidity_usd'], reverse=True)
+        self._cache.put(key, pairs)
+        return pairs
 
     async def get_token_price(self, token_address: str, chain: str = 'ethereum') -> Optional[float]:
-        """
-        Get current token price using the correct /tokens/v1/{chainId}/{tokenAddress} endpoint.
-        """
-        chain = self._normalize_chain(chain)
-        cache_key = f"price_{chain}_{token_address}"
-        if cache_key in self.cache:
-            cached_data, cached_time = self.cache[cache_key]
-            if time.time() - cached_time < 10:
-                return cached_data
-
-        try:
-            endpoint = f"/tokens/v1/{chain}/{token_address}"
-            data = await self._make_request(endpoint)
-
-            if data and data.get('pairs'):
-                # Sort by liquidity and get the top pair
-                most_liquid_pair = sorted(data['pairs'], key=lambda p: p.get('liquidity', {}).get('usd', 0), reverse=True)[0]
-                price = float(most_liquid_pair.get('priceUsd'))
-                self.cache[cache_key] = (price, time.time())
-                return price
-            return None
-        except (Exception, asyncio.TimeoutError) as e:
-            print(f"Error getting token price for {token_address} on {chain}: {e}")
-            return None
-        
-    async def get_pair_data(self, pair_address: str, chain: str) -> Optional[Dict]:
-        """
-        Get detailed pair data using the correct /latest/dex/pairs/{chainId}/{pairId} endpoint.
-        """
-        chain = self._normalize_chain(chain)
-        cache_key = f"pair_{chain}_{pair_address}"
-        if cache_key in self.cache:
-            cached_data, cached_time = self.cache[cache_key]
-            if time.time() - cached_time < self.cache_duration:
-                return cached_data
-
-        try:
-            endpoint = f"/latest/dex/pairs/{chain}/{pair_address}"
-            data = await self._make_request(endpoint)
-
-            if data and data.get('pair'):
-                pair = self._parse_pair(data['pair'])
-                if pair:
-                    pair_dict = self._pair_to_dict(pair)
-                    self.cache[cache_key] = (pair_dict, time.time())
-                    return pair_dict
-            return None
-        except (Exception, asyncio.TimeoutError) as e:
-            print(f"Error getting pair data for {pair_address} on {chain}: {e}")
-            return None
-        
-    async def get_token_pairs(self, token_address: str) -> List[Dict]:
-        """
-        Get all pairs for a token
-        
-        Args:
-            token_address: Token contract address
-            
-        Returns:
-            List of pair data
-        """
-        endpoint = f"tokens/{token_address}"
-        data = await self._make_request(endpoint)
-        
-        pairs = []
-        if data and 'pairs' in data:
-            for pair_data in data['pairs']:
-                pair = self._parse_pair(pair_data)
-                if pair:
-                    pairs.append(self._pair_to_dict(pair))
-                    
-        return pairs
-        
-    async def search_pairs(self, query: str) -> List[Dict]:
-        """
-        Search for pairs by token name or symbol
-        
-        Args:
-            query: Search query
-            
-        Returns:
-            List of matching pairs
-        """
-        endpoint = "/latest/dex/search"
-        params = {'q': query}
-        data = await self._make_request(endpoint, params)
-        
-        pairs = []
-        if data and 'pairs' in data:
-            for pair_data in data['pairs']:
-                pair = self._parse_pair(pair_data)
-                if pair and self._filter_pair(pair):
-                    pairs.append(self._pair_to_dict(pair))
-                    
-        return pairs
-        
-    async def get_trending_pairs(self, chain: str) -> List[Dict]:
-        """
-        Get trending pairs for a specific chain using the /token-boosts/top/v1 endpoint.
-        """
-        chain = self._normalize_chain(chain)
-        try:
-            endpoint = "/token-boosts/top/v1"
-            data = await self._make_request(endpoint)
-
-            if not data or not isinstance(data, list):
-                return []
-
-            trending_pairs = []
-            for item in data:
-                if self._normalize_chain(item.get('chainId', '')) == chain and item.get('pair'):
-                    pair = self._parse_pair(item['pair'])
-                    if pair and self._filter_pair(pair):
-                        trending_pairs.append(self._pair_to_dict(pair))
-
-            return trending_pairs
-        except (Exception, asyncio.TimeoutError) as e:
-            print(f"Error getting trending pairs for {chain}: {e}")
-            return []
-        
-    async def get_boosts(self) -> List[Dict]:
-        """
-        Get boosted pairs (paid promotions) using the correct /token-boosts/latest/v1 endpoint.
-        """
-        try:
-            endpoint = "/token-boosts/latest/v1"
-            data = await self._make_request(endpoint)
-
-            if not data or not isinstance(data, list):
-                return []
-
-            boosted = []
-            for boost_data in data:
-                if 'pair' in boost_data:
-                    pair = self._parse_pair(boost_data['pair'])
-                    if pair:
-                        pair_dict = self._pair_to_dict(pair)
-                        pair_dict['boost_amount'] = boost_data.get('amount', 0)
-                        boosted.append(pair_dict)
-            return boosted
-        except (Exception, asyncio.TimeoutError) as e:
-            print(f"Error getting boosts: {e}")
-            return []
-
-    # 3. Fix monitor_pair to accept address and chain (line ~371)
-    # ADD this new method that matches the API signature:
-
-    async def monitor_pair(self, address: str, chain: str = 'ethereum') -> AsyncGenerator:
-        """
-        Monitor a token pair for changes (AsyncGenerator version)
-        
-        Args:
-            address: Token or pair address to monitor
-            chain: Blockchain network
-            
-        Yields:
-            Update events for the monitored pair
-        """
-        # First, find the pair address for this token
-        pairs = await self.get_token_pairs(address)
-        
-        if not pairs:
-            # If no pairs found, treat address as pair address
-            pair_address = address
-        else:
-            # Use the most liquid pair
-            pair_address = pairs[0].get('pair_address', address)
-        
-        self.monitored_pairs.add(pair_address)
-        previous_data = None
-        
-        try:
-            while pair_address in self.monitored_pairs:
-                try:
-                    current_data = await self.get_pair_data(pair_address)
-                    
-                    if current_data:
-                        if previous_data:
-                            # Check for significant changes
-                            changes = self._detect_changes(previous_data, current_data)
-                            
-                            if changes:
-                                yield {
-                                    'type': 'update',
-                                    'pair_address': pair_address,
-                                    'chain': chain,
-                                    'data': current_data,
-                                    'changes': changes,
-                                    'timestamp': time.time()
-                                }
-                        else:
-                            # First data point
-                            yield {
-                                'type': 'initial',
-                                'pair_address': pair_address,
-                                'chain': chain,
-                                'data': current_data,
-                                'timestamp': time.time()
-                            }
-                        
-                        previous_data = current_data
-                        
-                    await asyncio.sleep(5)  # Check every 5 seconds
-                    
-                except Exception as e:
-                    yield {
-                        'type': 'error',
-                        'pair_address': pair_address,
-                        'chain': chain,
-                        'error': str(e),
-                        'timestamp': time.time()
-                    }
-                    await asyncio.sleep(10)
-                    
-        finally:
-            self.monitored_pairs.discard(pair_address)
-
-
-    # Keep the original monitor_pair_with_callback for backward compatibility:
-    async def monitor_pair_with_callback(self, pair_address: str, callback: callable = None):
-        """
-        Monitor a pair for changes with callback (original implementation)
-        
-        Args:
-            pair_address: Pair to monitor
-            callback: Function to call on updates
-        """
-        # Original implementation remains as is...
-        # (Keep the existing code from the original monitor_pair method)
-        self.monitored_pairs.add(pair_address)
-        
-        previous_data = None
-        
-        while pair_address in self.monitored_pairs:
-            try:
-                current_data = await self.get_pair_data(pair_address)
-                
-                if current_data and previous_data:
-                    # Check for significant changes
-                    changes = self._detect_changes(previous_data, current_data)
-                    
-                    if changes and callback:
-                        await callback(pair_address, changes)
-                        
-                previous_data = current_data
-                await asyncio.sleep(5)  # Check every 5 seconds
-                
-            except Exception as e:
-                print(f"Error monitoring pair {pair_address}: {e}")
-                await asyncio.sleep(10)
-                
-    def stop_monitoring(self, pair_address: str):
-        """Stop monitoring a pair"""
-        self.monitored_pairs.discard(pair_address)
-        
-    def _parse_pair(self, data: Dict) -> Optional[TokenPair]:
-        """
-        Parse raw pair data into TokenPair object
-        
-        Args:
-            data: Raw pair data from API
-            
-        Returns:
-            TokenPair object or None
-        """
-        try:
-            # Extract base and quote tokens
-            base_token = data.get('baseToken', {})
-            quote_token = data.get('quoteToken', {})
-            
-            # Extract liquidity
-            liquidity = data.get('liquidity', {})
-            liquidity_usd = float(liquidity.get('usd', 0))
-            liquidity_base = float(liquidity.get('base', 0))
-            liquidity_quote = float(liquidity.get('quote', 0))
-            
-            # Extract volume
-            volume = data.get('volume', {})
-            volume_24h = float(volume.get('h24', 0))
-            
-            # Extract price changes
-            price_change = data.get('priceChange', {})
-            
-            # Extract transaction counts
-            txns = data.get('txns', {})
-            h24_txns = txns.get('h24', {})
-            
-            # Create TokenPair object
-            pair = TokenPair(
-                chain_id=data.get('chainId', ''),
-                dex_id=data.get('dexId', ''),
-                pair_address=data.get('pairAddress', ''),
-                base_token={
-                    'address': base_token.get('address', ''),
-                    'name': base_token.get('name', ''),
-                    'symbol': base_token.get('symbol', '')
-                },
-                quote_token={
-                    'address': quote_token.get('address', ''),
-                    'name': quote_token.get('name', ''),
-                    'symbol': quote_token.get('symbol', '')
-                },
-                price_native=float(data.get('priceNative', 0)),
-                price_usd=float(data.get('priceUsd', 0)),
-                liquidity_usd=liquidity_usd,
-                liquidity_base=liquidity_base,
-                liquidity_quote=liquidity_quote,
-                volume_24h=volume_24h,
-                volume_change_24h=float(volume.get('h24Change', 0)),
-                price_change_24h=float(price_change.get('h24', 0)),
-                price_change_1h=float(price_change.get('h1', 0)),
-                price_change_5m=float(price_change.get('m5', 0)),
-                trades_24h=h24_txns.get('buys', 0) + h24_txns.get('sells', 0),
-                buyers_24h=h24_txns.get('buys', 0),
-                sellers_24h=h24_txns.get('sells', 0),
-                created_at=data.get('pairCreatedAt', 0),
-                pair_created_at=datetime.fromtimestamp(data.get('pairCreatedAt', 0) / 1000) if data.get('pairCreatedAt') else datetime.now(),
-                info=data.get('info', {})
-            )
-            
-            return pair
-            
-        except Exception as e:
-            print(f"Error parsing pair data: {e}")
-            return None
-            
-    def _pair_to_dict(self, pair: TokenPair) -> Dict:
-        """Convert TokenPair to dictionary"""
-        return {
-            'chain': pair.chain_id,
-            'dex': pair.dex_id,
-            'pair_address': pair.pair_address,
-            'token_address': pair.base_token['address'],
-            'token_name': pair.base_token['name'],
-            'token_symbol': pair.base_token['symbol'],
-            'price': pair.price_usd,
-            'price_usd': pair.price_usd,          # ✅ ADD THIS
-            'price_native': pair.price_native,
-            'liquidity': pair.liquidity_usd,
-            'liquidity_usd': pair.liquidity_usd,  # ✅ ADD THIS
-            'volume_24h': pair.volume_24h,
-            'volume_change_24h': pair.volume_change_24h,
-            'price_change_24h': pair.price_change_24h,
-            'price_change_1h': pair.price_change_1h,
-            'price_change_5m': pair.price_change_5m,
-            'trades_24h': pair.trades_24h,
-            'buyers_24h': pair.buyers_24h,
-            'sellers_24h': pair.sellers_24h,
-            'buy_sell_ratio': pair.buy_sell_ratio,
-            'age_hours': pair.age_hours,
-            'created_at': pair.created_at,
-            'creator_address': pair.info.get('creator', ''),
-            'metadata': pair.info
-        }
-        
-    # ============================================
-    # PATCH 5: Update _filter_pair for Solana-specific thresholds (line ~680)
-    # ============================================
-
-    def _filter_pair(self, pair: TokenPair) -> bool:
-        """
-        Filter pairs based on criteria (chain-aware)
-        
-        Args:
-            pair: TokenPair to filter
-            
-        Returns:
-            True if pair passes filters
-        """
-        # ✅ Get chain-specific thresholds
-        chain = self._normalize_chain(pair.chain_id)
-        
-        # Chain-specific minimum liquidity
-        chain_min_liquidity = {
-            'ethereum': 10000,
-            'bsc': 1000,
-            'polygon': 1000,
-            'arbitrum': 10000,
-            'base': 5000,
-            'solana': 5000,  # ✅ Solana minimum liquidity
-            'monad': 5000,   # ✅ Monad minimum liquidity
-            'pulsechain': 2000,
-            'fantom': 1000,
-            'cronos': 1000,
-        }
-        
-        min_liquidity = chain_min_liquidity.get(chain, self.min_liquidity)
-        
-        # Check liquidity
-        if pair.liquidity_usd < min_liquidity:
-            return False
-        
-        # Chain-specific minimum volume
-        chain_min_volume = {
-            'ethereum': 5000,
-            'bsc': 1000,
-            'polygon': 1000,
-            'arbitrum': 5000,
-            'base': 2000,
-            'solana': 2000,  # ✅ Solana minimum volume
-            'monad': 2000,   # ✅ Monad minimum volume
-            'pulsechain': 1000,
-            'fantom': 1000,
-            'cronos': 1000,
-        }
-        
-        min_volume = chain_min_volume.get(chain, self.min_volume)
-        
-        # Check volume
-        if pair.volume_24h < min_volume:
-            return False
-        
-        # Check age (Solana tokens can be newer)
-        max_age = 48 if chain == 'solana' else self.max_age_hours  # ✅ Solana can be 48h
-        if pair.age_hours > max_age:
-            return False
-        
-        # Check for honeypot indicators
-        if pair.buyers_24h == 0 and pair.sellers_24h > 0:
-            return False  # Only sells, likely honeypot
-        
-        # Check price
-        if pair.price_usd <= 0:
-            return False
-        
-        return True
-        
-    def _detect_changes(self, previous: Dict, current: Dict) -> Optional[Dict]:
-        """
-        Detect significant changes in pair data
-        
-        Args:
-            previous: Previous pair data
-            current: Current pair data
-            
-        Returns:
-            Dictionary of changes or None
-        """
-        changes = {}
-        
-        # Price changes
-        prev_price = previous.get('price', 0)
-        curr_price = current.get('price', 0)
-        
-        if prev_price > 0:
-            price_change = (curr_price - prev_price) / prev_price
-            
-            if abs(price_change) > 0.05:  # 5% change
-                changes['price_change'] = price_change
-                changes['new_price'] = curr_price
-                
-        # Volume changes
-        prev_volume = previous.get('volume_24h', 0)
-        curr_volume = current.get('volume_24h', 0)
-        
-        if prev_volume > 0:
-            volume_change = (curr_volume - prev_volume) / prev_volume
-            
-            if abs(volume_change) > 0.5:  # 50% change
-                changes['volume_change'] = volume_change
-                changes['new_volume'] = curr_volume
-                
-        # Liquidity changes
-        prev_liquidity = previous.get('liquidity', 0)
-        curr_liquidity = current.get('liquidity', 0)
-        
-        if prev_liquidity > 0:
-            liquidity_change = (curr_liquidity - prev_liquidity) / prev_liquidity
-            
-            if abs(liquidity_change) > 0.2:  # 20% change
-                changes['liquidity_change'] = liquidity_change
-                changes['new_liquidity'] = curr_liquidity
-                
-                # Alert on significant liquidity removal
-                if liquidity_change < -0.5:  # 50% liquidity removed
-                    changes['alert'] = 'LIQUIDITY_REMOVAL'
-                    
-        # Buy/Sell ratio changes
-        prev_ratio = previous.get('buy_sell_ratio', 0.5)
-        curr_ratio = current.get('buy_sell_ratio', 0.5)
-        
-        if abs(curr_ratio - prev_ratio) > 0.2:
-            changes['buy_sell_ratio_change'] = curr_ratio - prev_ratio
-            changes['new_buy_sell_ratio'] = curr_ratio
-            
-        return changes if changes else None
-        
-    # 2. Fix get_price_history signature (line ~595)
-    # REPLACE the existing method:
-
-    async def get_price_history(self, address: str, chain: str = 'ethereum', interval: str = '5m') -> List[Dict]:
-        """
-        Get price history for a token
-        
-        Args:
-            address: Token contract address
-            chain: Blockchain network
-            interval: Time interval (5m, 15m, 30m, 1h, 4h, 1d)
-            
-        Returns:
-            List of OHLCV data
-        """
-        # Note: DexScreener doesn't provide historical data directly
-        # This would need integration with another service or manual tracking
-        
-        # For now, we can get current price and build from recent data
-        current_price = await self.get_token_price(address)
-        
-        if current_price:
-            # Return simplified current data point
-            return [{
-                'timestamp': int(time.time() * 1000),
-                'open': current_price,
-                'high': current_price,
-                'low': current_price,
-                'close': current_price,
-                'volume': 0,
-                'chain': chain,
-                'interval': interval
-            }]
-        
-        return []
-        
-    async def calculate_metrics(self, pair_address: str) -> Dict:
-        """
-        Calculate advanced metrics for a pair
-        
-        Args:
-            pair_address: Pair contract address
-            
-        Returns:
-            Dictionary of calculated metrics
-        """
-        pair_data = await self.get_pair_data(pair_address)
-        
-        if not pair_data:
-            return {}
-            
-        metrics = {
-            'liquidity_to_mcap_ratio': 0,
-            'volume_to_liquidity_ratio': 0,
-            'price_impact_1_eth': 0,
-            'holder_balance_score': 0,
-            'momentum_score': 0,
-            'risk_score': 0
-        }
-        
-        # Liquidity to market cap ratio
-        liquidity = pair_data.get('liquidity', 0)
-        price = pair_data.get('price', 0)
-        
-        if liquidity > 0 and price > 0:
-            # Estimate market cap (this is simplified)
-            estimated_mcap = price * 1000000000  # Assume 1B supply
-            metrics['liquidity_to_mcap_ratio'] = liquidity / estimated_mcap
-            
-        # Volume to liquidity ratio
-        volume = pair_data.get('volume_24h', 0)
-        if liquidity > 0:
-            metrics['volume_to_liquidity_ratio'] = volume / liquidity
-            
-        # Price momentum score
-        price_change_1h = pair_data.get('price_change_1h', 0)
-        price_change_24h = pair_data.get('price_change_24h', 0)
-        
-        metrics['momentum_score'] = (price_change_1h * 0.7 + price_change_24h * 0.3) / 100
-        
-        # Risk score (simplified)
-        age_hours = pair_data.get('age_hours', 0)
-        buy_sell_ratio = pair_data.get('buy_sell_ratio', 0.5)
-        
-        risk_factors = []
-        
-        if liquidity < 50000:
-            risk_factors.append(0.3)
-        if age_hours < 24:
-            risk_factors.append(0.2)
-        if buy_sell_ratio < 0.3 or buy_sell_ratio > 0.7:
-            risk_factors.append(0.2)
-        if volume < 10000:
-            risk_factors.append(0.3)
-            
-        metrics['risk_score'] = min(sum(risk_factors), 1.0)
-        
-        return metrics
-        
-    def get_stats(self) -> Dict:
-        """Get collector statistics"""
-        return self.stats.copy()
-
-    # ============================================================================
-    # PATCH FOR: dexscreener.py
-    # Add these methods to the DexScreenerCollector class
-    # ============================================================================
-
-    # ============================================
-    # PATCH 6: Update get_token_info to normalize chain (line ~880)
-    # ============================================
+        """USD price from the token's deepest pair in which it is the base."""
+        for pair in await self.get_token_pairs(token_address, chain):
+            if (pair['token_address'].lower() == token_address.lower()
+                    and pair['price_usd'] > 0):
+                return pair['price_usd']
+        return None
 
     async def get_token_info(self, address: str, chain: str = 'ethereum') -> Dict:
-        """
-        Get token information
-        
-        Args:
-            address: Token contract address
-            chain: Blockchain network
-            
-        Returns:
-            Token information dictionary
-        """
-        # ✅ Normalize chain
-        chain = self._normalize_chain(chain)
-        
-        # Use existing get_token_price and extend it
-        price = await self.get_token_price(address, chain)
-        pairs = await self.get_token_pairs(address)
-        
-        if pairs and len(pairs) > 0:
-            # Get most liquid pair info
-            main_pair = pairs[0]
-            
-            return {
-                'address': address,
-                'chain': chain,
-                'name': main_pair.get('token_name', 'Unknown'),
-                'symbol': main_pair.get('token_symbol', '???'),
-                'price': price or 0,
-                'liquidity': main_pair.get('liquidity', 0),
-                'volume_24h': main_pair.get('volume_24h', 0),
-                'price_change_24h': main_pair.get('price_change_24h', 0),
-                'market_cap': 0,
-                'pairs_count': len(pairs),
-                'main_pair': main_pair.get('pair_address', ''),
-                'created_at': main_pair.get('created_at', 0)
-            }
-        
+        """Summary of the token's main pair; {} when unknown."""
+        pairs = await self.get_token_pairs(address, chain)
+        if not pairs:
+            return {}
+        main = pairs[0]
         return {
-            'address': address,
-            'chain': chain,
-            'name': 'Unknown',
-            'symbol': '???',
-            'price': price or 0,
-            'liquidity': 0,
-            'volume_24h': 0,
-            'price_change_24h': 0,
-            'market_cap': 0,
-            'pairs_count': 0,
-            'main_pair': '',
-            'created_at': 0
+            'address': address, 'chain': self._normalize_chain(chain),
+            'name': main['token_name'], 'symbol': main['token_symbol'],
+            'price': main['price_usd'], 'liquidity': main['liquidity_usd'],
+            'volume_24h': main['volume_24h'], 'price_change_24h': main['price_change_24h'],
+            'market_cap': main['market_cap'], 'pairs_count': len(pairs),
+            'main_pair': main['pair_address'], 'created_at': main['created_at'],
         }
 
-    async def get_trending_tokens(self, chain: str = 'ethereum') -> List[Dict]:
-        """
-        Get trending tokens for a chain
-        
-        Args:
-            chain: Blockchain network
-            
-        Returns:
-            List of trending token data
-        """
-        # Use get_trending_pairs and extract unique tokens
-        trending_pairs = await self.get_trending_pairs()
-        
-        # Extract unique tokens from pairs
-        seen_tokens = set()
-        trending_tokens = []
-        
-        for pair in trending_pairs:
-            token_address = pair.get('token_address', '')
-            
-            if token_address and token_address not in seen_tokens:
-                seen_tokens.add(token_address)
-                
-                trending_tokens.append({
-                    'address': token_address,
-                    'chain': pair.get('chain', chain),
-                    'name': pair.get('token_name', 'Unknown'),
-                    'symbol': pair.get('token_symbol', '???'),
-                    'price': pair.get('price', 0),
-                    'price_change_24h': pair.get('price_change_24h', 0),
-                    'volume_24h': pair.get('volume_24h', 0),
-                    'liquidity': pair.get('liquidity', 0),
-                    'trending_score': pair.get('volume_24h', 0) * (1 + pair.get('price_change_24h', 0) / 100)
-                })
-        
-        # Filter for requested chain
-        if chain:
-            trending_tokens = [t for t in trending_tokens if t.get('chain') == chain]
-        
-        # Sort by trending score
-        trending_tokens.sort(key=lambda x: x.get('trending_score', 0), reverse=True)
-        
-        return trending_tokens
+    # ---- parsing --------------------------------------------------------
 
-    async def get_gainers_losers(self, chain: str = 'ethereum', period: str = '24h') -> Dict:
-        """
-        Get top gainers and losers
-        
-        Args:
-            chain: Blockchain network
-            period: Time period (1h, 24h, 7d)
-            
-        Returns:
-            Dictionary with gainers and losers
-        """
-        # Fetch gainers
-        gainers_endpoint = f"gainers/{chain}"
-        gainers_data = await self._make_request(gainers_endpoint)
-        
-        gainers = []
-        losers = []
-        
-        if gainers_data and 'pairs' in gainers_data:
-            for pair_data in gainers_data['pairs']:
-                pair = self._parse_pair(pair_data)
-                if pair:
-                    pair_dict = self._pair_to_dict(pair)
-                    
-                    # Determine price change based on period
-                    price_change = 0
-                    if period == '1h':
-                        price_change = pair_dict.get('price_change_1h', 0)
-                    elif period == '24h':
-                        price_change = pair_dict.get('price_change_24h', 0)
-                    else:
-                        price_change = pair_dict.get('price_change_24h', 0)
-                    
-                    token_info = {
-                        'address': pair_dict.get('token_address', ''),
-                        'name': pair_dict.get('token_name', ''),
-                        'symbol': pair_dict.get('token_symbol', ''),
-                        'price': pair_dict.get('price', 0),
-                        'price_change': price_change,
-                        'volume': pair_dict.get('volume_24h', 0),
-                        'liquidity': pair_dict.get('liquidity', 0)
-                    }
-                    
-                    if price_change > 0:
-                        gainers.append(token_info)
-                    else:
-                        losers.append(token_info)
-        
-        # Sort by price change
-        gainers.sort(key=lambda x: x['price_change'], reverse=True)
-        losers.sort(key=lambda x: x['price_change'])
-        
+    def _parse_pair(self, data: Dict) -> Optional[Dict]:
+        base = data.get('baseToken') or {}
+        quote = data.get('quoteToken') or {}
+        if not base.get('address') or not data.get('pairAddress'):
+            return None
+        liquidity = data.get('liquidity') or {}
+        volume = data.get('volume') or {}
+        change = data.get('priceChange') or {}
+        day = (data.get('txns') or {}).get('h24') or {}
+        info = data.get('info') or {}
+        buys, sells = int(_num(day.get('buys'))), int(_num(day.get('sells')))
+        created_ms = _num(data.get('pairCreatedAt'))
+        # Unknown age stays None: calling it "just created" or "old" are both lies.
+        age_hours = ((datetime.now(timezone.utc).timestamp() - created_ms / 1000) / 3600
+                     if created_ms > 0 else None)
+        price = _num(data.get('priceUsd'))
+        liquidity_usd = _num(liquidity.get('usd'))
         return {
-            'period': period,
-            'chain': chain,
-            'gainers': gainers[:20],  # Top 20 gainers
-            'losers': losers[:20],    # Top 20 losers
-            'timestamp': time.time()
+            'chain': data.get('chainId') or '',
+            'dex': data.get('dexId') or '',
+            'labels': [str(x).lower() for x in data.get('labels') or []],
+            'pair_address': data['pairAddress'],
+            'token_address': base['address'],
+            'token_name': base.get('name') or '',
+            'token_symbol': base.get('symbol') or 'UNKNOWN',
+            'quote_address': quote.get('address') or '',
+            'quote_symbol': quote.get('symbol') or '',
+            'price': price,
+            'price_usd': price,
+            'price_native': _num(data.get('priceNative')),
+            'liquidity': liquidity_usd,
+            'liquidity_usd': liquidity_usd,
+            'liquidity_base': _num(liquidity.get('base')),
+            'liquidity_quote': _num(liquidity.get('quote')),
+            'market_cap': _num(data.get('marketCap') or data.get('fdv')),
+            'volume_24h': _num(volume.get('h24')),
+            'volume_1h': _num(volume.get('h1')),
+            'price_change_24h': _num(change.get('h24')),
+            'price_change_1h': _num(change.get('h1')),
+            'price_change_5m': _num(change.get('m5')),
+            'trades_24h': buys + sells,
+            'buyers_24h': buys,
+            'sellers_24h': sells,
+            'buy_sell_ratio': buys / (buys + sells) if buys + sells else 0.5,
+            'created_at': int(created_ms),
+            'age_hours': age_hours,
+            'age_minutes': age_hours * 60 if age_hours is not None else None,
+            'has_socials': bool(info.get('socials') or info.get('websites')),
         }
 
-        
-async def test_api_connection():
-    """Test DexScreener API connectivity"""
-    collector = DexScreenerCollector({'api_key': '', 'chains': ['ethereum']})
-    await collector.initialize()
-    
-    try:
-        # Try to fetch some data
-        pairs = await collector.get_new_pairs(limit=1)
-        if pairs:
-            print("DexScreener API connection successful")
-            return True
-        else:
-            print("DexScreener API returned no data")
+    def _filter_pair(self, pair: Dict) -> bool:
+        if pair['price_usd'] <= 0 or pair['token_symbol'].upper() in _MAJOR_SYMBOLS:
             return False
-            
-    except Exception as e:
-        print(f"DexScreener API connection failed: {e}")
-        return False
-        
+        floor_liq, floor_vol = self._CHAIN_FLOORS.get(
+            self._normalize_chain(pair['chain']), (self.min_liquidity, self.min_volume))
+        if pair['liquidity_usd'] < floor_liq or pair['volume_24h'] < floor_vol:
+            return False
+        if (self.max_age_hours > 0 and pair['age_hours'] is not None
+                and pair['age_hours'] > self.max_age_hours):
+            return False
+        # Nobody selling (or nobody buying) with real volume is a honeypot tell.
+        return pair['buyers_24h'] > 0 and pair['sellers_24h'] > 0
+
+
+async def test_api_connection() -> bool:
+    """Pre-flight probe used by main_dex."""
+    collector = DexScreenerCollector({})
+    try:
+        return await collector.test_connection()
     finally:
         await collector.close()
