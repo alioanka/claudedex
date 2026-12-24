@@ -23,6 +23,7 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 
 from core.dry_run import should_skip_live
+from core.evm_compat import hex0x, raw_tx
 
 # ✅ FIXED: Setup proper logging instead of print statements
 logger = logging.getLogger(__name__)
@@ -479,7 +480,7 @@ class TradeExecutor(BaseExecutor):
 
     @staticmethod
     def _hash_str(tx_hash) -> str:
-        h = tx_hash.hex() if hasattr(tx_hash, 'hex') else str(tx_hash)
+        h = hex0x(tx_hash) if hasattr(tx_hash, 'hex') else str(tx_hash)
         return h if h.startswith('0x') else '0x' + h
 
     def _record_broadcast(self, order: TradeOrder, tx_hash, nonce: int, route: str) -> None:
@@ -783,10 +784,10 @@ class TradeExecutor(BaseExecutor):
             
             # Sign and send
             signed_tx = self.account.sign_transaction(approve_tx)
-            tx_hash = self.w3.eth.send_raw_transaction(signed_tx.rawTransaction)
+            tx_hash = self.w3.eth.send_raw_transaction(raw_tx(signed_tx))
             
             # Wait for confirmation with longer timeout (5 minutes)
-            logger.info(f"⏳ Waiting for approval confirmation: {tx_hash.hex()}")
+            logger.info(f"⏳ Waiting for approval confirmation: {hex0x(tx_hash)}")
             receipt = self.w3.eth.wait_for_transaction_receipt(tx_hash, timeout=300)
             
             if receipt['status'] == 1:
@@ -1096,12 +1097,12 @@ class TradeExecutor(BaseExecutor):
             # Sign and send transaction
             logger.info(f"📤 Sending transaction...")
             signed_tx = self.account.sign_transaction(tx)
-            tx_hash = self.w3.eth.send_raw_transaction(signed_tx.rawTransaction)
+            tx_hash = self.w3.eth.send_raw_transaction(raw_tx(signed_tx))
             # Record the in-flight tx so a receipt timeout cannot trigger a duplicate broadcast
             self._record_broadcast(order, tx_hash, tx['nonce'], 'uniswap_v2')
 
             # ✅ FIXED: Wait for confirmation with increased timeout (5 minutes)
-            logger.info(f"⏳ Waiting for confirmation: {tx_hash.hex()}")
+            logger.info(f"⏳ Waiting for confirmation: {hex0x(tx_hash)}")
             receipt = self.w3.eth.wait_for_transaction_receipt(tx_hash, timeout=300)
             self._clear_broadcast(order)  # mined (either status) = terminal
 
@@ -1114,7 +1115,7 @@ class TradeExecutor(BaseExecutor):
                 
                 return ExecutionResult(
                     success=True,
-                    tx_hash=tx_hash.hex(),
+                    tx_hash=hex0x(tx_hash),
                     execution_price=execution_price,
                     amount=order.amount,
                     token_amount=amounts_out[-1] if order.side == 'buy' else amount_in,
@@ -1129,7 +1130,7 @@ class TradeExecutor(BaseExecutor):
                 logger.error(f"❌ Transaction reverted")
                 return ExecutionResult(
                     success=False,
-                    tx_hash=tx_hash.hex(),
+                    tx_hash=hex0x(tx_hash),
                     execution_price=0,
                     amount=0,
                     token_amount=0,
@@ -1210,7 +1211,7 @@ class TradeExecutor(BaseExecutor):
                 
                 # Sign and send transaction
                 signed_tx = self.account.sign_transaction(tx_data)
-                tx_hash = self.w3.eth.send_raw_transaction(signed_tx.rawTransaction)
+                tx_hash = self.w3.eth.send_raw_transaction(raw_tx(signed_tx))
                 # Record the in-flight tx so a receipt timeout cannot trigger a duplicate broadcast
                 self._record_broadcast(order, tx_hash, tx_data['nonce'], '1inch')
 
@@ -1221,7 +1222,7 @@ class TradeExecutor(BaseExecutor):
                 if receipt['status'] == 1:
                     return ExecutionResult(
                         success=True,
-                        tx_hash=tx_hash.hex(),
+                        tx_hash=hex0x(tx_hash),
                         execution_price=float(swap_data['toTokenAmount']) / float(swap_data['fromTokenAmount']),
                         amount=order.amount,
                         token_amount=float(swap_data['toTokenAmount']),
@@ -1236,7 +1237,7 @@ class TradeExecutor(BaseExecutor):
                 else:
                     return ExecutionResult(
                         success=False,
-                        tx_hash=tx_hash.hex(),
+                        tx_hash=hex0x(tx_hash),
                         execution_price=0,
                         amount=0,
                         token_amount=0,
@@ -1348,7 +1349,7 @@ class TradeExecutor(BaseExecutor):
             pass
         
         # Fallback to public mempool
-        return self.w3.eth.send_raw_transaction(signed_tx.rawTransaction)
+        return self.w3.eth.send_raw_transaction(raw_tx(signed_tx))
             
     async def _get_token_balance(self, token_address: str) -> float:
         """Get token balance for wallet"""

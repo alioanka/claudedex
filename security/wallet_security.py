@@ -29,6 +29,7 @@ import base64
 
 from security.encryption import EncryptionManager
 from trading.executors.base_executor import BaseExecutor
+from core.evm_compat import hex0x, raw_tx
 
 logger = logging.getLogger(__name__)
 
@@ -460,8 +461,8 @@ class WalletSecurityManager:
         signed_txn = w3.eth.account.sign_transaction(transaction, private_key)
         
         return {
-            'raw_transaction': signed_txn.rawTransaction.hex(),
-            'transaction_hash': signed_txn.hash.hex(),
+            'raw_transaction': hex0x(raw_tx(signed_txn)),
+            'transaction_hash': hex0x(signed_txn.hash),
             'transaction': transaction
         }
 

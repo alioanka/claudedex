@@ -15,6 +15,7 @@ import logging
 
 from web3 import Web3
 from web3.contract import Contract
+from core.evm_compat import hex0x, raw_tx
 # web3.py renamed the PoA middleware: <6 = geth_poa_middleware,
 # 6.x = ExtraDataToPOAMiddleware. Import whichever is present so the
 # executor still initializes BSC/Polygon connections under either version.
@@ -441,7 +442,7 @@ class DirectDEXExecutor(BaseExecutor):
             
             return {
                 'success': receipt['status'] == 1,
-                'tx_hash': tx_hash.hex(),
+                'tx_hash': hex0x(tx_hash),
                 'gasUsed': receipt['gasUsed'],
                 'blockNumber': receipt['blockNumber'],
                 'execution_price': float(quote.amount_out) / float(order.amount),
@@ -582,10 +583,10 @@ class DirectDEXExecutor(BaseExecutor):
             
             # Sign and send
             signed = account.sign_transaction(approve_tx)
-            tx_hash = w3.eth.send_raw_transaction(signed.rawTransaction)
+            tx_hash = w3.eth.send_raw_transaction(raw_tx(signed))
             
             # Wait for confirmation
-            logger.info(f"⏳ Waiting for approval: {tx_hash.hex()}")
+            logger.info(f"⏳ Waiting for approval: {hex0x(tx_hash)}")
             receipt = await self._wait_for_confirmation(tx_hash, chain, timeout=300)
             
             if receipt['status'] == 1:
@@ -872,8 +873,8 @@ class DirectDEXExecutor(BaseExecutor):
         
         for attempt in range(max_retries):
             try:
-                tx_hash = w3.eth.send_raw_transaction(signed_tx.rawTransaction)
-                logger.info(f"Transaction sent: {tx_hash.hex()}")
+                tx_hash = w3.eth.send_raw_transaction(raw_tx(signed_tx))
+                logger.info(f"Transaction sent: {hex0x(tx_hash)}")
                 return tx_hash
                 
             except Exception as e:

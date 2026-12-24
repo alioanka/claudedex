@@ -20,6 +20,7 @@ from utils.constants import (
     Chain, CHAIN_RPC_URLS, BLOCK_EXPLORERS,
     WRAPPED_NATIVE_TOKENS, STABLECOINS
 )
+from core.evm_compat import hex0x
 
 logger = logging.getLogger(__name__)
 
@@ -255,7 +256,7 @@ class WhaleTracker:
                         "value": event['args']['value'],
                         "block": event['blockNumber'],
                         "timestamp": block['timestamp'],
-                        "tx_hash": event['transactionHash'].hex()
+                        "tx_hash": hex0x(event['transactionHash'])
                     })
                     
                 for event in events_to:
@@ -268,7 +269,7 @@ class WhaleTracker:
                         "value": event['args']['value'],
                         "block": event['blockNumber'],
                         "timestamp": block['timestamp'],
-                        "tx_hash": event['transactionHash'].hex()
+                        "tx_hash": hex0x(event['transactionHash'])
                     })
                     
             # Sort by timestamp

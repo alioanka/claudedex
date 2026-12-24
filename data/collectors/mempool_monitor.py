@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from collections import defaultdict
 import json
+from core.evm_compat import hex0x
 
 # For better chain tracking in mempool_monitor.py, update PendingTransaction:
 @dataclass
@@ -170,7 +171,7 @@ class MempoolMonitor:
                 
             # Parse transaction with chain info
             pending_tx = PendingTransaction(
-                hash=tx_hash.hex(),
+                hash=hex0x(tx_hash),
                 from_address=tx['from'],
                 to_address=tx['to'] if tx['to'] else '',
                 value=tx['value'],
@@ -191,14 +192,14 @@ class MempoolMonitor:
                     pending_tx.amount_out_min = decoded.get('amount_out_min')
                     
             # Store pending transaction
-            self.pending_txs[tx_hash.hex()] = pending_tx
+            self.pending_txs[hex0x(tx_hash)] = pending_tx
             
             # Check for sandwich attack risk
             if pending_tx.method and 'swap' in pending_tx.method.lower():
-                risk = await self.check_sandwich_risk(tx_hash.hex())
+                risk = await self.check_sandwich_risk(hex0x(tx_hash))
                 if risk.at_risk:
                     self.detected_sandwiches.append({
-                        'tx': tx_hash.hex(),
+                        'tx': hex0x(tx_hash),
                         'risk': risk,
                         'timestamp': datetime.now()
                     })

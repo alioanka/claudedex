@@ -25,6 +25,7 @@ from trading.orders.order_manager import Order, OrderType, OrderStatus
 from trading.executors.base_executor import BaseExecutor
 from utils.helpers import retry_async, measure_time
 from security.encryption import EncryptionManager
+from core.evm_compat import hex0x, raw_tx
 
 logger = logging.getLogger(__name__)
 
@@ -384,7 +385,7 @@ class ToxiSolAPIExecutor(BaseExecutor):
         try:
             # Bundle transaction
             bundle = {
-                'txs': [signed_tx.rawTransaction.hex()],
+                'txs': [hex0x(raw_tx(signed_tx))],
                 'blockNumber': await self._get_block_number() + 1,
                 'minTimestamp': int(time.time()),
                 'maxTimestamp': int(time.time()) + 120

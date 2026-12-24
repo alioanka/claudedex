@@ -13,6 +13,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 import aiohttp
 from collections import defaultdict
+from core.evm_compat import hex0x
 
 @dataclass
 class TokenInfo:
@@ -400,7 +401,7 @@ class ChainDataCollector:
                     for tx in block.transactions:
                         if tx['from'] == address or tx['to'] == address:
                             transactions.append(TransactionInfo(
-                                hash=tx['hash'].hex(),
+                                hash=hex0x(tx['hash']),
                                 from_address=tx['from'],
                                 to_address=tx['to'] or '',
                                 value=tx['value'],
@@ -619,7 +620,7 @@ class ChainDataCollector:
             receipt = w3.eth.get_transaction_receipt(tx_hash)
             
             return {
-                'hash': tx.hash.hex(),
+                'hash': hex0x(tx.hash),
                 'from': tx['from'],
                 'to': tx['to'],
                 'value': tx['value'],
@@ -709,7 +710,7 @@ class ChainDataCollector:
                             tx = w3.eth.get_transaction(tx_hash)
                             
                             yield {
-                                'hash': tx.hash.hex(),
+                                'hash': hex0x(tx.hash),
                                 'from': tx['from'],
                                 'to': tx['to'],
                                 'value': tx['value'],

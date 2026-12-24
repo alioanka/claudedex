@@ -5,6 +5,7 @@ import os
 from web3 import Web3
 from eth_account import Account
 from decimal import Decimal
+from core.evm_compat import hex0x, raw_tx
 
 async def withdraw_funds(to_address: str, amount: str = None, confirm: bool = False):
     """Withdraw ETH to specified address"""
@@ -116,9 +117,9 @@ async def withdraw_funds(to_address: str, amount: str = None, confirm: bool = Fa
         
         # Send transaction
         print("Sending transaction...")
-        tx_hash = w3.eth.send_raw_transaction(signed_txn.rawTransaction)
+        tx_hash = w3.eth.send_raw_transaction(raw_tx(signed_txn))
         
-        print(f"Transaction sent: {tx_hash.hex()}")
+        print(f"Transaction sent: {hex0x(tx_hash)}")
         print("Waiting for confirmation...")
         
         # Wait for receipt
@@ -127,7 +128,7 @@ async def withdraw_funds(to_address: str, amount: str = None, confirm: bool = Fa
         if receipt['status'] == 1:
             print("\n" + "="*60)
             print("WITHDRAWAL SUCCESSFUL")
-            print(f"Transaction: {tx_hash.hex()}")
+            print(f"Transaction: {hex0x(tx_hash)}")
             print(f"Amount: {amount_eth} ETH")
             print(f"To: {to_address}")
             print(f"Block: {receipt['blockNumber']}")

@@ -29,6 +29,7 @@ from itertools import permutations
 
 from security.secrets_manager import secrets
 from config.rpc_provider import RPCProvider
+from core.evm_compat import hex0x, raw_tx
 
 logger = logging.getLogger("TriangularArbitrageEngine")
 
@@ -1002,9 +1003,9 @@ class TriangularArbitrageEngine:
                 target_block = current_block + 1
 
                 bundle = [
-                    signed_tx1.rawTransaction.hex(),
-                    signed_tx2.rawTransaction.hex(),
-                    signed_tx3.rawTransaction.hex()
+                    hex0x(raw_tx(signed_tx1)),
+                    hex0x(raw_tx(signed_tx2)),
+                    hex0x(raw_tx(signed_tx3))
                 ]
 
                 # Simulate bundle first
@@ -1027,7 +1028,7 @@ class TriangularArbitrageEngine:
 
                         # Wait for the target block and verify bundle inclusion
                         # Check the first tx hash to confirm it was mined
-                        tx1_hash_bytes = self.w3.keccak(hexstr=signed_tx1.rawTransaction.hex())
+                        tx1_hash_bytes = self.w3.keccak(hexstr=hex0x(raw_tx(signed_tx1)))
                         bundle_confirmed = False
 
                         for wait_attempt in range(5):

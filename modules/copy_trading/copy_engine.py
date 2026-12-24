@@ -25,6 +25,7 @@ from modules.base_module import (
 )
 from core.dry_run import should_skip_live
 from config.rpc_provider import RPCProvider
+from core.evm_compat import hex0x, raw_tx
 
 logger = logging.getLogger("CopyTradingEngine")
 
@@ -743,7 +744,7 @@ class CopyTradeExecutor:
                         'nonce': nonce,
                     })
                     signed_approve = w3.eth.account.sign_transaction(approve_tx, self.evm_private_key)
-                    approve_hash = w3.eth.send_raw_transaction(signed_approve.rawTransaction)
+                    approve_hash = w3.eth.send_raw_transaction(raw_tx(signed_approve))
                     receipt = w3.eth.wait_for_transaction_receipt(approve_hash, timeout=90)
                     if not receipt or receipt.get('status') != 1:
                         return {'success': False, 'error': f'approve failed for {token_address[:10]} on {chain}'}
@@ -761,11 +762,11 @@ class CopyTradeExecutor:
                 })
 
             signed = w3.eth.account.sign_transaction(tx, self.evm_private_key)
-            tx_hash = w3.eth.send_raw_transaction(signed.rawTransaction)
+            tx_hash = w3.eth.send_raw_transaction(raw_tx(signed))
 
             return {
                 'success': True,
-                'tx_hash': tx_hash.hex(),
+                'tx_hash': hex0x(tx_hash),
                 'token': token_address,
                 'amount': amount_wei
             }

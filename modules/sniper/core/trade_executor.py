@@ -22,6 +22,7 @@ from datetime import datetime
 
 from core.dry_run import should_skip_live
 from core.units import to_raw_evm
+from core.evm_compat import hex0x, raw_tx
 
 # Import RPCProvider for centralized RPC management
 try:
@@ -932,8 +933,8 @@ class TradeExecutor:
 
             # Sign and send
             signed_tx = self.w3.eth.account.sign_transaction(tx, self.evm_private_key)
-            tx_hash = self.w3.eth.send_raw_transaction(signed_tx.rawTransaction)
-            tx_hash_hex = tx_hash.hex()
+            tx_hash = self.w3.eth.send_raw_transaction(raw_tx(signed_tx))
+            tx_hash_hex = hex0x(tx_hash)
 
             logger.info(f"✅ EVM TX sent: {tx_hash_hex}")
 
@@ -1035,7 +1036,7 @@ class TradeExecutor:
                     'nonce': self.w3.eth.get_transaction_count(wallet_cs)
                 })
                 signed_approve = self.w3.eth.account.sign_transaction(approve_tx, self.evm_private_key)
-                approve_hash = self.w3.eth.send_raw_transaction(signed_approve.rawTransaction)
+                approve_hash = self.w3.eth.send_raw_transaction(raw_tx(signed_approve))
                 approve_receipt = self.w3.eth.wait_for_transaction_receipt(approve_hash, timeout=60)
                 if approve_receipt['status'] != 1:
                     return TradeResult(
@@ -1085,8 +1086,8 @@ class TradeExecutor:
 
             # Sign and send
             signed_tx = self.w3.eth.account.sign_transaction(tx, self.evm_private_key)
-            tx_hash = self.w3.eth.send_raw_transaction(signed_tx.rawTransaction)
-            tx_hash_hex = tx_hash.hex()
+            tx_hash = self.w3.eth.send_raw_transaction(raw_tx(signed_tx))
+            tx_hash_hex = hex0x(tx_hash)
 
             logger.info(f"✅ EVM TX sent: {tx_hash_hex}")
 

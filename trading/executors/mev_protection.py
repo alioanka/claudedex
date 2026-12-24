@@ -27,6 +27,7 @@ from trading.orders.order_manager import Order, OrderStatus
 from trading.executors.base_executor import BaseExecutor
 from utils.helpers import retry_async, measure_time
 from security.encryption import EncryptionManager
+from core.evm_compat import hex0x, raw_tx
 
 logger = logging.getLogger(__name__)
 
@@ -406,7 +407,7 @@ class MEVProtectionLayer(BaseExecutor):
             
             # Create bundle
             bundle = {
-                "txs": [signed_tx.rawTransaction.hex()],
+                "txs": [hex0x(raw_tx(signed_tx))],
                 "blockNumber": self.w3.eth.block_number + 1,
                 "minTimestamp": 0,
                 "maxTimestamp": int(time.time()) + 120,
@@ -483,7 +484,7 @@ class MEVProtectionLayer(BaseExecutor):
                 {k: v for k, v in transaction.items() if k != 'private_key'},
                 private_key=pk,
             )
-            raw_hex = signed.rawTransaction.hex()
+            raw_hex = hex0x(raw_tx(signed))
             if not raw_hex.startswith('0x'):
                 raw_hex = '0x' + raw_hex
 
@@ -712,7 +713,7 @@ class MEVProtectionLayer(BaseExecutor):
                     attacker_address=transaction['from'],
                     estimated_loss=Decimal('100'),  # Would calculate actual
                     detection_time=datetime.now(),
-                    evidence={'tx_hash': transaction['hash'].hex()}
+                    evidence={'tx_hash': hex0x(transaction['hash'])}
                 )
                 
             # Check for frontrunning
@@ -723,7 +724,7 @@ class MEVProtectionLayer(BaseExecutor):
                     attacker_address=transaction['from'],
                     estimated_loss=Decimal('50'),
                     detection_time=datetime.now(),
-                    evidence={'tx_hash': transaction['hash'].hex()}
+                    evidence={'tx_hash': hex0x(transaction['hash'])}
                 )
                 
             return None
@@ -915,14 +916,14 @@ class MEVProtectionLayer(BaseExecutor):
                 private_key=transaction.pop('private_key', None)
             )
             
-            tx_hash = self.w3.eth.send_raw_transaction(signed.rawTransaction)
+            tx_hash = self.w3.eth.send_raw_transaction(raw_tx(signed))
             
             # Wait for receipt
             receipt = self.w3.eth.wait_for_transaction_receipt(tx_hash, timeout=120)
             
             return {
                 'success': receipt['status'] == 1,
-                'transactionHash': tx_hash.hex(),
+                'transactionHash': hex0x(tx_hash),
                 'blockNumber': receipt['blockNumber'],
                 'gasUsed': receipt['gasUsed']
             }

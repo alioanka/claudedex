@@ -20,6 +20,7 @@ from datetime import datetime, timedelta
 from eth_account import Account
 from eth_account.messages import encode_defunct
 from eth_abi import encode
+from core.evm_compat import hex0x, raw_tx
 
 logger = logging.getLogger("ArbitrageEngine")
 
@@ -814,12 +815,12 @@ class FlashLoanExecutor:
 
             # Sign and send
             signed_tx = self.w3.eth.account.sign_transaction(tx, self.private_key)
-            tx_hash = self.w3.eth.send_raw_transaction(signed_tx.rawTransaction)
+            tx_hash = self.w3.eth.send_raw_transaction(raw_tx(signed_tx))
 
             self._last_tx_time = datetime.now()
 
-            self.logger.info(f"⚡ Flash loan TX sent: {tx_hash.hex()}")
-            return tx_hash.hex()
+            self.logger.info(f"⚡ Flash loan TX sent: {hex0x(tx_hash)}")
+            return hex0x(tx_hash)
 
         except Exception as e:
             error_msg = str(e)
@@ -3416,14 +3417,14 @@ class EVMArbitrageEngine:
 
                 # First simulate
                 sim_result = await self.flashbots_executor.simulate_bundle(
-                    [signed_buy.rawTransaction.hex(), signed_sell.rawTransaction.hex()],
+                    [hex0x(raw_tx(signed_buy)), hex0x(raw_tx(signed_sell))],
                     target_block
                 )
 
                 if sim_result and 'error' not in sim_result:
                     # Send bundle
                     bundle_result = await self.flashbots_executor.send_bundle(
-                        [signed_buy.rawTransaction.hex(), signed_sell.rawTransaction.hex()],
+                        [hex0x(raw_tx(signed_buy)), hex0x(raw_tx(signed_sell))],
                         target_block
                     )
                     if bundle_result:
@@ -3434,7 +3435,7 @@ class EVMArbitrageEngine:
                             self.logger.info(f"Bundle sent: {bundle_hash}")
 
                             # Verify bundle inclusion by checking first tx receipt
-                            buy_tx_hash = self.w3.keccak(hexstr=signed_buy.rawTransaction.hex())
+                            buy_tx_hash = self.w3.keccak(hexstr=hex0x(raw_tx(signed_buy)))
                             for wait_attempt in range(5):
                                 await asyncio.sleep(3)
                                 try:
