@@ -1,32 +1,26 @@
-"""Free price-data layer for stat_arb. Fail-soft everywhere, no keys.
+"""Public perp market data for stat_arb: Bybit first, Binance USD-M second, no keys.
 
-Source order per symbol:
-  1. market_data_warehouse reader API (if the module/tables exist) — ONE
-     consistent stored history, never mixed venues within a series.
-  2. Bybit v5 public linear klines (free REST, no key).
-  3. Binance USD-M public klines (free REST, no key).
-
-Returns CLOSED-bar closes only, oldest-first. The last (in-progress) kline is
-dropped from the public-REST paths so the engine never sees a forming bar
-(look-ahead control). Any failure returns [] — the engine skips the symbol.
+One venue per symbol and per call. The bar still forming is never returned as a
+close; its latest price is returned separately as the price to trade at.
 """
-
 from __future__ import annotations
 
 import asyncio
 import logging
 import time
-from typing import List, Optional
+from dataclasses import dataclass
+from typing import List, Optional, Tuple
 
 import aiohttp
 
 logger = logging.getLogger("StatArbModule.Data")
 
-_BYBIT_KLINE_URL = "https://api.bybit.com/v5/market/kline"
-_BINANCE_FAPI_KLINE_URL = "https://fapi.binance.com/fapi/v1/klines"
+BYBIT = "https://api.bybit.com/v5/market"
+BINANCE = "https://fapi.binance.com/fapi/v1"
+_TIMEOUT = aiohttp.ClientTimeout(total=10)
 
 # timeframe -> (bybit interval, binance interval, seconds per bar)
-_TF = {
+TIMEFRAMES = {
     "15m": ("15", "15m", 900),
     "30m": ("30", "30m", 1800),
     "1h": ("60", "1h", 3600),
@@ -35,116 +29,82 @@ _TF = {
 }
 
 
+@dataclass(frozen=True)
+class Bars:
+    closes: List[float]   # closed bars, oldest first
+    last_ts: int          # start of the last closed bar, epoch seconds
+    price: float          # latest traded price
+
+
 def compact_symbol(symbol: str) -> str:
-    """'BTC/USDT' -> 'BTCUSDT' (exchange spelling)."""
+    """'BTC/USDT' -> 'BTCUSDT'."""
     return symbol.replace("/", "").replace("-", "").upper().strip()
 
 
-def bars_to_seconds(timeframe: str, bars: float) -> Optional[float]:
-    tf = _TF.get(timeframe)
-    return tf[2] * bars if tf else None
+def last_closed_bar(timeframe: str, now: float) -> int:
+    """Start time of the newest bar that is complete at `now`."""
+    sec = TIMEFRAMES[timeframe][2]
+    return (int(now) // sec - 1) * sec
 
 
-async def _warehouse_closes(db_pool, symbol: str, timeframe: str,
-                            limit: int) -> List[float]:
-    """Warehouse reader path. Empty on any miss; requires fresh-enough data."""
-    if db_pool is None:
-        return []
-    try:
-        from modules.market_data_warehouse import reader
-    except Exception:
-        return []
-    try:
-        candles = await reader.get_candles(db_pool, symbol, timeframe,
-                                           limit=limit)
-    except Exception as exc:
-        logger.debug("warehouse read failed for %s: %s", symbol, exc)
-        return []
-    if len(candles) < limit:
-        return []
-    sec = _TF.get(timeframe, (None, None, 3600))[2]
-    if time.time() - candles[-1]["ts"] > 3 * sec:
-        return []  # stale tail: warehouse ingest is behind; use REST instead
-    return [c["close"] for c in candles]
-
-
-async def _bybit_closes(session: aiohttp.ClientSession, symbol: str,
-                        timeframe: str, limit: int) -> List[float]:
-    tf = _TF.get(timeframe)
-    if tf is None:
-        return []
-    params = {"category": "linear", "symbol": compact_symbol(symbol),
-              "interval": tf[0], "limit": min(limit + 1, 1000)}
-    try:
-        async with session.get(_BYBIT_KLINE_URL, params=params,
-                               timeout=aiohttp.ClientTimeout(total=10)) as r:
-            if r.status != 200:
-                return []
-            body = await r.json(content_type=None)
-        rows = (body or {}).get("result", {}).get("list") or []
-        # Bybit returns newest-first: [startTime, open, high, low, close, ...]
-        closes = [float(row[4]) for row in reversed(rows)]
-        return closes[:-1][-limit:] if len(closes) > 1 else []  # drop forming bar
-    except Exception as exc:
-        logger.debug("bybit klines failed for %s: %s", symbol, exc)
-        return []
-
-
-async def _binance_closes(session: aiohttp.ClientSession, symbol: str,
-                          timeframe: str, limit: int) -> List[float]:
-    tf = _TF.get(timeframe)
-    if tf is None:
-        return []
-    params = {"symbol": compact_symbol(symbol), "interval": tf[1],
-              "limit": min(limit + 1, 1000)}
-    try:
-        async with session.get(_BINANCE_FAPI_KLINE_URL, params=params,
-                               timeout=aiohttp.ClientTimeout(total=10)) as r:
-            if r.status != 200:
-                return []
-            rows = await r.json(content_type=None)
-        closes = [float(row[4]) for row in (rows or [])]  # oldest-first
-        return closes[:-1][-limit:] if len(closes) > 1 else []  # drop forming bar
-    except Exception as exc:
-        logger.debug("binance klines failed for %s: %s", symbol, exc)
-        return []
+def parse_bars(rows: List[Tuple[int, float]], timeframe: str, limit: int, now: float) -> Optional[Bars]:
+    """(start ms, close) rows, oldest first -> Bars, or None if stale, short or gapped."""
+    sec = TIMEFRAMES[timeframe][2]
+    expected = last_closed_bar(timeframe, now)
+    closed = [(ts // 1000, px) for ts, px in rows if ts // 1000 <= expected][-limit:]
+    if len(closed) < limit or closed[-1][0] != expected:
+        return None
+    if closed[-1][0] - closed[0][0] != (limit - 1) * sec or any(px <= 0 for _, px in closed):
+        return None
+    return Bars([px for _, px in closed], expected, float(rows[-1][1]))
 
 
 class PriceFeed:
-    """Per-cycle close-series fetcher with one shared session + request spacing."""
-
-    def __init__(self, db_pool, *, request_spacing_s: float = 0.25):
-        self.db_pool = db_pool
+    def __init__(self, request_spacing_s: float = 0.25):
         self.request_spacing_s = max(0.0, float(request_spacing_s))
         self._session: Optional[aiohttp.ClientSession] = None
-        self.last_source: dict = {}   # symbol -> 'warehouse'|'bybit'|'binance'
-
-    async def _ensure_session(self) -> aiohttp.ClientSession:
-        if self._session is None or self._session.closed:
-            self._session = aiohttp.ClientSession()
-        return self._session
 
     async def close(self) -> None:
-        if self._session is not None and not self._session.closed:
+        if self._session is not None:
             await self._session.close()
+            self._session = None
 
-    async def get_closes(self, symbol: str, timeframe: str,
-                         limit: int) -> List[float]:
-        """Closed-bar closes, oldest-first, exactly `limit` long or []."""
-        closes = await _warehouse_closes(self.db_pool, symbol, timeframe, limit)
-        if len(closes) >= limit:
-            self.last_source[symbol] = "warehouse"
-            return closes[-limit:]
-        session = await self._ensure_session()
-        await asyncio.sleep(self.request_spacing_s)  # politeness on free APIs
-        closes = await _bybit_closes(session, symbol, timeframe, limit)
-        if len(closes) >= limit:
-            self.last_source[symbol] = "bybit"
-            return closes[-limit:]
+    async def _get(self, url: str, params: dict):
+        if self._session is None:
+            self._session = aiohttp.ClientSession(timeout=_TIMEOUT)
         await asyncio.sleep(self.request_spacing_s)
-        closes = await _binance_closes(session, symbol, timeframe, limit)
-        if len(closes) >= limit:
-            self.last_source[symbol] = "binance"
-            return closes[-limit:]
-        self.last_source[symbol] = "none"
-        return []
+        try:
+            async with self._session.get(url, params=params) as r:
+                r.raise_for_status()
+                return await r.json(content_type=None)
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
+            logger.debug("GET %s failed: %s", url, type(e).__name__)
+            return None
+
+    async def get_bars(self, symbol: str, timeframe: str, limit: int) -> Optional[Bars]:
+        """Exactly `limit` closed bars ending with the newest complete one, or None."""
+        if timeframe not in TIMEFRAMES:
+            raise ValueError(f"unsupported timeframe {timeframe!r}")
+        bybit_tf, binance_tf, _ = TIMEFRAMES[timeframe]
+        pair, count = compact_symbol(symbol), min(limit + 1, 1000)
+        body = await self._get(f"{BYBIT}/kline", {"category": "linear", "symbol": pair,
+                                                  "interval": bybit_tf, "limit": count})
+        rows = ((body or {}).get("result") or {}).get("list") or []
+        bars = parse_bars([(int(r[0]), float(r[4])) for r in reversed(rows)], timeframe, limit, time.time())
+        if bars is None:
+            rows = await self._get(f"{BINANCE}/klines", {"symbol": pair, "interval": binance_tf, "limit": count})
+            rows = rows if isinstance(rows, list) else []
+            bars = parse_bars([(int(r[0]), float(r[4])) for r in rows], timeframe, limit, time.time())
+        return bars
+
+    async def funding_sum(self, symbol: str, start_s: float, end_s: float) -> Optional[float]:
+        """Sum of funding rates settled in (start, end], or None if unavailable."""
+        window = {"symbol": compact_symbol(symbol), "limit": 200}
+        lo, hi = int(start_s * 1000) + 1, int(end_s * 1000)
+        body = await self._get(f"{BYBIT}/funding/history", {**window, "category": "linear",
+                                                            "startTime": lo, "endTime": hi})
+        rows = ((body or {}).get("result") or {}).get("list")
+        if rows is not None:
+            return sum(float(r["fundingRate"]) for r in rows)
+        rows = await self._get(f"{BINANCE}/fundingRate", {**window, "startTime": lo, "endTime": hi})
+        return sum(float(r["fundingRate"]) for r in rows) if isinstance(rows, list) else None

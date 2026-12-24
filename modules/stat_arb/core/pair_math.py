@@ -269,13 +269,26 @@ def decide(z: Optional[float], in_position: bool, position_side: Optional[str],
     return "NONE"
 
 
+def frozen_z(price_y: float, price_x: float, alpha: float, beta: float, std: float) -> float:
+    """z of an open pair against the fit it was entered on.
+
+    Refitting every bar lets the window absorb the move, so z drifts to zero
+    without the spread reverting and a losing pair is closed as a success.
+    """
+    return (math.log(price_y) - beta * math.log(price_x) - alpha) / std
+
+
 def simulated_pair_pnl_usd(*, notional_per_leg_usd: float,
                            long_entry: float, long_exit: float,
                            short_entry: float, short_exit: float,
                            taker_fee_bps: float = 5.5,
-                           slippage_bps: float = 3.0) -> Optional[float]:
+                           slippage_bps: float = 3.0,
+                           long_funding: float = 0.0,
+                           short_funding: float = 0.0) -> Optional[float]:
     """Dollar-neutral two-leg PnL net of modeled costs (4 fills total).
 
+    `long_funding` / `short_funding` are summed funding rates over the hold:
+    the long leg pays a positive rate, the short leg receives it.
     Costs: (taker_fee + slippage) bps on EACH of the 4 fills' notional.
     Returns None on non-positive prices/notional (refuses to fabricate PnL).
     """
@@ -285,7 +298,8 @@ def simulated_pair_pnl_usd(*, notional_per_leg_usd: float,
     gross = notional_per_leg_usd * ((long_exit / long_entry - 1.0)
                                     - (short_exit / short_entry - 1.0))
     cost = 4.0 * notional_per_leg_usd * (taker_fee_bps + slippage_bps) / 10000.0
-    return gross - cost
+    funding = notional_per_leg_usd * (short_funding - long_funding)
+    return gross + funding - cost
 
 
 # ---------------------------------------------------------------------------

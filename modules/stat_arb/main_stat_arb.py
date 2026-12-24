@@ -1,19 +1,14 @@
 #!/usr/bin/env python3
 """
-Stat-Arb Module — market-neutral pairs mean-reversion entry point (shadow-first).
+Stat-Arb module: market-neutral pairs on USDT perps, paper only.
 
-Data source: FREE — market_data_warehouse reader if populated, else Bybit/
-Binance public klines (no keys). Strategy: cointegration-gated pairs spread
-z-score reversion on liquid USDT perps; every paired suggestion is recorded to
-stat_arb_trades (is_simulated=true) with spread diagnostics in
-stat_arb_spread_state. LIVE execution is OFF by default and gated:
-shadow_mode=false AND live_execution_enabled=true AND not should_skip_live
-AND RiskManager.validate_trade — see modules/stat_arb/executor.py.
+Public Bybit/Binance klines, no keys. Pairs are recorded in stat_arb_trades and
+diagnostics in stat_arb_spread_state. There is no live path: the strategy loses
+to its costs in five years of data (research/RESULTS.md).
 
-Launched by main.py when STAT_ARB_MODULE_ENABLED=true (default false).
-Health server: http://0.0.0.0:8104 (env override: STAT_ARB_HEALTH_PORT).
-Config: DB-backed config_type='stat_arb' (migration 132).
-Kill switches: logs/.killswitch (global), logs/.pause_stat_arb (per-module).
+Started by main.py when STAT_ARB_MODULE_ENABLED=true (default false).
+Health: http://127.0.0.1:8104/health (STAT_ARB_HEALTH_PORT, STAT_ARB_HEALTH_HOST).
+Config: config_settings, config_type 'stat_arb' (migration 132).
 """
 import asyncio
 import json
@@ -51,13 +46,6 @@ logger.addHandler(error_handler)
 console = logging.StreamHandler()
 console.setFormatter(log_formatter)
 logger.addHandler(console)
-for sub in ("StatArbModule.Engine", "StatArbModule.Executor", "StatArbModule.Data"):
-    sub_logger = logging.getLogger(sub)
-    sub_logger.setLevel(logging.INFO)
-    sub_logger.addHandler(main_handler)
-    sub_logger.addHandler(error_handler)
-    sub_logger.addHandler(console)
-
 from modules.stat_arb.core.engine import StatArbEngine  # noqa: E402
 from modules.stat_arb.executor import StatArbExecutor  # noqa: E402
 
@@ -92,7 +80,7 @@ async def load_config(db_pool) -> dict:
 class StatArbHealthServer:
     """GET /health (liveness) + GET /status (stats). Port: STAT_ARB_HEALTH_PORT (8104)."""
 
-    def __init__(self, engine: StatArbEngine, host: str = "0.0.0.0", port: int = 8104):
+    def __init__(self, engine: StatArbEngine, host: str = "127.0.0.1", port: int = 8104):
         self.engine = engine
         self.host = host
         self.port = port
@@ -121,7 +109,7 @@ class StatArbHealthServer:
                 self.engine.config.get('live_execution_enabled', False)),
             "dry_run": self.engine.module_dry_run,
             "open_pair_keys": sorted(self.engine.open_pairs),
-            "live_orders": self.engine.executor.live_orders,
+            "live_path": "removed",
             "simulated_records": self.engine.executor.simulated_records,
             **self.engine.stats,
             "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -129,84 +117,42 @@ class StatArbHealthServer:
         return web.Response(text=json.dumps(body), content_type="application/json")
 
 
-async def main():
-    logger.info("=== Stat-Arb Module Starting (shadow-first, market-neutral pairs) ===")
-    logger.info(f"   Working dir: {Path.cwd()}")
+async def main() -> int:
+    logger.info("=== Stat-Arb module starting (paper only) ===")
+    from core.dry_run import resolve_module_dry_run, start_killswitch_poller
+    from core.heartbeat import start_heartbeat
+    start_killswitch_poller()
+    start_heartbeat()
 
-    # Per-module DRY_RUN (STAT_ARB_DRY_RUN beats DRY_RUN; safe default True).
-    module_dry_run = True
+    import asyncpg
+    from security.docker_secrets import get_database_url
     try:
-        from core.dry_run import resolve_module_dry_run, start_killswitch_poller
-        module_dry_run = resolve_module_dry_run('stat_arb', default=True)
-        logger.info(f"   DRY_RUN (resolved per-module): {module_dry_run}")
-        start_killswitch_poller()
+        db_pool = await asyncpg.create_pool(get_database_url(), min_size=1, max_size=3, command_timeout=30)
     except Exception as e:
-        logger.warning(f"   Could not resolve DRY_RUN / start killswitch poller: {e}")
-
-    # DB connection
-    try:
-        from security.docker_secrets import get_database_url
-        db_url = get_database_url()
-    except ImportError:
-        db_url = os.getenv('DATABASE_URL')
-    if not db_url:
-        logger.error("No database credentials (Docker secrets or DATABASE_URL). Exiting.")
-        return
-    try:
-        import asyncpg
-        db_pool = await asyncpg.create_pool(db_url, min_size=1, max_size=3)
-        logger.info("   Database connected")
-    except Exception as e:
-        logger.error(f"   Database connection failed: {e}. Exiting.")
-        return
-
-    # Secrets manager (only needed if the operator later enables LIVE).
-    try:
-        from security.secrets_manager import secrets
-        secrets.initialize(db_pool)
-    except Exception as e:
-        logger.warning(f"   Secrets manager init failed (live path degraded): {e}")
-
+        logger.error("Database connection failed: %s", type(e).__name__)
+        return 1
     config = await load_config(db_pool)
-    logger.info(f"   Loaded {len(config)} stat_arb settings from database")
-    # DB dry_run row (if present) takes precedence over env resolution.
-    if 'dry_run' in config:
-        try:
-            from core.dry_run import resolve_module_dry_run
-            module_dry_run = resolve_module_dry_run(
-                'stat_arb', db_row_value=str(config['dry_run']), default=True)
-            logger.info(f"   DRY_RUN (DB override): {module_dry_run}")
-        except Exception:
-            pass
-
-    risk_manager = None
-    try:
-        from core.risk_manager import RiskManager
-        risk_manager = RiskManager(config={}, portfolio_manager=None, config_manager=None)
-        logger.info("   core.risk_manager wired (validate_trade gates any live order)")
-    except Exception as e:
-        logger.warning(f"   RiskManager unavailable ({e}) — live path will refuse to fire")
-
-    executor = StatArbExecutor(db_pool, config, risk_manager)
-    engine = StatArbEngine(db_pool, config, executor, module_dry_run,
-                           load_config=load_config)
-    health_port = int(os.getenv('STAT_ARB_HEALTH_PORT', '8104'))
-    health = StatArbHealthServer(engine, port=health_port)
+    logger.info("Loaded %d stat_arb settings", len(config))
+    dry_run = resolve_module_dry_run("stat_arb", db_row_value=str(config["dry_run"]) if "dry_run" in config else None,
+                                     default=True)
+    engine = StatArbEngine(db_pool, config, StatArbExecutor(db_pool, config), dry_run, load_config=load_config)
+    health = StatArbHealthServer(engine, os.getenv("STAT_ARB_HEALTH_HOST", "127.0.0.1"),
+                                 int(os.getenv("STAT_ARB_HEALTH_PORT", "8104")))
     try:
         await health.start()
-    except Exception as e:
-        logger.warning(f"   Health server failed to start (continuing): {e}")
-
+    except OSError as e:
+        logger.warning("Health server failed to start (continuing): %s", e)
     try:
         await engine.run()
-    except (KeyboardInterrupt, asyncio.CancelledError):
-        logger.info("Shutdown requested")
     finally:
-        await engine.stop()
         await health.stop()
         await db_pool.close()
         logger.info("Stat-arb module stopped")
+    return 0
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        sys.exit(asyncio.run(main()))
+    except KeyboardInterrupt:
+        pass
