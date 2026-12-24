@@ -1,5 +1,107 @@
 {% extends "base.html" %}
 
+{% block extra_css %}
+<style>
+/* --- Orchestrator section (moved from orchestrator.html) --- */
+.orch-status-tabs { display: inline-flex; gap: 6px; flex-wrap: wrap; }
+.orch-status-tabs button {
+  background: var(--bg-tertiary, var(--bg-primary));
+  color: var(--text-primary, var(--text-primary));
+  border: 1px solid var(--border-color, var(--border-color));
+  padding: 4px 12px; border-radius: 999px;
+  cursor: pointer; font-size: 0.75rem;
+}
+.orch-status-tabs button.active {
+  background: var(--accent-primary, var(--accent-primary)); color: var(--text-primary);
+  border-color: var(--accent-primary, var(--accent-primary));
+}
+.rec-card {
+  background: var(--bg-secondary, var(--bg-secondary));
+  border: 1px solid var(--border-color, var(--border-color));
+  border-radius: 10px; padding: 14px 16px; margin-bottom: 12px;
+}
+.rec-header { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+.rec-module { font-weight: 700; font-size: 1rem; text-transform: uppercase; letter-spacing: 0.04em; }
+.rec-action { padding: 3px 10px; border-radius: 6px; font-size: 0.75rem; font-weight: 700; }
+.rec-action.to_live  { background: rgba(239, 68, 68, 0.25);  color: var(--accent-danger); }
+.rec-action.to_dry   { background: rgba(59, 130, 246, 0.2); color: var(--accent-primary); }
+.rec-action.disable  { background: rgba(100, 116, 139, 0.3); color: var(--text-secondary); }
+.rec-action.enable   { background: rgba(16, 185, 129, 0.2); color: var(--accent-success); }
+.rec-action.hold     { background: rgba(100, 116, 139, 0.15); color: var(--text-secondary); }
+.rec-conf { font-size: 0.7rem; color: var(--text-secondary, var(--text-secondary));
+            font-family: ui-monospace, Menlo, monospace; }
+.rec-time { font-size: 0.7rem; color: var(--text-secondary, var(--text-secondary)); margin-left: auto; }
+.rec-reason { color: var(--text-primary, var(--text-primary)); font-size: 0.9rem; margin: 8px 0; }
+.rec-metrics {
+  background: var(--bg-tertiary, var(--bg-primary));
+  border: 1px solid var(--border-color, var(--border-color));
+  border-radius: 6px; padding: 8px 10px;
+  font-family: ui-monospace, Menlo, monospace; font-size: 0.75rem;
+  color: var(--text-secondary); margin-top: 8px; white-space: pre-wrap;
+  max-height: 160px; overflow: auto;
+}
+.rec-actions { display: flex; gap: 8px; margin-top: 10px; }
+.rec-actions button.approve {
+  background: var(--solid-success); color: var(--text-primary); border: none; padding: 6px 14px;
+  border-radius: 6px; font-weight: 600; cursor: pointer;
+}
+.rec-actions button.reject {
+  background: var(--bg-hover); color: var(--text-primary); border: none; padding: 6px 14px;
+  border-radius: 6px; cursor: pointer;
+}
+.rec-actions button:disabled { opacity: 0.5; cursor: not-allowed; }
+.orch-empty { color: var(--text-secondary, var(--text-secondary)); text-align: center;
+              padding: 24px 0; font-size: 0.9rem; }
+
+/* --- Allocation section (moved from allocation.html) --- */
+.alloc-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 16px; margin-bottom: 16px; }
+@media (max-width: 900px) { .alloc-grid { grid-template-columns: 1fr; } }
+.alloc-card {
+  background: var(--bg-secondary, var(--bg-secondary));
+  border: 1px solid var(--border-color, var(--border-color));
+  border-radius: 10px; padding: 14px 16px;
+}
+.alloc-card h3 { margin: 0 0 10px 0; font-size: 1rem; }
+.alloc-bar {
+  display: flex; height: 26px; border-radius: 6px;
+  overflow: hidden; background: var(--bg-tertiary, var(--bg-primary)); margin-top: 8px;
+}
+.alloc-segment {
+  display: flex; align-items: center; justify-content: center;
+  font-size: 0.7rem; font-weight: 700; color: var(--text-primary);
+  white-space: nowrap; overflow: hidden; min-width: 0; transition: flex-grow 0.3s;
+}
+.alloc-table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
+.alloc-table th, .alloc-table td {
+  padding: 8px 10px; text-align: left;
+  border-bottom: 1px solid var(--border-color, var(--border-color));
+}
+.alloc-table th { background: var(--bg-tertiary, var(--bg-primary)); font-weight: 600; }
+.alloc-table td.num { text-align: right; font-family: ui-monospace, Menlo, monospace; }
+.pending-actions button {
+  background: var(--accent-primary, var(--accent-primary)); color: var(--text-primary);
+  border: none; padding: 4px 10px; border-radius: 4px;
+  font-size: 0.75rem; cursor: pointer; margin-right: 4px;
+}
+.pending-actions input {
+  background: var(--bg-tertiary, var(--bg-primary)); color: var(--text-primary);
+  border: 1px solid var(--border-color); border-radius: 4px;
+  padding: 4px 6px; font-size: 0.75rem; width: 60px;
+}
+</style>
+<style>
+.pr-table { font-size: 0.8rem; width: 100%; }
+.pr-table th { color: var(--text-secondary); font-weight: 600; border-bottom: 1px solid var(--border-color);
+               padding: 6px 10px; text-align: left; white-space: nowrap; }
+.pr-table td { padding: 6px 10px; border-bottom: 1px solid #232a3a; vertical-align: middle; }
+.pr-empty { color: var(--text-secondary); padding: 16px; text-align: center; }
+.pr-val { font-family: monospace; }
+.pr-arrow { color: var(--accent-warning); padding: 0 4px; }
+.theme-light .pr-table th { color: #475063; border-color: var(--border-color); }
+.theme-light .pr-table td { border-color: #e4e9f2; }
+</style>
+{% endblock %}
+
 {% block content %}
 <div class="row mb-3">
     <div class="col-md-12">
@@ -57,7 +159,7 @@
           <table id="orch-trend-table" style="width:100%;border-collapse:collapse;
                  font-family:ui-monospace,Menlo,monospace;font-size:0.8rem;">
             <thead>
-              <tr style="border-bottom:1px solid var(--border-color,#334155);">
+              <tr style="border-bottom:1px solid var(--border-color,var(--border-color));">
                 <th style="text-align:left;padding:4px 8px;">Module</th>
                 <th style="text-align:left;padding:4px 8px;">Score trend (72h)</th>
                 <th style="text-align:right;padding:4px 8px;">Latest score</th>
@@ -102,7 +204,7 @@
         <div class="alloc-grid">
           <div class="alloc-card">
             <h3>Current allocation (approved)</h3>
-            <div id="current-summary" style="color: var(--text-secondary, #94a3b8); font-size: 0.8rem;">
+            <div id="current-summary" style="color: var(--text-secondary, var(--text-secondary)); font-size: 0.8rem;">
               Loading…
             </div>
             <div id="current-bar" class="alloc-bar"></div>
@@ -153,106 +255,7 @@
   </div>
 </div>
 
-<style>
-/* --- Orchestrator section (moved from orchestrator.html) --- */
-.orch-status-tabs { display: inline-flex; gap: 6px; flex-wrap: wrap; }
-.orch-status-tabs button {
-  background: var(--bg-tertiary, #0f172a);
-  color: var(--text-primary, #f1f5f9);
-  border: 1px solid var(--border-color, #334155);
-  padding: 4px 12px; border-radius: 999px;
-  cursor: pointer; font-size: 0.75rem;
-}
-.orch-status-tabs button.active {
-  background: var(--accent-primary, #3b82f6); color: #fff;
-  border-color: var(--accent-primary, #3b82f6);
-}
-.rec-card {
-  background: var(--bg-secondary, #1e293b);
-  border: 1px solid var(--border-color, #334155);
-  border-radius: 10px; padding: 14px 16px; margin-bottom: 12px;
-}
-.rec-header { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
-.rec-module { font-weight: 700; font-size: 1rem; text-transform: uppercase; letter-spacing: 0.04em; }
-.rec-action { padding: 3px 10px; border-radius: 6px; font-size: 0.75rem; font-weight: 700; }
-.rec-action.to_live  { background: rgba(239, 68, 68, 0.25);  color: #fca5a5; }
-.rec-action.to_dry   { background: rgba(59, 130, 246, 0.2); color: #60a5fa; }
-.rec-action.disable  { background: rgba(100, 116, 139, 0.3); color: #cbd5e1; }
-.rec-action.enable   { background: rgba(16, 185, 129, 0.2); color: #6ee7b7; }
-.rec-action.hold     { background: rgba(100, 116, 139, 0.15); color: #94a3b8; }
-.rec-conf { font-size: 0.7rem; color: var(--text-secondary, #94a3b8);
-            font-family: ui-monospace, Menlo, monospace; }
-.rec-time { font-size: 0.7rem; color: var(--text-secondary, #94a3b8); margin-left: auto; }
-.rec-reason { color: var(--text-primary, #f1f5f9); font-size: 0.9rem; margin: 8px 0; }
-.rec-metrics {
-  background: var(--bg-tertiary, #0f172a);
-  border: 1px solid var(--border-color, #334155);
-  border-radius: 6px; padding: 8px 10px;
-  font-family: ui-monospace, Menlo, monospace; font-size: 0.75rem;
-  color: #cbd5e1; margin-top: 8px; white-space: pre-wrap;
-  max-height: 160px; overflow: auto;
-}
-.rec-actions { display: flex; gap: 8px; margin-top: 10px; }
-.rec-actions button.approve {
-  background: #10b981; color: #fff; border: none; padding: 6px 14px;
-  border-radius: 6px; font-weight: 600; cursor: pointer;
-}
-.rec-actions button.reject {
-  background: #475569; color: #fff; border: none; padding: 6px 14px;
-  border-radius: 6px; cursor: pointer;
-}
-.rec-actions button:disabled { opacity: 0.5; cursor: not-allowed; }
-.orch-empty { color: var(--text-secondary, #94a3b8); text-align: center;
-              padding: 24px 0; font-size: 0.9rem; }
 
-/* --- Allocation section (moved from allocation.html) --- */
-.alloc-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 16px; }
-@media (max-width: 900px) { .alloc-grid { grid-template-columns: 1fr; } }
-.alloc-card {
-  background: var(--bg-secondary, #1e293b);
-  border: 1px solid var(--border-color, #334155);
-  border-radius: 10px; padding: 14px 16px;
-}
-.alloc-card h3 { margin: 0 0 10px 0; font-size: 1rem; }
-.alloc-bar {
-  display: flex; height: 26px; border-radius: 6px;
-  overflow: hidden; background: var(--bg-tertiary, #0f172a); margin-top: 8px;
-}
-.alloc-segment {
-  display: flex; align-items: center; justify-content: center;
-  font-size: 0.7rem; font-weight: 700; color: #fff;
-  white-space: nowrap; overflow: hidden; min-width: 0; transition: flex-grow 0.3s;
-}
-.alloc-table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
-.alloc-table th, .alloc-table td {
-  padding: 8px 10px; text-align: left;
-  border-bottom: 1px solid var(--border-color, #334155);
-}
-.alloc-table th { background: var(--bg-tertiary, #0f172a); font-weight: 600; }
-.alloc-table td.num { text-align: right; font-family: ui-monospace, Menlo, monospace; }
-.pending-actions button {
-  background: var(--accent-primary, #3b82f6); color: #fff;
-  border: none; padding: 4px 10px; border-radius: 4px;
-  font-size: 0.75rem; cursor: pointer; margin-right: 4px;
-}
-.pending-actions input {
-  background: var(--bg-tertiary, #0f172a); color: var(--text-primary);
-  border: 1px solid var(--border-color); border-radius: 4px;
-  padding: 4px 6px; font-size: 0.75rem; width: 60px;
-}
-</style>
-
-<style>
-.pr-table { font-size: 0.8rem; width: 100%; }
-.pr-table th { color: #9aa4b5; font-weight: 600; border-bottom: 1px solid #313a4d;
-               padding: 6px 10px; text-align: left; white-space: nowrap; }
-.pr-table td { padding: 6px 10px; border-bottom: 1px solid #232a3a; vertical-align: middle; }
-.pr-empty { color: #9aa4b5; padding: 16px; text-align: center; }
-.pr-val { font-family: monospace; }
-.pr-arrow { color: #f59e0b; padding: 0 4px; }
-.theme-light .pr-table th { color: #475063; border-color: #d7dde8; }
-.theme-light .pr-table td { border-color: #e4e9f2; }
-</style>
 
 <script>
 (function () {
@@ -275,32 +278,28 @@
           cols: ['chain', 'wallet_address', 'source', 'label', 'score', 'proposed_at'] },
     ];
 
-    function esc(s) {
-        return String(s == null ? '' : s).replace(/[&<>"']/g, c =>
-            ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-    }
     function setAlert(msg, cls) {
         document.getElementById('pr-alert').innerHTML =
-            msg ? '<div class="alert alert-' + (cls || 'info') + ' py-2 mt-2 mb-0">' + msg + '</div>' : '';
+            msg ? '<div class="alert alert-' + (escHtml(cls || 'info')) + ' py-2 mt-2 mb-0">' + escHtml(msg) + '</div>' : '';
     }
     function fmtCell(item, col) {
         if (col === 'change') {
-            return '<span class="pr-val">' + esc(item.current_value) + '</span>'
+            return '<span class="pr-val">' + escHtml(item.current_value) + '</span>'
                 + '<span class="pr-arrow">&rarr;</span>'
-                + '<span class="pr-val text-warning">' + esc(item.proposed_value) + '</span>'
+                + '<span class="pr-val text-warning">' + escHtml(item.proposed_value) + '</span>'
                 + (item.bound_min != null ? '<div class="text-muted" style="font-size:0.7rem;">bounds ['
-                    + esc(item.bound_min) + ', ' + esc(item.bound_max) + ']</div>' : '');
+                    + escHtml(item.bound_min) + ', ' + escHtml(item.bound_max) + ']</div>' : '');
         }
         let v = item[col];
         if (v === null || v === undefined) return '<span class="text-muted">—</span>';
         if (col.endsWith('_at')) v = String(v).replace('T', ' ').slice(0, 16);
         if (col === 'decision') {
             const cls = v === 'pause' ? 'bg-warning text-dark' : 'bg-success';
-            return '<span class="badge ' + cls + '">' + esc(String(v).toUpperCase()) + '</span>';
+            return '<span class="badge ' + cls + '">' + escHtml(String(v).toUpperCase()) + '</span>';
         }
         if (typeof v === 'number') v = Math.round(v * 1000) / 1000;
         const s = String(v);
-        return '<span title="' + esc(s) + '">' + esc(s.length > 50 ? s.slice(0, 47) + '…' : s) + '</span>';
+        return '<span title="' + escHtml(s) + '">' + escHtml(s.length > 50 ? s.slice(0, 47) + '…' : s) + '</span>';
     }
 
     async function load() {
@@ -320,24 +319,24 @@
             if (sec.key === 'copy_wallet' && !items.length) return; // hide when absent
             pending += items.length;
             html += '<div class="row mb-3"><div class="col-md-12"><div class="card bg-dark text-white">'
-                + '<div class="card-header"><h6 class="mb-0"><i class="fas ' + sec.icon + ' me-2"></i>'
-                + sec.title + ' <span class="badge bg-secondary ms-1">' + items.length + '</span></h6></div>'
+                + '<div class="card-header"><h6 class="mb-0"><i class="fas ' + escHtml(sec.icon) + ' me-2"></i>'
+                + escHtml(sec.title) + ' <span class="badge bg-secondary ms-1">' + items.length + '</span></h6></div>'
                 + '<div class="card-body p-0">'
-                + '<p class="text-muted small px-3 pt-2 mb-1">' + sec.hint + '</p>';
+                + '<p class="text-muted small px-3 pt-2 mb-1">' + escHtml(sec.hint) + '</p>';
             if (!items.length) {
                 html += '<div class="pr-empty">Nothing pending.</div>';
             } else {
                 html += '<div style="overflow-x:auto;"><table class="pr-table"><thead><tr>'
-                    + sec.cols.map(c => '<th scope="col">' + esc(c.replace(/_/g, ' ')) + '</th>').join('')
+                    + sec.cols.map(c => '<th scope="col">' + escHtml(c.replace(/_/g, ' ')) + '</th>').join('')
                     + '<th scope="col">Actions</th></tr></thead><tbody>'
                     + items.map(item => '<tr>'
                         + sec.cols.map(c => '<td>' + fmtCell(item, c) + '</td>').join('')
                         + '<td style="white-space:nowrap;">'
-                        + '<button class="btn btn-success btn-sm me-1 pr-act" data-kind="' + sec.key
-                        + '" data-id="' + esc(item.id) + '" data-action="approve" data-label="'
-                        + esc(item.key || item.module || item.wallet_address || '') + '">Approve</button>'
-                        + '<button class="btn btn-outline-secondary btn-sm pr-act" data-kind="' + sec.key
-                        + '" data-id="' + esc(item.id) + '" data-action="dismiss">Dismiss</button>'
+                        + '<button class="btn btn-success btn-sm me-1 pr-act" data-kind="' + escHtml(sec.key)
+                        + '" data-id="' + escHtml(item.id) + '" data-action="approve" data-label="'
+                        + escHtml(item.key || item.module || item.wallet_address || '') + '">Approve</button>'
+                        + '<button class="btn btn-outline-secondary btn-sm pr-act" data-kind="' + escHtml(sec.key)
+                        + '" data-id="' + escHtml(item.id) + '" data-action="dismiss">Dismiss</button>'
                         + '</td></tr>').join('')
                     + '</tbody></table></div>';
             }
@@ -356,17 +355,17 @@
         const action = b.getAttribute('data-action');
         const label = b.getAttribute('data-label') || id;
         if (action === 'approve'
-            && !window.confirm('Approve this ' + kind + ' item (' + label + ')?\n\n'
-                + 'This writes through the live config/flag path.')) return;
+            && !(await uiConfirm('Approve this ' + kind + ' item (' + label + ')?\n\n'
+                + 'This writes through the live config/flag path.'))) return;
         b.disabled = true;
         try {
             const r = await window.csrfFetch('/api/proposals/' + kind + '/' + encodeURIComponent(id) + '/' + action,
                 { method: 'POST' });
             const d = await r.json();
             setAlert(d.success ? (action === 'approve' ? 'Approved.' : 'Dismissed.')
-                : 'Failed: ' + esc(d.error || 'unknown'), d.success ? 'success' : 'danger');
+                : 'Failed: ' + (d.error || 'unknown'), d.success ? 'success' : 'danger');
         } catch (e) {
-            setAlert('Action failed: ' + esc(e.message), 'danger');
+            setAlert('Action failed: ' + e.message, 'danger');
         }
         load();
     }
@@ -387,12 +386,6 @@
   function csrfHeaders() {
     const m = (document.cookie.match(/(?:^|;\s*)csrf_token=([^;]+)/) || [])[1] || '';
     return { 'Content-Type': 'application/json', 'X-CSRF-Token': decodeURIComponent(m) };
-  }
-  function esc(s) {
-    if (s == null) return '';
-    return String(s)
-      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   }
   function formatTime(iso) {
     if (!iso) return '';
@@ -420,7 +413,7 @@
       const recs = (data && data.recommendations) || [];
       if (recs.length === 0) {
         list.innerHTML = `<div class="orch-empty">
-          No <strong>${esc(currentStatus)}</strong> recommendations.
+          No <strong>${escHtml(currentStatus)}</strong> recommendations.
           ${currentStatus === 'pending'
             ? "Either the orchestrator subprocess isn't running, no module crossed a scoring threshold yet, or all pending recs were already actioned."
             : ''}
@@ -432,41 +425,41 @@
         btn.addEventListener('click', onAction);
       });
     } catch (e) {
-      list.innerHTML = `<div class="orch-empty" style="color:#ef4444;">
-        Fetch failed: ${esc(e.message || e)}
+      list.innerHTML = `<div class="orch-empty" style="color:var(--accent-danger);">
+        Fetch failed: ${escHtml(e.message || e)}
       </div>`;
     }
   }
 
   function renderCard(rec) {
-    const action = esc(rec.recommended);
+    const action = escHtml(rec.recommended);
     const conf = (rec.confidence != null) ? rec.confidence.toFixed(2) : '?';
     const metricsJson = rec.metrics ? JSON.stringify(rec.metrics, null, 2) : '';
     const canAct = rec.approved == null && !rec.superseded_at;
     const stateLine = rec.superseded_at
-      ? `<span style="color:#94a3b8;">superseded ${formatTime(rec.superseded_at)}</span>`
+      ? `<span style="color:var(--text-secondary);">superseded ${formatTime(rec.superseded_at)}</span>`
       : (rec.approved === true
-          ? `<span style="color:#10b981;">approved ${formatTime(rec.approved_at)} by ${esc(rec.approved_by || '?')}</span>`
+          ? `<span style="color:var(--accent-success);">approved ${formatTime(rec.approved_at)} by ${escHtml(rec.approved_by || '?')}</span>`
           : (rec.approved === false
-              ? `<span style="color:#f59e0b;">rejected ${formatTime(rec.approved_at)} by ${esc(rec.approved_by || '?')}</span>`
-              : `<span style="color:#3b82f6;">pending</span>`));
+              ? `<span style="color:var(--accent-warning);">rejected ${formatTime(rec.approved_at)} by ${escHtml(rec.approved_by || '?')}</span>`
+              : `<span style="color:var(--accent-primary);">pending</span>`));
     return `
-      <div class="rec-card" data-rec-id="${esc(rec.id)}">
+      <div class="rec-card" data-rec-id="${escHtml(rec.id)}">
         <div class="rec-header">
-          <span class="rec-module">${esc(rec.module)}</span>
+          <span class="rec-module">${escHtml(rec.module)}</span>
           <span class="rec-action ${action}">${action.replace('_', ' ')}</span>
           <span class="rec-conf">conf: ${conf}</span>
           <span class="rec-time">${formatTime(rec.created_at)}</span>
         </div>
-        <div class="rec-reason">${esc(rec.reason)}</div>
+        <div class="rec-reason">${escHtml(rec.reason)}</div>
         <div>${stateLine}</div>
-        ${metricsJson ? `<pre class="rec-metrics">${esc(metricsJson)}</pre>` : ''}
+        ${metricsJson ? `<pre class="rec-metrics">${escHtml(metricsJson)}</pre>` : ''}
         ${canAct ? `
           <div class="rec-actions">
-            <button class="approve" data-action="approve" data-rec-id="${esc(rec.id)}">
+            <button class="approve" data-action="approve" data-rec-id="${escHtml(rec.id)}">
               <i class="fas fa-check"></i> Approve
             </button>
-            <button class="reject"  data-action="reject"  data-rec-id="${esc(rec.id)}">
+            <button class="reject"  data-action="reject"  data-rec-id="${escHtml(rec.id)}">
               <i class="fas fa-times"></i> Reject
             </button>
           </div>
@@ -486,17 +479,17 @@
       });
       const body = await r.json().catch(() => ({}));
       if (!r.ok || body.success === false) {
-        alert(`${action} failed: ${body.error || r.statusText}`);
+        notify(`${action} failed: ${body.error || r.statusText}`);
         btn.disabled = false;
         btn.textContent = action === 'approve' ? 'Approve' : 'Reject';
         return;
       }
       if (body.applied) {
-        alert(`${action} OK. Applied: ${JSON.stringify(body.applied)}\n\n${body.note || ''}`);
+        notify(`${action} OK. Applied: ${JSON.stringify(body.applied)}\n\n${body.note || ''}`);
       }
       load();
     } catch (err) {
-      alert(`${action} failed: ${err.message || err}`);
+      notify(`${action} failed: ${err.message || err}`);
       btn.disabled = false;
     }
   }
@@ -537,19 +530,19 @@
         const comp = latest.components || {};
         const sharpe = comp.sharpe;
         const pnl = latest.total_pnl_usd;
-        return `<tr style="border-bottom:1px solid var(--border-color,#334155);">
-          <td style="padding:4px 8px;font-weight:600;">${esc(m)}</td>
-          <td style="padding:4px 8px;font-size:1rem;letter-spacing:0;">${esc(sparkline(scores))}</td>
+        return `<tr style="border-bottom:1px solid var(--border-color,var(--border-color));">
+          <td style="padding:4px 8px;font-weight:600;">${escHtml(m)}</td>
+          <td style="padding:4px 8px;font-size:1rem;letter-spacing:0;">${escHtml(sparkline(scores))}</td>
           <td style="padding:4px 8px;text-align:right;">${(latest.score != null) ? latest.score.toFixed(3) : '—'}</td>
           <td style="padding:4px 8px;text-align:right;">${(sharpe != null) ? sharpe.toFixed(3) : '—'}</td>
-          <td style="padding:4px 8px;text-align:right;">${(pnl != null) ? '$' + pnl.toFixed(2) : '—'}</td>
+          <td style="padding:4px 8px;text-align:right;">${(pnl != null) ? formatCurrency(pnl, 2) : '—'}</td>
           <td style="padding:4px 8px;text-align:right;">
-            <span class="rec-action ${esc(latest.recommended || 'hold')}">${esc((latest.recommended || '?').replace('_', ' '))}</span>
+            <span class="rec-action ${escHtml(latest.recommended || 'hold')}">${escHtml((latest.recommended || '?').replace('_', ' '))}</span>
           </td>
         </tr>`;
       }).join('');
     } catch (e) {
-      tbody.innerHTML = `<tr><td colspan="6" class="orch-empty" style="color:#ef4444;">Fetch failed: ${esc(e.message || e)}</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="6" class="orch-empty" style="color:var(--accent-danger);">Fetch failed: ${escHtml(e.message || e)}</td></tr>`;
     }
   }
 
@@ -578,10 +571,6 @@
 
   const PALETTE = ['#3b82f6','#10b981','#f59e0b','#ef4444','#8b5cf6','#ec4899','#14b8a6'];
 
-  function esc(s) {
-    if (s == null) return '';
-    return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
-  }
   function csrfHeaders() {
     const m = (document.cookie.match(/(?:^|;\s*)csrf_token=([^;]+)/) || [])[1] || '';
     return { 'Content-Type': 'application/json', 'X-CSRF-Token': decodeURIComponent(m) };
@@ -615,7 +604,7 @@
         seg.style.background = PALETTE[i % PALETTE.length];
         seg.textContent = r.pct_of_book >= 6
           ? `${r.module} ${r.pct_of_book.toFixed(0)}%` : '';
-        seg.title = `${r.module}: ${r.pct_of_book.toFixed(2)}% ($${r.usd_amount.toFixed(2)})`;
+        seg.title = `${r.module}: ${r.pct_of_book.toFixed(2)}% (${formatCurrency(r.usd_amount, 2)})`;
         bar.appendChild(seg);
       });
       if (reserve > 0) {
@@ -634,11 +623,11 @@
            <span style="display:inline-block;width:10px;height:10px;
                         background:${PALETTE[i % PALETTE.length]};
                         margin-right:4px;vertical-align:middle;"></span>
-           ${esc(r.module)} ${r.pct_of_book.toFixed(1)}%
+           ${escHtml(r.module)} ${r.pct_of_book.toFixed(1)}%
          </span>`
       ).join('') + (reserve > 0
         ? `<span><span style="display:inline-block;width:10px;height:10px;
-             background:#475569;margin-right:4px;vertical-align:middle;"></span>
+             background:var(--bg-hover);margin-right:4px;vertical-align:middle;"></span>
              reserve ${reserve.toFixed(1)}%</span>` : '');
     } catch (e) {
       document.getElementById('current-summary').textContent = 'Fetch failed: ' + e.message;
@@ -652,20 +641,20 @@
       const rows = data.allocations || [];
       const tbody = document.getElementById('pending-tbody');
       if (rows.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="5" style="color:var(--text-secondary,#94a3b8);text-align:center;padding:14px 0;">No pending proposals.</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="5" style="color:var(--text-secondary,var(--text-secondary));text-align:center;padding:14px 0;">No pending proposals.</td></tr>';
         return;
       }
       tbody.innerHTML = rows.map(r => `
-        <tr data-alloc-id="${esc(r.id)}">
-          <td>${esc(r.module)}</td>
+        <tr data-alloc-id="${escHtml(r.id)}">
+          <td>${escHtml(r.module)}</td>
           <td class="num">${r.pct_of_book.toFixed(2)}%</td>
-          <td class="num">$${r.usd_amount.toFixed(2)}</td>
-          <td>${esc(r.proposed_by)}</td>
+          <td class="num">${formatCurrency(r.usd_amount, 2)}</td>
+          <td>${escHtml(r.proposed_by)}</td>
           <td class="pending-actions">
-            <button data-action="approve" data-id="${esc(r.id)}">Approve</button>
+            <button data-action="approve" data-id="${escHtml(r.id)}">Approve</button>
             <input type="number" placeholder="% override" min="0" max="100" step="0.5"
-                   data-id="${esc(r.id)}" />
-            <button data-action="override" data-id="${esc(r.id)}">Apply</button>
+                   data-id="${escHtml(r.id)}" />
+            <button data-action="override" data-id="${escHtml(r.id)}">Apply</button>
           </td>
         </tr>`).join('');
       tbody.querySelectorAll('button[data-action]').forEach(b => {
@@ -673,7 +662,7 @@
       });
     } catch (e) {
       document.getElementById('pending-tbody').innerHTML =
-        `<tr><td colspan="5" style="color:#ef4444;">Fetch failed: ${esc(e.message)}</td></tr>`;
+        `<tr><td colspan="5" style="color:var(--accent-danger);">Fetch failed: ${escHtml(e.message)}</td></tr>`;
     }
   }
 
@@ -689,16 +678,16 @@
       }
       tbody.innerHTML = rows.map(r => `
         <tr>
-          <td>${fmtTime(r.created_at)}</td>
-          <td>${esc(r.module)}</td>
+          <td>${escHtml(fmtTime(r.created_at))}</td>
+          <td>${escHtml(r.module)}</td>
           <td class="num">${r.pct_of_book.toFixed(2)}%</td>
-          <td class="num">$${r.usd_amount.toFixed(2)}</td>
-          <td>${esc(r.proposed_by)} ${r.approved_by ? '→ ' + esc(r.approved_by) : ''}</td>
-          <td>${r.approved_at ? '<span style="color:#10b981;">approved</span>' : '<span style="color:#f59e0b;">pending</span>'}</td>
+          <td class="num">${formatCurrency(r.usd_amount, 2)}</td>
+          <td>${escHtml(r.proposed_by)} ${r.approved_by ? '→ ' + escHtml(r.approved_by) : ''}</td>
+          <td>${r.approved_at ? '<span style="color:var(--accent-success);">approved</span>' : '<span style="color:var(--accent-warning);">pending</span>'}</td>
         </tr>`).join('');
     } catch (e) {
       document.getElementById('history-tbody').innerHTML =
-        `<tr><td colspan="6" style="color:#ef4444;">Fetch failed: ${esc(e.message)}</td></tr>`;
+        `<tr><td colspan="6" style="color:var(--accent-danger);">Fetch failed: ${escHtml(e.message)}</td></tr>`;
     }
   }
 
@@ -714,7 +703,7 @@
         const input = btn.parentElement.querySelector('input[data-id="' + id + '"]');
         const v = parseFloat(input.value);
         if (isNaN(v) || v < 0 || v > 100) {
-          alert('Override % must be 0..100');
+          notify('Override % must be 0..100');
           return;
         }
         body = { override_pct: v };
@@ -724,12 +713,12 @@
       });
       const data = await r.json();
       if (!r.ok || data.success === false) {
-        alert('Action failed: ' + (data.error || r.statusText));
+        notify('Action failed: ' + (data.error || r.statusText));
         return;
       }
       await Promise.all([loadCurrent(), loadPending(), loadHistory()]);
     } catch (err) {
-      alert('Error: ' + (err.message || err));
+      notify('Error: ' + (err.message || err));
     } finally {
       btn.disabled = false; btn.textContent = oldText;
     }
@@ -746,12 +735,12 @@
       });
       const data = await r.json();
       if (!r.ok || data.success === false) {
-        alert('Recompute failed: ' + (data.error || r.statusText));
+        notify('Recompute failed: ' + (data.error || r.statusText));
         return;
       }
       await Promise.all([loadCurrent(), loadPending(), loadHistory()]);
     } catch (e) {
-      alert('Error: ' + (e.message || e));
+      notify('Error: ' + (e.message || e));
     } finally {
       btn.disabled = false; btn.innerHTML = oldText;
     }

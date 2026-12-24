@@ -3,119 +3,8 @@
 {% block title %}Copy Trading - Trade History{% endblock %}
 
 {% block extra_head %}
-<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 <style>
-    .page-container {
-        padding: 20px;
-        max-width: 1600px;
-        margin: 0 auto;
-    }
-
-    .page-header {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        margin-bottom: 24px;
-        flex-wrap: wrap;
-        gap: 16px;
-    }
-
-    .page-title {
-        font-size: 1.75rem;
-        font-weight: 700;
-        color: var(--text-primary);
-        display: flex;
-        align-items: center;
-        gap: 12px;
-    }
-
-    .page-title i { color: #8b5cf6; }
-
-    .page-subtitle {
-        color: var(--text-secondary);
-        font-size: 0.9rem;
-        margin-top: 4px;
-    }
-
-    .header-actions {
-        display: flex;
-        gap: 10px;
-        flex-wrap: wrap;
-    }
-
-    .btn {
-        display: inline-flex;
-        align-items: center;
-        gap: 6px;
-        padding: 10px 18px;
-        border-radius: 8px;
-        font-size: 0.875rem;
-        font-weight: 500;
-        cursor: pointer;
-        border: none;
-        transition: all 0.2s;
-        text-decoration: none;
-    }
-
-    .btn-primary { background: linear-gradient(135deg, #8b5cf6, #6366f1); color: white; }
-    .btn-secondary { background: var(--metric-bg); color: var(--text-primary); border: 1px solid var(--border-color); }
-    .btn:hover { transform: translateY(-2px); box-shadow: 0 4px 12px rgba(0,0,0,0.15); }
-
-    /* Stats Row */
-    .stats-row {
-        display: grid;
-        grid-template-columns: repeat(6, 1fr);
-        gap: 14px;
-        margin-bottom: 20px;
-    }
-
-    @media (max-width: 1200px) { .stats-row { grid-template-columns: repeat(3, 1fr); } }
-    @media (max-width: 768px) { .stats-row { grid-template-columns: repeat(2, 1fr); } }
-
-    .stat-card {
-        background: var(--card-bg);
-        border: 1px solid var(--border-color);
-        border-radius: 10px;
-        padding: 14px;
-        text-align: center;
-    }
-
-    .stat-label {
-        font-size: 0.65rem;
-        color: var(--text-secondary);
-        text-transform: uppercase;
-        margin-bottom: 4px;
-    }
-
-    .stat-value {
-        font-size: 1.25rem;
-        font-weight: 700;
-        color: var(--text-primary);
-    }
-
-    .stat-value.positive { color: #10b981; }
-    .stat-value.negative { color: #ef4444; }
-
     /* Filters */
-    .filters-section {
-        background: var(--card-bg);
-        border: 1px solid var(--border-color);
-        border-radius: 12px;
-        padding: 16px;
-        margin-bottom: 20px;
-    }
-
-    .filters-row {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 12px;
-        align-items: flex-end;
-    }
-
-    .filter-group {
-        flex: 1;
-        min-width: 120px;
-    }
 
     .filter-group label {
         display: block;
@@ -139,7 +28,7 @@
     /* Mini Charts */
     .chart-row {
         display: grid;
-        grid-template-columns: repeat(2, 1fr);
+        grid-template-columns: repeat(2, minmax(0, 1fr));
         gap: 16px;
         margin-bottom: 20px;
     }
@@ -163,7 +52,7 @@
         gap: 6px;
     }
 
-    .mini-chart-title i { color: #8b5cf6; font-size: 0.8rem; }
+    .mini-chart-title i { color: var(--accent-primary); font-size: 0.8rem; }
 
     .mini-chart-container {
         height: 150px;
@@ -171,76 +60,15 @@
     }
 
     /* Table Section */
-    .section-card {
-        background: var(--card-bg);
-        border: 1px solid var(--border-color);
-        border-radius: 12px;
-        padding: 20px;
-    }
-
-    .section-header {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        margin-bottom: 16px;
-    }
-
-    .section-title {
-        font-size: 1rem;
-        font-weight: 600;
-        color: var(--text-primary);
-        display: flex;
-        align-items: center;
-        gap: 8px;
-    }
-
-    .section-title i { color: #8b5cf6; }
 
     .trade-count {
-        background: rgba(139, 92, 246, 0.15);
-        color: #8b5cf6;
+        background: rgba(91, 155, 255, 0.15);
+        color: var(--accent-primary);
         padding: 4px 10px;
         border-radius: 12px;
         font-size: 0.75rem;
         font-weight: 600;
     }
-
-    .table-wrapper {
-        overflow-x: auto;
-        max-height: 500px;
-        overflow-y: auto;
-    }
-
-    .trades-table {
-        width: 100%;
-        border-collapse: collapse;
-        min-width: 1000px;
-    }
-
-    .trades-table th {
-        background: var(--metric-bg);
-        padding: 10px 8px;
-        text-align: left;
-        font-size: 0.7rem;
-        font-weight: 600;
-        color: var(--text-secondary);
-        text-transform: uppercase;
-        white-space: nowrap;
-        position: sticky;
-        top: 0;
-        cursor: pointer;
-    }
-
-    .trades-table th:hover { background: var(--border-color); }
-
-    .trades-table td {
-        padding: 12px 8px;
-        border-bottom: 1px solid var(--border-color);
-        font-size: 0.85rem;
-        white-space: nowrap;
-    }
-
-    .trades-table tr:hover { background: var(--metric-bg); }
 
     .token-cell {
         display: flex;
@@ -252,7 +80,7 @@
         width: 28px;
         height: 28px;
         border-radius: 6px;
-        background: linear-gradient(135deg, #8b5cf6, #6366f1);
+        background: var(--solid-primary);
         display: flex;
         align-items: center;
         justify-content: center;
@@ -274,30 +102,19 @@
         color: var(--text-secondary);
     }
 
-    .badge {
-        display: inline-block;
-        padding: 3px 8px;
-        border-radius: 4px;
-        font-size: 0.65rem;
-        font-weight: 600;
-        text-transform: uppercase;
-    }
-
-    .badge-chain { background: rgba(139, 92, 246, 0.15); color: #8b5cf6; }
-    .badge-solana { background: rgba(139, 92, 246, 0.15); color: #8b5cf6; }
-    .badge-ethereum { background: rgba(59, 130, 246, 0.15); color: #3b82f6; }
-    .badge-bsc { background: rgba(245, 158, 11, 0.15); color: #f59e0b; }
-    .badge-buy { background: rgba(16, 185, 129, 0.15); color: #10b981; }
-    .badge-sell { background: rgba(239, 68, 68, 0.15); color: #ef4444; }
-    .badge-open { background: rgba(59, 130, 246, 0.15); color: #3b82f6; }
-    .badge-closed { background: rgba(107, 114, 128, 0.15); color: #9ca3af; }
-    .badge-dry { background: rgba(139, 92, 246, 0.15); color: #8b5cf6; }
-    .badge-live { background: rgba(16, 185, 129, 0.15); color: #10b981; }
+    .badge-chain { background: rgba(91, 155, 255, 0.15); color: var(--accent-primary); }
+    .badge-solana { background: rgba(91, 155, 255, 0.15); color: var(--accent-primary); }
+    .badge-ethereum { background: rgba(59, 130, 246, 0.15); color: var(--accent-primary); }
+    .badge-bsc { background: rgba(245, 158, 11, 0.15); color: var(--accent-warning); }
+    .badge-buy { background: rgba(16, 185, 129, 0.15); color: var(--accent-success); }
+    .badge-sell { background: rgba(239, 68, 68, 0.15); color: var(--accent-danger); }
+    .badge-open { background: rgba(59, 130, 246, 0.15); color: var(--accent-primary); }
+    .badge-closed { background: rgba(107, 114, 128, 0.15); color: var(--text-secondary); }
 
     .wallet-link {
         font-family: monospace;
         font-size: 0.8rem;
-        color: #8b5cf6;
+        color: var(--accent-primary);
         text-decoration: none;
     }
 
@@ -316,28 +133,6 @@
         margin-left: 4px;
         vertical-align: middle;
     }
-    .icon-btn {
-        background: transparent;
-        border: 1px solid var(--border-color);
-        border-radius: 4px;
-        padding: 1px 4px;
-        font-size: 0.7rem;
-        line-height: 1;
-        cursor: pointer;
-        color: var(--text-secondary);
-        text-decoration: none;
-        display: inline-flex;
-        align-items: center;
-    }
-    .icon-btn:hover {
-        color: #8b5cf6;
-        border-color: #8b5cf6;
-        background: rgba(139,92,246,0.08);
-    }
-    .icon-btn.copied {
-        color: #10b981;
-        border-color: #10b981;
-    }
     .token-meta-row {
         font-size: 0.65rem;
         color: var(--text-secondary);
@@ -349,32 +144,8 @@
     .token-meta-row .meta-label { opacity: 0.7; }
     .token-meta-row .meta-val { color: var(--text-primary); font-weight: 500; }
 
-    .pnl-cell.positive { color: #10b981; }
-    .pnl-cell.negative { color: #ef4444; }
-
-    .empty-state {
-        text-align: center;
-        padding: 60px 20px;
-        color: var(--text-secondary);
-    }
-
-    .empty-state i {
-        font-size: 3rem;
-        margin-bottom: 16px;
-        opacity: 0.4;
-    }
-
-    .empty-state h3 {
-        color: var(--text-primary);
-        margin-bottom: 8px;
-    }
-
-    .pagination {
-        display: flex;
-        justify-content: center;
-        gap: 6px;
-        margin-top: 16px;
-    }
+    .pnl-cell.positive { color: var(--accent-success); }
+    .pnl-cell.negative { color: var(--accent-danger); }
 
     .pagination button {
         padding: 6px 12px;
@@ -387,27 +158,18 @@
     }
 
     .pagination button:hover { background: var(--metric-bg); }
-    .pagination button.active { background: #8b5cf6; color: white; border-color: #8b5cf6; }
+    .pagination button.active { background: var(--solid-primary); color: white; border-color: var(--accent-primary); }
     .pagination button:disabled { opacity: 0.5; cursor: not-allowed; }
 
-    .positive { color: #10b981; }
-    .negative { color: #ef4444; }
-
     [data-theme="dark"] {
-        --card-bg: #1f2937;
-        --border-color: #374151;
-        --text-primary: #f9fafb;
-        --text-secondary: #9ca3af;
-        --metric-bg: #111827;
+        --card-bg: var(--bg-secondary);
+        --border-color: var(--border-color);
+        --text-primary: var(--text-primary);
+        --text-secondary: var(--text-secondary);
+        --metric-bg: var(--bg-primary);
     }
 
-    [data-theme="light"] {
-        --card-bg: #ffffff;
-        --border-color: #e5e7eb;
-        --text-primary: #111827;
-        --text-secondary: #6b7280;
-        --metric-bg: #f3f4f6;
-    }
+
 </style>
 {% endblock %}
 
@@ -461,7 +223,7 @@
     </div>
 
     <!-- Filters -->
-    <div id="tradesOverflowWarn" style="padding:8px 12px;font-size:0.85rem;color:#f59e0b;"></div>
+    <div id="tradesOverflowWarn" style="padding:8px 12px;font-size:0.85rem;color:var(--accent-warning);"></div>
     <div class="filters-section">
         <div class="filters-row">
             <div class="filter-group">
@@ -558,10 +320,10 @@ async function loadTrades() {
         const data = await response.json();
 
         if (data.success && data.trades) {
-            allTrades = data.trades;
+            allTrades = oneBook(data.trades, loadTrades);
             const warn = document.getElementById('tradesOverflowWarn');
             if (warn) {
-                warn.textContent = (allTrades.length >= TRADES_LIMIT)
+                warn.textContent = (data.trades.length >= TRADES_LIMIT)
                     ? `⚠ Showing the most recent ${TRADES_LIMIT} trades (cap). Older trades exist but are truncated from this view.`
                     : '';
             }
@@ -583,7 +345,7 @@ function populateWalletFilter(trades) {
     select.innerHTML = '<option value="">All Wallets</option>';
     wallets.forEach(w => {
         const short = w.length > 14 ? w.substring(0, 8) + '...' + w.slice(-6) : w;
-        select.innerHTML += `<option value="${w}">${short}</option>`;
+        select.innerHTML += `<option value="${escHtml(w)}">${escHtml(short)}</option>`;
     });
 }
 
@@ -648,11 +410,11 @@ function updateStats(trades) {
     document.getElementById('stat-winrate').textContent = winRate.toFixed(1) + '%';
 
     const pnlEl = document.getElementById('stat-pnl');
-    pnlEl.textContent = (totalPnl >= 0 ? '+' : '') + '$' + Math.abs(totalPnl).toFixed(2);
+    pnlEl.textContent = fmtUsd(totalPnl, 2, true);
     pnlEl.className = 'stat-value ' + (totalPnl >= 0 ? 'positive' : 'negative');
 
     const avgEl = document.getElementById('stat-avg');
-    avgEl.textContent = (avgTrade >= 0 ? '+' : '') + '$' + Math.abs(avgTrade).toFixed(2);
+    avgEl.textContent = fmtUsd(avgTrade, 2, true);
     avgEl.className = 'stat-value ' + (avgTrade >= 0 ? 'positive' : 'negative');
 }
 
@@ -700,7 +462,7 @@ function updateCharts(trades) {
             plugins: { legend: { display: false } },
             scales: {
                 x: { display: false },
-                y: { grid: { color: 'rgba(148,163,184,0.1)' }, ticks: { color: '#94a3b8', callback: v => '$' + v } }
+                y: { grid: { color: 'rgba(148,163,184,0.1)' }, ticks: { color: '#94a3b8', callback: v => formatCurrency(v, Math.abs(v) < 10 ? 2 : 0) } }
             }
         }
     });
@@ -714,7 +476,7 @@ function updateCharts(trades) {
             labels: dates,
             datasets: [{
                 data: counts,
-                backgroundColor: '#8b5cf6',
+                backgroundColor: '#5b9bff',
                 borderRadius: 3
             }]
         },
@@ -779,9 +541,9 @@ function renderTrades() {
         const pnlPending = !!t.pnl_pending;
         const isLegacyRow = !!t.is_legacy_row;
         let pnlSuffix = '';
-        let pnlDisplay = (pnl >= 0 ? '+' : '') + '$' + Math.abs(pnl).toFixed(2);
+        let pnlDisplay = fmtUsd(pnl, 2, true);
         if (pnlPending) {
-            pnlDisplay = '<span style="color:#f59e0b;">PnL pending</span>';
+            pnlDisplay = '<span style="color:var(--accent-warning);">PnL pending</span>';
             pnlSuffix = isLegacyRow
                 ? ' <small style="opacity:0.7">(legacy row, run backfill)</small>'
                 : ' <small style="opacity:0.7">(live price unavailable)</small>';
@@ -805,11 +567,11 @@ function renderTrades() {
         const tokenActions = mint
             ? `<span class="token-actions">
                 <button class="icon-btn" title="Copy token address"
-                  onclick="copyTokenAddress(event, '${mint}')">&#128203;</button>
+                  onclick="copyTokenAddress(event, '${escJs(mint)}')">&#128203;</button>
                 <a class="icon-btn" title="Open on Birdeye" target="_blank"
-                   href="https://birdeye.so/token/${mint}?chain=${birdeyeChain}">&#128279;</a>
+                   href="https://birdeye.so/token/${escHtml(mint)}?chain=${birdeyeChain}">&#128279;</a>
                 <a class="icon-btn" title="Open on Solscan/Etherscan" target="_blank"
-                   href="https://${scanHost}/${mint}">&#128269;</a>
+                   href="https://${scanHost}/${escHtml(mint)}">&#128269;</a>
                </span>`
             : '';
 
@@ -818,34 +580,34 @@ function renderTrades() {
                 <td>${t.timestamp ? formatDate(t.timestamp) : '-'}</td>
                 <td>
                     <div class="token-cell">
-                        <div class="token-icon-small">${initials}</div>
+                        <div class="token-icon-small">${escHtml(initials)}</div>
                         <div class="token-info-cell">
-                            <h5>${symbol}${tokenActions}</h5>
-                            <div class="token-address-small">${mint ? mint.substring(0, 12) + '...' : '-'}</div>
+                            <h5>${escHtml(symbol)}${tokenActions}</h5>
+                            <div class="token-address-small">${mint ? escHtml(mint.substring(0, 12) + '...') : '-'}</div>
                             <div class="token-meta-row">
                                 <span><span class="meta-label">Held:</span>
                                   <span class="meta-val">${tokensHeld ? Number(tokensHeld).toLocaleString(undefined, {maximumFractionDigits: 4}) : '-'}</span></span>
                                 <span><span class="meta-label">Entry:</span>
-                                  <span class="meta-val">${entryPx > 0 ? '$' + entryPx.toFixed(entryPx < 0.01 ? 8 : 6) : '-'}</span></span>
+                                  <span class="meta-val">${entryPx > 0 ? formatCurrency(entryPx, entryPx < 0.01 ? 8 : 6) : '-'}</span></span>
                                 <span><span class="meta-label">Now:</span>
-                                  <span class="meta-val">${curPx > 0 ? '$' + curPx.toFixed(curPx < 0.01 ? 8 : 6) : '-'}</span></span>
+                                  <span class="meta-val">${curPx > 0 ? formatCurrency(curPx, curPx < 0.01 ? 8 : 6) : '-'}</span></span>
                             </div>
                         </div>
                     </div>
                 </td>
-                <td><span class="badge badge-${chain}">${chain.toUpperCase()}</span></td>
+                <td><span class="badge badge-${escHtml(chain)}">${escHtml(chain.toUpperCase())}</span></td>
                 <td>
-                    <a href="https://solscan.io/account/${t.source_wallet}" target="_blank" class="wallet-link">
-                        ${t.source_wallet ? t.source_wallet.substring(0, 8) + '...' : '-'}
+                    <a href="https://solscan.io/account/${escHtml(t.source_wallet)}" target="_blank" class="wallet-link">
+                        ${t.source_wallet ? escHtml(t.source_wallet.substring(0, 8) + '...') : '-'}
                     </a>
                 </td>
-                <td><span class="badge badge-${side}">${side.toUpperCase()}</span></td>
-                <td>$${(t.entry_usd || t.usd_value || 0).toFixed(2)}</td>
+                <td><span class="badge badge-${escHtml(side)}">${escHtml(side.toUpperCase())}</span></td>
+                <td>${formatCurrency(t.entry_usd || t.usd_value || 0, 2)}</td>
                 <td class="pnl-cell ${pnlClass}">
                     ${pnlDisplay}${pnlSuffix}
                     ${(!pnlPending && t.profit_pct) ? '<br><small>(' + (t.profit_pct >= 0 ? '+' : '') + t.profit_pct.toFixed(1) + '%)</small>' : ''}
                 </td>
-                <td><span class="badge badge-${status}">${status.toUpperCase()}</span></td>
+                <td><span class="badge badge-${escHtml(status)}">${escHtml(status.toUpperCase())}</span></td>
                 <td><span class="badge ${t.dry_run ? 'badge-dry' : 'badge-live'}">${t.dry_run ? 'DRY RUN' : 'LIVE'}</span></td>
             </tr>
         `;
@@ -908,7 +670,7 @@ function formatDate(iso) {
 }
 
 function exportCSV() {
-    if (filteredTrades.length === 0) { alert('No trades to export'); return; }
+    if (filteredTrades.length === 0) { notify('No trades to export'); return; }
 
     const headers = ['Timestamp', 'Token', 'Chain', 'Source Wallet', 'Side', 'Value USD', 'P&L', 'P&L %', 'Status', 'Mode'];
     const rows = filteredTrades.map(t => [
@@ -941,40 +703,6 @@ function exportCSV() {
 // fallback so it works in non-secure contexts (file://, http://localhost
 // over a tunnel, etc.). Flips the button to a check mark for 1.5s on
 // success so the operator gets visual feedback.
-function copyTokenAddress(ev, addr) {
-    ev.preventDefault();
-    ev.stopPropagation();
-    const btn = ev.currentTarget;
-    const finish = (ok) => {
-        if (!ok) return;
-        const original = btn.innerHTML;
-        btn.innerHTML = '&#10003;';
-        btn.classList.add('copied');
-        setTimeout(() => {
-            btn.innerHTML = original;
-            btn.classList.remove('copied');
-        }, 1500);
-    };
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(addr).then(() => finish(true)).catch(() => {
-            // fallback below
-            const ta = document.createElement('textarea');
-            ta.value = addr;
-            document.body.appendChild(ta);
-            ta.select();
-            try { document.execCommand('copy'); finish(true); } catch (e) { /* noop */ }
-            document.body.removeChild(ta);
-        });
-    } else {
-        const ta = document.createElement('textarea');
-        ta.value = addr;
-        document.body.appendChild(ta);
-        ta.select();
-        try { document.execCommand('copy'); finish(true); } catch (e) { /* noop */ }
-        document.body.removeChild(ta);
-    }
-}
-
 // Load on page load
 loadTrades();
 

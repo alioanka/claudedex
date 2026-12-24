@@ -4,67 +4,9 @@
 
 {% block extra_head %}
 <style>
-    .page-container {
-        padding: 20px;
-    }
-
-    .page-header {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        margin-bottom: 20px;
-        flex-wrap: wrap;
-        gap: 16px;
-    }
-
-    .page-title {
-        font-size: 2rem;
-        font-weight: 700;
-        color: var(--text-primary);
-        margin-bottom: 8px;
-    }
-
-    .page-subtitle {
-        color: var(--text-secondary);
-        font-size: 1rem;
-    }
-
-    .header-actions {
-        display: flex;
-        gap: 10px;
-        flex-wrap: wrap;
-    }
-
     /* Filter Section */
-    .filters-section {
-        background: var(--card-bg);
-        border: 1px solid var(--border-color);
-        border-radius: 12px;
-        padding: 16px 20px;
-        margin-bottom: 20px;
-    }
 
-    .filters-row {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 16px;
-        align-items: flex-end;
-    }
-
-    .filter-group {
-        display: flex;
-        flex-direction: column;
-        gap: 6px;
-    }
-
-    .filter-label {
-        font-size: 0.75rem;
-        color: var(--text-secondary);
-        font-weight: 600;
-        text-transform: uppercase;
-    }
-
-    .filter-select, .filter-input {
+    .filter-input {
         background: var(--metric-bg);
         border: 1px solid var(--border-color);
         border-radius: 6px;
@@ -82,24 +24,12 @@
         padding-right: 30px;
     }
 
-    .filter-select option {
-        background: #1f2937;
-        color: #f9fafb;
-        padding: 8px;
-    }
-
-    .filter-select:focus, .filter-input:focus {
+    .filter-input:focus {
         outline: none;
-        border-color: #8b5cf6;
+        border-color: var(--accent-primary);
     }
 
     /* Light mode option styling */
-    @media (prefers-color-scheme: light) {
-        .filter-select option {
-            background: #ffffff;
-            color: #111827;
-        }
-    }
 
     .filter-btn {
         padding: 8px 16px;
@@ -112,21 +42,21 @@
     }
 
     .filter-btn-primary {
-        background: #8b5cf6;
+        background: var(--solid-primary);
         color: white;
     }
 
     .filter-btn-primary:hover {
-        background: #7c3aed;
+        background: var(--solid-primary);
     }
 
     .filter-btn-secondary {
-        background: #6b7280;
+        background: var(--bg-hover);
         color: white;
     }
 
     .filter-btn-secondary:hover {
-        background: #4b5563;
+        background: var(--bg-hover);
     }
 
     .active-filters {
@@ -142,8 +72,8 @@
         display: inline-flex;
         align-items: center;
         gap: 6px;
-        background: rgba(139, 92, 246, 0.1);
-        color: #8b5cf6;
+        background: rgba(91, 155, 255, 0.1);
+        color: var(--accent-primary);
         padding: 4px 10px;
         border-radius: 16px;
         font-size: 0.75rem;
@@ -159,87 +89,6 @@
         opacity: 1;
     }
 
-    .section-card {
-        background: var(--card-bg);
-        border: 1px solid var(--border-color);
-        border-radius: 12px;
-        padding: 24px;
-        margin-bottom: 24px;
-    }
-
-    .section-title {
-        font-size: 1.25rem;
-        font-weight: 600;
-        color: var(--text-primary);
-        margin-bottom: 20px;
-        display: flex;
-        align-items: center;
-        gap: 10px;
-    }
-
-    .empty-state {
-        text-align: center;
-        padding: 40px;
-        color: var(--text-secondary);
-    }
-
-    .stats-grid {
-        display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
-        gap: 16px;
-        margin-bottom: 24px;
-    }
-
-    .stat-card {
-        background: var(--card-bg);
-        border: 1px solid var(--border-color);
-        border-radius: 12px;
-        padding: 16px;
-    }
-
-    .stat-label {
-        color: var(--text-secondary);
-        font-size: 0.875rem;
-        margin-bottom: 4px;
-    }
-
-    .stat-value {
-        font-size: 1.5rem;
-        font-weight: bold;
-    }
-
-    .positive { color: #10b981; }
-    .negative { color: #ef4444; }
-
-    .table-responsive {
-        width: 100%;
-        overflow-x: auto;
-        -webkit-overflow-scrolling: touch;
-    }
-
-    .trades-table {
-        width: 100%;
-        border-collapse: collapse;
-        min-width: 1100px;
-    }
-
-    .trades-table th {
-        background: var(--metric-bg);
-        padding: 12px 10px;
-        text-align: left;
-        font-weight: 600;
-        color: var(--text-secondary);
-        font-size: 0.75rem;
-        text-transform: uppercase;
-        white-space: nowrap;
-        cursor: pointer;
-        user-select: none;
-    }
-
-    .trades-table th:hover {
-        background: var(--border-color);
-    }
-
     .trades-table th .sort-icon {
         margin-left: 4px;
         opacity: 0.5;
@@ -250,90 +99,18 @@
         opacity: 1;
     }
 
-    .trades-table td {
-        padding: 12px 10px;
-        border-bottom: 1px solid var(--border-color);
-        white-space: nowrap;
-    }
-
-    .trades-table tr:hover {
-        background: var(--metric-bg);
-    }
-
-    .badge {
-        display: inline-block;
-        padding: 4px 8px;
-        border-radius: 4px;
-        font-size: 0.75rem;
-        font-weight: 600;
-    }
-
-    .badge-long { background: #d1fae5; color: #065f46; }
-    .badge-short { background: #fee2e2; color: #991b1b; }
-
     .exit-reason {
         font-size: 0.75rem;
         padding: 2px 6px;
         border-radius: 4px;
         background: var(--metric-bg);
     }
-    .exit-reason.tp_hit { background: #d1fae5; color: #065f46; }
-    .exit-reason.sl_hit { background: #fee2e2; color: #991b1b; }
-    .exit-reason.tsl_hit { background: #ede9fe; color: #5b21b6; }
-    .exit-reason.manual { background: #fef3c7; color: #92400e; }
-
-    .btn {
-        display: inline-flex;
-        align-items: center;
-        gap: 6px;
-        padding: 8px 16px;
-        border-radius: 6px;
-        font-size: 0.875rem;
-        font-weight: 500;
-        cursor: pointer;
-        border: none;
-        transition: all 0.2s;
-    }
-
-    .btn-primary { background: #8b5cf6; color: white; }
-    .btn-primary:hover { background: #7c3aed; }
-    .btn-secondary { background: #6b7280; color: white; }
-    .btn-secondary:hover { background: #4b5563; }
+    .exit-reason.tp_hit { background: var(--soft-success); color: var(--accent-success); }
+    .exit-reason.sl_hit { background: var(--soft-danger); color: var(--accent-danger); }
+    .exit-reason.tsl_hit { background: var(--soft-primary); color: var(--accent-primary); }
+    .exit-reason.manual { background: var(--soft-warning); color: var(--accent-warning); }
 
     /* Pagination */
-    .pagination {
-        display: flex;
-        justify-content: center;
-        align-items: center;
-        gap: 8px;
-        margin-top: 20px;
-        flex-wrap: wrap;
-    }
-
-    .pagination-btn {
-        padding: 8px 12px;
-        border-radius: 6px;
-        border: 1px solid var(--border-color);
-        background: var(--card-bg);
-        color: var(--text-primary);
-        cursor: pointer;
-        font-size: 0.875rem;
-    }
-
-    .pagination-btn:hover {
-        background: var(--metric-bg);
-    }
-
-    .pagination-btn.active {
-        background: #8b5cf6;
-        color: white;
-        border-color: #8b5cf6;
-    }
-
-    .pagination-btn:disabled {
-        opacity: 0.5;
-        cursor: not-allowed;
-    }
 
     .pagination-info {
         color: var(--text-secondary);
@@ -341,37 +118,31 @@
     }
 
     [data-theme="dark"] {
-        --card-bg: #1f2937;
-        --border-color: #374151;
-        --text-primary: #f9fafb;
-        --text-secondary: #d1d5db;
-        --metric-bg: #111827;
+        --card-bg: var(--bg-secondary);
+        --border-color: var(--border-color);
+        --text-primary: var(--text-primary);
+        --text-secondary: var(--text-secondary);
+        --metric-bg: var(--bg-primary);
     }
 
     [data-theme="dark"] .filter-select,
     [data-theme="dark"] .filter-input {
-        background-color: #111827;
-        color: #f9fafb;
-        border-color: #374151;
+        background-color: var(--bg-primary);
+        color: var(--text-primary);
+        border-color: var(--border-color);
     }
 
     [data-theme="dark"] .filter-select option {
-        background-color: #1f2937;
-        color: #f9fafb;
+        background-color: var(--bg-secondary);
+        color: var(--text-primary);
     }
 
-    [data-theme="dark"] .badge-long { background: #065f46; color: #d1fae5; }
-    [data-theme="dark"] .badge-short { background: #991b1b; color: #fee2e2; }
-    [data-theme="dark"] .exit-reason.tp_hit { background: #065f46; color: #d1fae5; }
-    [data-theme="dark"] .exit-reason.sl_hit { background: #991b1b; color: #fee2e2; }
-    [data-theme="dark"] .exit-reason.tsl_hit { background: #5b21b6; color: #ede9fe; }
-    [data-theme="dark"] .exit-reason.manual { background: #92400e; color: #fef3c7; }
-
-    /* Force dark colors on select options (browser-specific) */
-    .filter-select option {
-        background-color: #1f2937 !important;
-        color: #f9fafb !important;
-    }
+    [data-theme="dark"] .badge-long { background: var(--soft-success); color: var(--accent-success); }
+    [data-theme="dark"] .badge-short { background: var(--soft-danger); color: var(--accent-danger); }
+    [data-theme="dark"] .exit-reason.tp_hit { background: var(--soft-success); color: var(--accent-success); }
+    [data-theme="dark"] .exit-reason.sl_hit { background: var(--soft-danger); color: var(--accent-danger); }
+    [data-theme="dark"] .exit-reason.tsl_hit { background: var(--soft-primary); color: var(--accent-primary); }
+    [data-theme="dark"] .exit-reason.manual { background: var(--soft-warning); color: var(--accent-warning); }
 </style>
 {% endblock %}
 
@@ -391,9 +162,6 @@
             </button>
             <button class="btn btn-primary" onclick="exportCSV()">
                 <i class="fas fa-file-csv"></i> Export CSV
-            </button>
-            <button class="btn btn-primary" onclick="exportXLSX()">
-                <i class="fas fa-file-excel"></i> Export Excel
             </button>
         </div>
     </div>
@@ -549,13 +317,12 @@ const pageSize = 50;
 
 async function loadTrades() {
     try {
-        // Fetch trades from the futures module API
         const response = await fetch('/api/sniper/trades?limit=2000');
         if (!response.ok) throw new Error('Failed to fetch trades');
         const data = await response.json();
 
         if (data.success && data.trades) {
-            allTrades = data.trades;
+            allTrades = oneBook(data.trades, loadTrades);
             extractFilterOptions();
             applyFilters();
         } else {
@@ -565,23 +332,9 @@ async function loadTrades() {
         }
     } catch (error) {
         console.error('Error loading trades:', error);
-        // Try fallback to simulator data
-        try {
-            const fallbackResponse = await fetch('/api/simulator/data');
-            if (fallbackResponse.ok) {
-                const fallbackData = await fallbackResponse.json();
-                if (fallbackData.futures && fallbackData.futures.trades) {
-                    allTrades = fallbackData.futures.trades;
-                    extractFilterOptions();
-                    applyFilters();
-                }
-            }
-        } catch (e) {
-            console.error('Fallback also failed:', e);
-            allTrades = [];
-            extractFilterOptions();
-            applyFilters();
-        }
+        allTrades = [];
+        applyFilters();
+        showToast('error', 'Trades could not be loaded: ' + error.message);
     }
 }
 
@@ -699,7 +452,7 @@ function applyFilters() {
         if (exitReason !== 'all' && tradeExitReason !== exitReason) return false;
 
         // Result filter
-        const pnl = trade.pnl || trade.net_pnl || 0;
+        const pnl = trade.net_pnl ?? trade.pnl ?? 0;
         if (result === 'profit' && pnl <= 0) return false;
         if (result === 'loss' && pnl > 0) return false;
 
@@ -753,8 +506,8 @@ function updateActiveFilters() {
     container.style.display = 'flex';
     container.innerHTML = tags.map(tag => `
         <span class="filter-tag">
-            ${tag.label}
-            <span class="filter-tag-remove" onclick="clearFilter('${tag.key}')">&times;</span>
+            ${escHtml(tag.label)}
+            <span class="filter-tag-remove" onclick="clearFilter('${escJs(tag.key)}')">&times;</span>
         </span>
     `).join('');
 }
@@ -850,8 +603,8 @@ function sortFilteredTrades() {
                 bVal = b.leverage || 1;
                 break;
             case 'pnl':
-                aVal = a.pnl || a.net_pnl || 0;
-                bVal = b.pnl || b.net_pnl || 0;
+                aVal = a.net_pnl ?? a.pnl ?? 0;
+                bVal = b.net_pnl ?? b.pnl ?? 0;
                 break;
             case 'pnl_pct':
                 aVal = a.pnl_pct || 0;
@@ -879,10 +632,10 @@ function sortFilteredTrades() {
 
 function updateStats(trades) {
     const total = trades.length;
-    const wins = trades.filter(t => (t.pnl || t.net_pnl || 0) > 0).length;
-    const losses = trades.filter(t => (t.pnl || t.net_pnl || 0) <= 0).length;
+    const wins = trades.filter(t => (t.net_pnl ?? t.pnl ?? 0) > 0).length;
+    const losses = trades.filter(t => (t.net_pnl ?? t.pnl ?? 0) <= 0).length;
     const winRate = total > 0 ? ((wins / total) * 100).toFixed(1) : 0;
-    const totalPnl = trades.reduce((sum, t) => sum + (t.pnl || t.net_pnl || 0), 0);
+    const totalPnl = trades.reduce((sum, t) => sum + (t.net_pnl ?? t.pnl ?? 0), 0);
     const avgPnl = total > 0 ? totalPnl / total : 0;
     const totalFees = trades.reduce((sum, t) => sum + (t.fees || 0), 0);
 
@@ -892,14 +645,14 @@ function updateStats(trades) {
     document.getElementById('stat-winrate').textContent = winRate + '%';
 
     const pnlEl = document.getElementById('stat-pnl');
-    pnlEl.textContent = `$${totalPnl.toFixed(2)}`;
+    pnlEl.textContent = formatCurrency(totalPnl, 2);
     pnlEl.className = 'stat-value ' + (totalPnl >= 0 ? 'positive' : 'negative');
 
     const avgPnlEl = document.getElementById('stat-avg-pnl');
-    avgPnlEl.textContent = `$${avgPnl.toFixed(2)}`;
+    avgPnlEl.textContent = formatCurrency(avgPnl, 2);
     avgPnlEl.className = 'stat-value ' + (avgPnl >= 0 ? 'positive' : 'negative');
 
-    document.getElementById('stat-fees').textContent = `$${totalFees.toFixed(2)}`;
+    document.getElementById('stat-fees').textContent = formatCurrency(totalFees, 2);
 }
 
 function updateDisplay() {
@@ -930,7 +683,7 @@ function updateDisplay() {
     table.style.display = 'table';
 
     tableBody.innerHTML = displayedTrades.map(trade => {
-        const pnl = trade.pnl || trade.net_pnl || 0;
+        const pnl = trade.net_pnl ?? trade.pnl ?? 0;
         const pnlPct = trade.pnl_pct || 0;
         const exitReason = formatExitReason(trade.close_reason || trade.exit_reason || 'unknown');
         const closedAt = trade.closed_at || trade.time || trade.exit_time;
@@ -941,20 +694,20 @@ function updateDisplay() {
 
         return `
             <tr>
-                <td>${closedAt ? window.formatLocalDateTime(closedAt) : 'N/A'}</td>
+                <td>${closedAt ? escHtml(window.formatLocalDateTime(closedAt)) : 'N/A'}</td>
                 <td>
-                    <div style="font-family: monospace; font-size: 0.85rem; color: #8b5cf6;">${shortenAddress(tokenAddress)}</div>
-                    ${trade.symbol ? `<div style="font-size: 0.75rem; color: var(--text-secondary);">${trade.symbol}</div>` : ''}
+                    <div style="font-family: monospace; font-size: 0.85rem; color: var(--accent-primary);">${escHtml(shortenAddress(tokenAddress))}</div>
+                    ${trade.symbol ? `<div style="font-size: 0.75rem; color: var(--text-secondary);">${escHtml(trade.symbol)}</div>` : ''}
                 </td>
-                <td><span class="badge badge-${chain}" style="background: ${getChainColor(chain)}; color: white;">${chain.toUpperCase()}</span></td>
-                <td>$${parseFloat(trade.entry_price).toFixed(8)}</td>
-                <td>$${parseFloat(trade.exit_price).toFixed(8)}</td>
+                <td><span class="badge badge-${escHtml(chain)}" style="background: ${getChainColor(chain)}; color: white;">${escHtml(chain.toUpperCase())}</span></td>
+                <td>${formatCurrency(parseFloat(trade.entry_price), 8)}</td>
+                <td>${formatCurrency(parseFloat(trade.exit_price), 8)}</td>
                 <td>${parseFloat(trade.size).toFixed(4)}</td>
-                <td class="${pnl >= 0 ? 'positive' : 'negative'}">$${pnl.toFixed(2)}</td>
+                <td class="${pnl >= 0 ? 'positive' : 'negative'}">${formatCurrency(pnl, 2)}</td>
                 <td class="${pnlPct >= 0 ? 'positive' : 'negative'}">${pnlPct.toFixed(2)}%</td>
                 <td>${formatSafetyScore(safetyScore)}</td>
                 <td>${exitReason}</td>
-                <td>${duration}</td>
+                <td>${escHtml(duration)}</td>
             </tr>
         `;
     }).join('');
@@ -976,9 +729,9 @@ function getChainColor(chain) {
 }
 
 function formatSafetyScore(score) {
-    if (score >= 70) return `<span style="background: rgba(16, 185, 129, 0.2); color: #10b981; padding: 2px 6px; border-radius: 4px; font-size: 0.75rem;">${score}</span>`;
-    if (score >= 40) return `<span style="background: rgba(245, 158, 11, 0.2); color: #f59e0b; padding: 2px 6px; border-radius: 4px; font-size: 0.75rem;">${score}</span>`;
-    return `<span style="background: rgba(239, 68, 68, 0.2); color: #ef4444; padding: 2px 6px; border-radius: 4px; font-size: 0.75rem;">${score}</span>`;
+    if (score >= 70) return `<span style="background: rgba(16, 185, 129, 0.2); color: var(--accent-success); padding: 2px 6px; border-radius: 4px; font-size: 0.75rem;">${escHtml(score)}</span>`;
+    if (score >= 40) return `<span style="background: rgba(245, 158, 11, 0.2); color: var(--accent-warning); padding: 2px 6px; border-radius: 4px; font-size: 0.75rem;">${escHtml(score)}</span>`;
+    return `<span style="background: rgba(239, 68, 68, 0.2); color: var(--accent-danger); padding: 2px 6px; border-radius: 4px; font-size: 0.75rem;">${escHtml(score)}</span>`;
 }
 
 function updatePagination(totalPages) {
@@ -1065,9 +818,9 @@ function formatExitReason(reason) {
     };
     const info = reasonMap[reason];
     if (!info) {
-        return `<span class="exit-reason">${reason}</span>`;
+        return `<span class="exit-reason">${escHtml(reason)}</span>`;
     }
-    return `<span class="exit-reason ${info.class}">${info.label}</span>`;
+    return `<span class="exit-reason ${escHtml(info.class)}">${escHtml(info.label)}</span>`;
 }
 
 function formatExitReasonLabel(reason) {
@@ -1088,106 +841,21 @@ function formatExitReasonLabel(reason) {
     return labels[reason] || reason;
 }
 
-function formatDuration(seconds) {
-    if (!seconds) return '-';
-    if (seconds < 60) return `${seconds}s`;
-    if (seconds < 3600) return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
-    const hours = Math.floor(seconds / 3600);
-    const mins = Math.floor((seconds % 3600) / 60);
-    if (hours < 24) return `${hours}h ${mins}m`;
-    const days = Math.floor(hours / 24);
-    const remainingHours = hours % 24;
-    return `${days}d ${remainingHours}h`;
-}
-
 // Export functions - export filtered trades
 function exportCSV() {
-    const trades = filteredTrades;
-    if (trades.length === 0) {
-        alert('No trades to export');
+    if (!filteredTrades.length) {
+        showToast('info', 'No trades to export');
         return;
     }
-
-    const headers = ['Time', 'Symbol', 'Side', 'Entry Price', 'Exit Price', 'Size', 'Leverage', 'P&L', 'P&L %', 'Fees', 'Exit Reason', 'Duration (s)'];
-    const rows = trades.map(t => [
-        t.closed_at || t.time || t.exit_time || '',
-        t.symbol,
-        t.side,
-        t.entry_price,
-        t.exit_price,
-        t.size,
-        t.leverage || 1,
-        (t.pnl || t.net_pnl || 0).toFixed(4),
-        (t.pnl_pct || 0).toFixed(2),
-        (t.fees || 0).toFixed(4),
-        t.close_reason || t.exit_reason || '',
-        t.duration_seconds || 0
+    const n = v => (v === null || v === undefined || v === '' ? '' : Number(v));
+    downloadCsv(`sniper_trades_${new Date().toISOString().slice(0, 10)}.csv`, [
+        ['Time', 'Symbol', 'Side', 'Mode', 'Entry Price', 'Exit Price', 'Size', 'Leverage', 'Net P&L (USD)', 'P&L %', 'Fees', 'Exit Reason', 'Duration (s)'],
+        ...filteredTrades.map(t => [
+            t.closed_at || t.time || t.exit_time || '', t.symbol, t.side,
+            t.is_simulated === false ? 'LIVE' : t.is_simulated ? 'DRY RUN' : '',
+            n(t.entry_price), n(t.exit_price), n(t.size), n(t.leverage), n(t.net_pnl ?? t.pnl), n(t.pnl_pct), n(t.fees),
+            t.close_reason || t.exit_reason || '', n(t.duration_seconds)]),
     ]);
-
-    let csvContent = headers.join(',') + '\n';
-    rows.forEach(row => {
-        csvContent += row.map(cell => `"${cell}"`).join(',') + '\n';
-    });
-
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    const link = document.createElement('a');
-    link.href = URL.createObjectURL(blob);
-    link.download = `sniper_trades_${new Date().toISOString().split('T')[0]}.csv`;
-    link.click();
-    URL.revokeObjectURL(link.href);
-}
-
-async function exportXLSX() {
-    const trades = filteredTrades;
-    if (trades.length === 0) {
-        alert('No trades to export');
-        return;
-    }
-
-    // Load SheetJS library if not already loaded
-    if (typeof XLSX === 'undefined') {
-        await loadScript('https://cdn.sheetjs.com/xlsx-0.20.1/package/dist/xlsx.full.min.js');
-    }
-
-    const wsData = [
-        ['Time', 'Symbol', 'Side', 'Entry Price', 'Exit Price', 'Size', 'Leverage', 'P&L', 'P&L %', 'Fees', 'Exit Reason', 'Duration (s)'],
-        ...trades.map(t => [
-            t.closed_at || t.time || t.exit_time || '',
-            t.symbol,
-            t.side,
-            parseFloat(t.entry_price),
-            parseFloat(t.exit_price),
-            parseFloat(t.size),
-            t.leverage || 1,
-            parseFloat((t.pnl || t.net_pnl || 0).toFixed(4)),
-            parseFloat((t.pnl_pct || 0).toFixed(2)),
-            parseFloat((t.fees || 0).toFixed(4)),
-            t.close_reason || t.exit_reason || '',
-            t.duration_seconds || 0
-        ])
-    ];
-
-    const ws = XLSX.utils.aoa_to_sheet(wsData);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, 'Sniper Trades');
-
-    // Auto-size columns
-    const colWidths = wsData[0].map((_, i) => ({
-        wch: Math.max(...wsData.map(row => String(row[i]).length)) + 2
-    }));
-    ws['!cols'] = colWidths;
-
-    XLSX.writeFile(wb, `sniper_trades_${new Date().toISOString().split('T')[0]}.xlsx`);
-}
-
-function loadScript(src) {
-    return new Promise((resolve, reject) => {
-        const script = document.createElement('script');
-        script.src = src;
-        script.onload = resolve;
-        script.onerror = reject;
-        document.head.appendChild(script);
-    });
 }
 
 // Load on page load

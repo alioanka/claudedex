@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 
-{% block title %}Performance Analytics - DexScreener Trading Bot{% endblock %}
+{% block title %}Performance Analytics - ClaudeDex{% endblock %}
 
 {% block content %}
 <div class="page-header">
@@ -224,5 +224,5 @@
 {% endblock %}
 
 {% block extra_js %}
-<script src="/static/js/performance.js"></script>
+<script src="/static/js/performance.js?v={{ asset_version or 'dev' }}"></script>
 {% endblock %}

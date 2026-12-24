@@ -3,49 +3,16 @@
 {% block title %}Sniper Performance{% endblock %}
 
 {% block extra_head %}
-<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 <style>
-    .page-container {
-        padding: 20px;
-    }
-
-    .page-header {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        margin-bottom: 30px;
-        flex-wrap: wrap;
-        gap: 16px;
-    }
-
-    .page-title {
-        font-size: 2rem;
-        font-weight: 700;
-        color: var(--text-primary);
-        margin-bottom: 8px;
-    }
-
-    .page-subtitle {
-        color: var(--text-secondary);
-        font-size: 1rem;
-    }
-
-    .stats-grid {
-        display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-        gap: 16px;
-        margin-bottom: 30px;
-    }
-
     .timing-ab-card {
         padding: 16px;
-        background: var(--bg-secondary, #1a1d24);
+        background: var(--bg-secondary, var(--bg-secondary));
         border-radius: 6px;
         border-left: 3px solid var(--accent-color, #00d4ff);
     }
     .timing-ab-card.path-wss { border-left-color: #4caf50; }
     .timing-ab-card.path-polling { border-left-color: #ff9800; }
-    .timing-ab-card.path-unknown { border-left-color: #888; }
+    .timing-ab-card.path-unknown { border-left-color: var(--border-color); }
     .timing-ab-card .path-name {
         font-size: 0.75em;
         text-transform: uppercase;
@@ -64,47 +31,6 @@
         margin-top: 4px;
     }
 
-    .stat-card {
-        background: var(--card-bg);
-        border: 1px solid var(--border-color);
-        border-radius: 12px;
-        padding: 16px;
-    }
-
-    .stat-label {
-        font-size: 0.875rem;
-        color: var(--text-secondary);
-        margin-bottom: 6px;
-        font-weight: 500;
-    }
-
-    .stat-value {
-        font-size: 1.5rem;
-        font-weight: 700;
-        color: var(--text-primary);
-    }
-
-    .stat-value.positive { color: #10b981; }
-    .stat-value.negative { color: #ef4444; }
-
-    .section-card {
-        background: var(--card-bg);
-        border: 1px solid var(--border-color);
-        border-radius: 12px;
-        padding: 24px;
-        margin-bottom: 24px;
-    }
-
-    .section-title {
-        font-size: 1.25rem;
-        font-weight: 600;
-        color: var(--text-primary);
-        margin-bottom: 20px;
-        display: flex;
-        align-items: center;
-        gap: 10px;
-    }
-
     .chart-container {
         position: relative;
         height: 350px;
@@ -115,40 +41,6 @@
         position: relative;
         height: 280px;
         margin-top: 20px;
-    }
-
-    .grid-2 {
-        display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(400px, 1fr));
-        gap: 24px;
-    }
-
-    .grid-3 {
-        display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(350px, 1fr));
-        gap: 24px;
-    }
-
-    .btn {
-        display: inline-flex;
-        align-items: center;
-        gap: 6px;
-        padding: 8px 16px;
-        border-radius: 6px;
-        font-size: 0.875rem;
-        font-weight: 500;
-        cursor: pointer;
-        border: none;
-        transition: all 0.2s;
-    }
-
-    .btn-secondary { background: #6b7280; color: white; }
-    .btn-secondary:hover { background: #4b5563; }
-
-    .loading-state {
-        text-align: center;
-        padding: 40px;
-        color: var(--text-secondary);
     }
 
     /* Per-Pair Table Styles */
@@ -210,20 +102,16 @@
 
     .win-rate-bar-fill {
         height: 100%;
-        background: linear-gradient(90deg, #ef4444, #f59e0b, #10b981);
+        background: var(--solid-danger);
         transition: width 0.3s;
     }
 
-    .table-responsive {
-        overflow-x: auto;
-    }
-
     [data-theme="dark"] {
-        --card-bg: #1f2937;
-        --border-color: #374151;
-        --text-primary: #f9fafb;
-        --text-secondary: #d1d5db;
-        --metric-bg: #111827;
+        --card-bg: var(--bg-secondary);
+        --border-color: var(--border-color);
+        --text-primary: var(--text-primary);
+        --text-secondary: var(--text-secondary);
+        --metric-bg: var(--bg-primary);
     }
 </style>
 {% endblock %}
@@ -249,8 +137,8 @@
             <i class="fas fa-stopwatch"></i> Detection Latency (P50/P95)
             <small style="color:var(--text-secondary);font-weight:normal;margin-left:8px;font-size:0.75em;" id="timingABWindow">last 7 days</small>
         </h3>
-        <div id="timingABBody" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px;">
-            <div style="padding:16px;background:var(--bg-secondary,#1a1d24);border-radius:6px;color:var(--text-secondary);">
+        <div id="timingABBody" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%, 280px), 1fr));gap:12px;">
+            <div style="padding:16px;background:var(--bg-secondary,var(--bg-secondary));border-radius:6px;color:var(--text-secondary);">
                 Loading&hellip;
             </div>
         </div>
@@ -262,8 +150,8 @@
             <i class="fas fa-network-wired"></i> Per-Chain Listener Health
             <small style="color:var(--text-secondary);font-weight:normal;margin-left:8px;font-size:0.75em;">live snapshot from sniper_runtime_stats</small>
         </h3>
-        <div id="listenerHealthBody" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px;">
-            <div style="padding:16px;background:var(--bg-secondary,#1a1d24);border-radius:6px;color:var(--text-secondary);">
+        <div id="listenerHealthBody" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%, 320px), 1fr));gap:12px;">
+            <div style="padding:16px;background:var(--bg-secondary,var(--bg-secondary));border-radius:6px;color:var(--text-secondary);">
                 Loading&hellip;
             </div>
         </div>
@@ -444,28 +332,17 @@ let currentSort = { column: 'pnl', direction: 'desc' };
 
 async function loadPerformance() {
     try {
-        // Fetch trades from the futures module API
         const response = await fetch('/api/sniper/trades?limit=1000');
         if (!response.ok) throw new Error('Failed to fetch trades');
         const data = await response.json();
+        const trades = oneBook(data.trades, loadPerformance);
 
-        if (data.success && data.trades && data.trades.length > 0) {
-            allTrades = data.trades;
-            calculateAndDisplayMetrics(data.trades);
-            calculatePairMetrics(data.trades);
+        if (trades.length) {
+            allTrades = trades;
+            calculateAndDisplayMetrics(trades);
+            calculatePairMetrics(trades);
         } else {
-            // Try fallback to simulator data
-            const fallbackResponse = await fetch('/api/simulator/data');
-            if (fallbackResponse.ok) {
-                const fallbackData = await fallbackResponse.json();
-                if (fallbackData.futures && fallbackData.futures.trades && fallbackData.futures.trades.length > 0) {
-                    allTrades = fallbackData.futures.trades;
-                    calculateAndDisplayMetrics(fallbackData.futures.trades);
-                    calculatePairMetrics(fallbackData.futures.trades);
-                } else {
-                    showEmptyState();
-                }
-            }
+            showEmptyState();
         }
     } catch (error) {
         console.error('Error loading performance:', error);
@@ -494,7 +371,7 @@ function calculateAndDisplayMetrics(trades) {
     trades.sort((a, b) => new Date(a.closed_at || a.time || a.exit_time) - new Date(b.closed_at || b.time || b.exit_time));
 
     // Calculate basic stats
-    const pnls = trades.map(t => t.pnl || t.net_pnl || 0);
+    const pnls = trades.map(t => t.net_pnl ?? t.pnl ?? 0);
     const wins = pnls.filter(p => p > 0);
     const losses = pnls.filter(p => p < 0);
 
@@ -511,7 +388,7 @@ function calculateAndDisplayMetrics(trades) {
     const profitFactor = grossLoss > 0 ? grossProfit / grossLoss : grossProfit > 0 ? 999.99 : 0;
 
     // Calculate equity curve and drawdown
-    let equity = 10000; // Starting capital
+    let equity = 0;
     let peak = equity;
     let maxDrawdown = 0;
     const equityCurve = [equity];
@@ -520,7 +397,7 @@ function calculateAndDisplayMetrics(trades) {
         equity += pnl;
         equityCurve.push(equity);
         if (equity > peak) peak = equity;
-        const drawdown = (peak - equity) / peak * 100;
+        const drawdown = peak - equity;
         if (drawdown > maxDrawdown) maxDrawdown = drawdown;
     });
 
@@ -548,18 +425,18 @@ function calculateAndDisplayMetrics(trades) {
 
     // Update UI
     const pnlEl = document.getElementById('stat-pnl');
-    pnlEl.textContent = `$${totalPnl.toFixed(2)}`;
+    pnlEl.textContent = formatCurrency(totalPnl, 2);
     pnlEl.className = 'stat-value ' + (totalPnl >= 0 ? 'positive' : 'negative');
 
     document.getElementById('stat-winrate').textContent = winRate.toFixed(1) + '%';
     document.getElementById('stat-profit-factor').textContent = profitFactor >= 999 ? '∞' : profitFactor.toFixed(2);
     document.getElementById('stat-sharpe').textContent = sharpeRatio.toFixed(2);
-    document.getElementById('stat-drawdown').textContent = maxDrawdown.toFixed(2) + '%';
+    document.getElementById('stat-drawdown').textContent = formatCurrency(maxDrawdown, 2);
     document.getElementById('stat-sortino').textContent = sortinoRatio.toFixed(2);
-    document.getElementById('stat-avg-win').textContent = `$${avgWin.toFixed(2)}`;
-    document.getElementById('stat-avg-loss').textContent = `$${avgLoss.toFixed(2)}`;
-    document.getElementById('stat-best-trade').textContent = `$${bestTrade.toFixed(2)}`;
-    document.getElementById('stat-worst-trade').textContent = `$${worstTrade.toFixed(2)}`;
+    document.getElementById('stat-avg-win').textContent = formatCurrency(avgWin, 2);
+    document.getElementById('stat-avg-loss').textContent = formatCurrency(avgLoss, 2);
+    document.getElementById('stat-best-trade').textContent = formatCurrency(bestTrade, 2);
+    document.getElementById('stat-worst-trade').textContent = formatCurrency(worstTrade, 2);
     document.getElementById('stat-total-trades').textContent = trades.length;
     document.getElementById('stat-streak').textContent = streak > 0 ? `+${streak} wins` : streak < 0 ? `${streak} losses` : '0';
 
@@ -591,7 +468,7 @@ function calculatePairMetrics(trades) {
             };
         }
 
-        const pnl = trade.pnl || trade.net_pnl || 0;
+        const pnl = trade.net_pnl ?? trade.pnl ?? 0;
         pairMap[symbol].trades++;
         pairMap[symbol].totalPnl += pnl;
         pairMap[symbol].pnls.push(pnl);
@@ -681,21 +558,21 @@ function updatePairTable() {
 
     tbody.innerHTML = visible.map(pair => `
         <tr>
-            <td class="pair-symbol">${pair.symbol}</td>
-            <td>${pair.trades}</td>
-            <td class="positive">${pair.wins}</td>
-            <td class="negative">${pair.losses}</td>
+            <td class="pair-symbol">${escHtml(pair.symbol)}</td>
+            <td>${escHtml(pair.trades)}</td>
+            <td class="positive">${escHtml(pair.wins)}</td>
+            <td class="negative">${escHtml(pair.losses)}</td>
             <td>
                 ${pair.winRate.toFixed(1)}%
                 <div class="win-rate-bar">
-                    <div class="win-rate-bar-fill" style="width: ${pair.winRate}%"></div>
+                    <div class="win-rate-bar-fill" style="width: ${escHtml(pair.winRate)}%"></div>
                 </div>
             </td>
-            <td class="${pair.pnl >= 0 ? 'positive' : 'negative'}">$${pair.pnl.toFixed(2)}</td>
-            <td class="${pair.avgPnl >= 0 ? 'positive' : 'negative'}">$${pair.avgPnl.toFixed(2)}</td>
+            <td class="${pair.pnl >= 0 ? 'positive' : 'negative'}">${formatCurrency(pair.pnl, 2)}</td>
+            <td class="${pair.avgPnl >= 0 ? 'positive' : 'negative'}">${formatCurrency(pair.avgPnl, 2)}</td>
             <td>${pair.profitFactor >= 999 ? '∞' : pair.profitFactor.toFixed(2)}</td>
-            <td class="positive">$${pair.bestTrade.toFixed(2)}</td>
-            <td class="negative">$${pair.worstTrade.toFixed(2)}</td>
+            <td class="positive">${formatCurrency(pair.bestTrade, 2)}</td>
+            <td class="negative">${formatCurrency(pair.worstTrade, 2)}</td>
         </tr>
     `).join('');
 }
@@ -732,7 +609,7 @@ function updatePairCharts() {
                 legend: { display: false },
                 tooltip: {
                     callbacks: {
-                        label: ctx => `$${ctx.raw.toFixed(2)}`
+                        label: ctx => formatCurrency(ctx.raw, 2)
                     }
                 }
             },
@@ -741,7 +618,7 @@ function updatePairCharts() {
                     grid: { color: 'rgba(148, 163, 184, 0.1)' },
                     ticks: {
                         color: '#94a3b8',
-                        callback: value => `$${value}`
+                        callback: value => formatCurrency(value)
                     }
                 },
                 y: {
@@ -960,7 +837,7 @@ function updateEquityChart(trades, equityCurve) {
     // empty state instead so operators aren't confused into thinking
     // capital is parked.
     const hasNonZeroPnl = (trades || []).some(t =>
-        Math.abs(parseFloat(t.pnl || t.net_pnl || 0)) > 1e-9
+        Math.abs(parseFloat(t.net_pnl ?? t.pnl ?? 0)) > 1e-9
     );
     if (!hasNonZeroPnl) {
         _renderChartEmptyState(
@@ -982,8 +859,8 @@ function updateEquityChart(trades, equityCurve) {
             datasets: [{
                 label: 'Equity',
                 data: equityCurve,
-                borderColor: '#8b5cf6',
-                backgroundColor: 'rgba(139, 92, 246, 0.1)',
+                borderColor: '#5b9bff',
+                backgroundColor: 'rgba(91, 155, 255, 0.1)',
                 fill: true,
                 tension: 0.4,
                 pointRadius: 0,
@@ -1004,7 +881,7 @@ function updateEquityChart(trades, equityCurve) {
                     grid: { color: 'rgba(148, 163, 184, 0.1)' },
                     ticks: {
                         color: '#94a3b8',
-                        callback: value => `$${value.toLocaleString()}`
+                        callback: value => formatCurrency(value)
                     }
                 }
             }
@@ -1020,7 +897,7 @@ function updateDailyPnlChart(trades) {
     trades.forEach(t => {
         const date = new Date(t.closed_at || t.time || t.exit_time).toLocaleDateString();
         if (!dailyPnl[date]) dailyPnl[date] = 0;
-        dailyPnl[date] += t.pnl || t.net_pnl || 0;
+        dailyPnl[date] += t.net_pnl ?? t.pnl ?? 0;
     });
 
     const dates = Object.keys(dailyPnl);
@@ -1067,7 +944,7 @@ function updateDailyPnlChart(trades) {
                     grid: { color: 'rgba(148, 163, 184, 0.1)' },
                     ticks: {
                         color: '#94a3b8',
-                        callback: value => `$${value}`
+                        callback: value => formatCurrency(value)
                     }
                 }
             }
@@ -1135,7 +1012,7 @@ setInterval(loadPerformance, 30000);
         const body = document.getElementById('timingABBody');
         if (!body) return;
         if (!data || !data.has_data) {
-            body.innerHTML = '<div style="padding:16px;background:var(--bg-secondary,#1a1d24);border-radius:6px;color:var(--text-secondary);">No timing data yet. Set SNIPER_LISTENER_MODE=wss and execute snipes to populate.</div>';
+            body.innerHTML = '<div style="padding:16px;background:var(--bg-secondary,var(--bg-secondary));border-radius:6px;color:var(--text-secondary);">No timing data yet. Set SNIPER_LISTENER_MODE=wss and execute snipes to populate.</div>';
             return;
         }
         const wnd = document.getElementById('timingABWindow');
@@ -1152,13 +1029,13 @@ setInterval(loadPerformance, 30000);
             // Falls back to "—" for rows captured before t_rpc_receipt
             // marker existed.
             const detectStale = (m.p50_detect_to_rpc_receipt_ms != null)
-                ? ('<div class="path-detect-stale" style="color:#fbbf24;font-weight:600;">' +
+                ? ('<div class="path-detect-stale" style="color:var(--accent-warning);font-weight:600;">' +
                    fmtMs(m.p50_detect_to_rpc_receipt_ms) +
                    ' <small style="font-size:0.7em;color:var(--text-secondary);font-weight:400;">p50 detect→rpc (' +
-                   (m.rpc_receipt_sample_count || 0) + ' samples)</small></div>')
+                   (escHtml(m.rpc_receipt_sample_count || 0)) + ' samples)</small></div>')
                 : '';
-            return '<div class="timing-ab-card path-' + path + '">' +
-                '<div class="path-name">' + path + ' &middot; ' + (m.sample_count || 0) + ' snipes</div>' +
+            return '<div class="timing-ab-card path-' + escHtml(path) + '">' +
+                '<div class="path-name">' + escHtml(path) + ' &middot; ' + (escHtml(m.sample_count || 0)) + ' snipes</div>' +
                 detectStale +
                 '<div class="path-p50">' + fmtMs(m.p50_total_ms) + ' <small style="font-size:0.7em;color:var(--text-secondary);">p50 total</small></div>' +
                 '<div class="path-meta">p95 total: ' + fmtMs(m.p95_total_ms) +
@@ -1200,7 +1077,7 @@ setInterval(loadPerformance, 30000);
     }
     function renderChain(name, s, kpIcon) {
         if (!s || typeof s !== 'object') {
-            return '<div class="lh-card lh-' + name + '" style="padding:14px;background:var(--bg-secondary,#1a1d24);border-radius:6px;">' +
+            return '<div class="lh-card lh-' + name + '" style="padding:14px;background:var(--bg-secondary,var(--bg-secondary));border-radius:6px;">' +
                 '<div style="font-weight:600;color:var(--text-primary);">' + kpIcon + ' ' + name.toUpperCase() + '</div>' +
                 '<div style="color:var(--text-secondary);font-size:0.85em;margin-top:6px;">No listener data yet</div></div>';
         }
@@ -1231,18 +1108,18 @@ setInterval(loadPerformance, 30000);
         const rejStr = rejections.map(r => r[0] + ': ' + fmt(r[1])).join(' &middot; ');
 
         const isSolana = name === 'solana';
-        return '<div class="lh-card lh-' + name + '" style="padding:14px;background:var(--bg-secondary,#1a1d24);border-radius:6px;border-left:3px solid ' + (isSolana ? '#a855f7' : '#3b82f6') + ';">' +
+        return '<div class="lh-card lh-' + name + '" style="padding:14px;background:var(--bg-secondary,var(--bg-secondary));border-radius:6px;border-left:3px solid ' + (isSolana ? 'var(--accent-primary)' : 'var(--accent-primary)') + ';">' +
             '<div style="font-weight:600;color:var(--text-primary);margin-bottom:8px;">' + kpIcon + ' ' + name.toUpperCase() + '</div>' +
             (isSolana ?
                 '<div style="font-size:0.85em;color:var(--text-secondary);line-height:1.6;">' +
-                '<div>Processed-hit ratio: <strong style="color:' + (proc_hit > proc_miss ? '#10b981' : '#fbbf24') + ';">' + processed_ratio + '</strong> <small>(' + fmt(proc_hit) + ' hit / ' + fmt(proc_miss) + ' fallback)</small></div>' +
+                '<div>Processed-hit ratio: <strong style="color:' + (proc_hit > proc_miss ? 'var(--accent-success)' : 'var(--accent-warning)') + ';">' + processed_ratio + '</strong> <small>(' + fmt(proc_hit) + ' hit / ' + fmt(proc_miss) + ' fallback)</small></div>' +
                 '<div>WSS notifications: <strong>' + fmt(wss_notif) + '</strong> &middot; dispatched: <strong>' + fmt(wss_disp) + '</strong></div>' +
-                '<div>WSS in-flight peak: <strong style="color:' + (wss_in >= 14 ? '#ef4444' : '#10b981') + ';">' + wss_in + '</strong> <small>(cap 16, tune SNIPER_WSS_CONCURRENCY if &geq;14)</small></div>' +
+                '<div>WSS in-flight peak: <strong style="color:' + (wss_in >= 14 ? 'var(--accent-danger)' : 'var(--accent-success)') + ';">' + wss_in + '</strong> <small>(cap 16, tune SNIPER_WSS_CONCURRENCY if &geq;14)</small></div>' +
                 '<div style="margin-top:6px;color:var(--text-secondary);">Top rejections: ' + rejStr + '</div>' +
                 '</div>'
             :
                 '<div style="font-size:0.85em;color:var(--text-secondary);line-height:1.6;">' +
-                '<div>Block-time anchored: <strong style="color:' + (evm_anchored > evm_missing ? '#10b981' : '#fbbf24') + ';">' + anchored_ratio + '</strong> <small>(' + fmt(evm_anchored) + ' anchored / ' + fmt(evm_missing) + ' missing)</small></div>' +
+                '<div>Block-time anchored: <strong style="color:' + (evm_anchored > evm_missing ? 'var(--accent-success)' : 'var(--accent-warning)') + ';">' + anchored_ratio + '</strong> <small>(' + fmt(evm_anchored) + ' anchored / ' + fmt(evm_missing) + ' missing)</small></div>' +
                 '<div>Known pairs: <strong>' + fmt(s.known_pairs_total || 0) + '</strong></div>' +
                 '<div>WSS connects: <strong>' + fmt(s.wss_connects || 0) + '</strong> &middot; notifications: <strong>' + fmt(s.wss_log_notifications || 0) + '</strong></div>' +
                 '<div>Polling pairs emitted: <strong>' + fmt(s.polling_pairs_emitted || 0) + '</strong></div>' +
@@ -1262,7 +1139,7 @@ setInterval(loadPerformance, 30000);
             const sol = json.solana_listener || null;
             const evm = json.evm_listener || null;
             if (!sol && !evm) {
-                body.innerHTML = '<div style="padding:16px;background:var(--bg-secondary,#1a1d24);border-radius:6px;color:var(--text-secondary);">No listener snapshot yet. Sniper engine writes once per minute.</div>';
+                body.innerHTML = '<div style="padding:16px;background:var(--bg-secondary,var(--bg-secondary));border-radius:6px;color:var(--text-secondary);">No listener snapshot yet. Sniper engine writes once per minute.</div>';
                 return;
             }
             const parts = [];

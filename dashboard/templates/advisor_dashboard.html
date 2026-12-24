@@ -1,22 +1,22 @@
 {% extends "base.html" %}
 {% block title %}Financial Advisor — Overview{% endblock %}
 
-{% block content %}
+{% block extra_css %}
 <style>
   /* ── Advisor brand colours ── */
   :root {
-    --adv-green:  #00e396;
-    --adv-red:    #ff4560;
-    --adv-amber:  #feb019;
-    --adv-blue:   #008ffb;
-    --adv-purple: #775dd0;
+    --adv-green:  var(--accent-success);
+    --adv-red:    var(--accent-danger);
+    --adv-amber:  var(--accent-warning);
+    --adv-blue:   var(--accent-primary);
+    --adv-purple: var(--accent-primary);
     --adv-card-bg: rgba(255,255,255,0.04);
   }
 
   /* Summary band */
   .adv-summary-band {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr));
     gap: 1rem;
     margin-bottom: 1.5rem;
   }
@@ -59,15 +59,15 @@
     padding: .2rem .55rem;
     border-radius: 20px;
   }
-  .badge-available   { background: rgba(0,227,150,.2); color: #00e396; }
-  .badge-degraded    { background: rgba(254,176,25,.2); color: #feb019; }
-  .badge-not_configured { background: rgba(255,255,255,.1); color: #aaa; }
-  .badge-error       { background: rgba(255,69,96,.2); color: #ff4560; }
+  .badge-available   { background: rgba(0,227,150,.2); color: var(--accent-success); }
+  .badge-degraded    { background: rgba(254,176,25,.2); color: var(--accent-warning); }
+  .badge-not_configured { background: rgba(255,255,255,.1); color: var(--text-secondary); }
+  .badge-error       { background: rgba(255,69,96,.2); color: var(--accent-danger); }
 
   /* Advice card grid */
   .advice-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 240px), 1fr));
     gap: .85rem;
   }
   .advice-card {
@@ -97,15 +97,6 @@
     align-items: center;
     margin-bottom: .5rem;
   }
-  .dir-badge {
-    font-size: .7rem;
-    font-weight: 700;
-    padding: .2rem .6rem;
-    border-radius: 20px;
-  }
-  .dir-long    { background: rgba(0,227,150,.15); color: var(--adv-green); }
-  .dir-short   { background: rgba(255,69,96,.15); color: var(--adv-red); }
-  .dir-neutral { background: rgba(254,176,25,.15); color: var(--adv-amber); }
 
   .horizon-tabs {
     display: flex; gap: .3rem; margin-bottom: .75rem;
@@ -117,14 +108,14 @@
     cursor: pointer;
     background: rgba(255,255,255,.06);
     border: 1px solid transparent;
-    color: #aaa;
+    color: var(--text-secondary);
     white-space: nowrap;
     transition: all .15s;
   }
   .htab.active {
     background: rgba(0,143,251,.18);
     border-color: var(--adv-blue);
-    color: #fff;
+    color: var(--text-primary);
   }
 
   .price-row {
@@ -133,7 +124,7 @@
     justify-content: space-between;
     gap: .5rem;
     margin-bottom: .25rem;
-    color: #ccc;
+    color: var(--text-secondary);
   }
   .price-row span:first-child { opacity: .6; }
 
@@ -156,7 +147,7 @@
     border-radius: 2px;
     transition: width .4s;
   }
-  .conf-pct { font-size: .7rem; color: #aaa; min-width: 32px; text-align: right; }
+  .conf-pct { font-size: .7rem; color: var(--text-secondary); min-width: 32px; text-align: right; }
 
   /* Advice only notice */
   .advice-only-notice {
@@ -174,14 +165,17 @@
 
   /* Empty state */
   .adv-empty {
-    text-align: center; padding: 3rem 1rem; color: #666;
+    text-align: center; padding: 3rem 1rem; color: var(--text-muted);
   }
 
   @media (max-width: 576px) {
     .advice-grid { grid-template-columns: 1fr; }
-    .adv-summary-band { grid-template-columns: repeat(2,1fr); }
+    .adv-summary-band { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
 </style>
+{% endblock %}
+
+{% block content %}
 
 <div class="container-fluid py-3">
 
@@ -235,7 +229,7 @@
     <div class="table-responsive">
       <table class="table table-dark table-hover mb-0" style="font-size:.8rem">
         <thead>
-          <tr style="font-size:.68rem;text-transform:uppercase;letter-spacing:.05em;color:#888">
+          <tr style="font-size:.68rem;text-transform:uppercase;letter-spacing:.05em;color:var(--text-muted)">
             <th>Ticker</th><th>Event Type</th><th>Polarity</th><th>Conf</th>
             <th class="d-none d-md-table-cell">Time</th><th></th>
           </tr>
@@ -265,7 +259,7 @@
     <div class="table-responsive">
       <table class="table table-dark table-hover mb-0" style="font-size:.8rem">
         <thead>
-          <tr style="font-size:.68rem;text-transform:uppercase;letter-spacing:.05em;color:#888">
+          <tr style="font-size:.68rem;text-transform:uppercase;letter-spacing:.05em;color:var(--text-muted)">
             <th>Ticker</th><th>Market</th><th>Dir</th><th>Horizon</th>
             <th>Entry</th><th>Target</th><th>Stop</th><th>Conf</th>
             <th class="d-none d-md-table-cell">24h</th>
@@ -327,7 +321,7 @@ function fonoImg(kind, code, label) {
          loading="lazy"
          style="max-width:100%;border-radius:8px;border:1px solid rgba(255,255,255,.08)"
          onerror="this.closest('.fono-img-wrap').style.display='none'">
-    <div style="font-size:.6rem;color:#555;margin-top:.15rem">${escHtml(label)} — Fonoloji</div>
+    <div style="font-size:.6rem;color:var(--text-muted);margin-top:.15rem">${escHtml(label)} — Fonoloji</div>
   </div>`;
 }
 
@@ -349,7 +343,7 @@ async function loadSummary() {
         openEl.title = 'Open sims per channel — ' + parts.join(', ');
         const lbl = openEl.parentElement.querySelector('.adv-label');
         if (lbl) lbl.innerHTML = 'Open Sims <span style="opacity:.7;font-size:.62rem">('
-          + parts.join(' · ') + ')</span>';
+          + escHtml(parts.join(' · ')) + ')</span>';
       }
       const pnl = Number(s.total_pnl_usd || 0);
       const el = document.getElementById('statSimPnl');
@@ -450,9 +444,9 @@ function renderMarkets() {
     const header = document.createElement('div');
     header.className = 'market-header';
     const badgeTitle = ms ? escHtml(ms.reason || '') : '';
-    header.innerHTML = `<span>${mkt.icon}</span><span>${mkt.label}</span>
-      <span class="market-badge badge-${dsStatus}" title="${badgeTitle}">${dsStatus.replace('_',' ').toUpperCase()}</span>
-      ${ms && ms.source ? `<span style="font-size:.62rem;color:#888;font-weight:500;text-transform:none">src: ${escHtml(ms.source)}</span>` : ''}`;
+    header.innerHTML = `<span>${escHtml(mkt.icon)}</span><span>${escHtml(mkt.label)}</span>
+      <span class="market-badge badge-${escHtml(dsStatus)}" title="${badgeTitle}">${escHtml(dsStatus.replace('_',' ').toUpperCase())}</span>
+      ${ms && ms.source ? `<span style="font-size:.62rem;color:var(--text-muted);font-weight:500;text-transform:none">src: ${escHtml(ms.source)}</span>` : ''}`;
     section.appendChild(header);
 
     // BIST market heatmap (Fonoloji) — only attempted when a key is present.
@@ -503,7 +497,7 @@ function buildCard(symbol, horizons, activeH, marketId) {
   const tabs = ['short','mid','long'].map(h => {
     const cls = h === activeH ? 'htab active' : 'htab';
     const dis = horizons[h] ? '' : 'style="opacity:.35;cursor:default"';
-    return `<span class="${cls}" data-h="${h}" ${dis}>${h.charAt(0).toUpperCase()+h.slice(1)}</span>`;
+    return `<span class="${cls}" data-h="${escHtml(h)}" ${dis}>${escHtml(h.charAt(0).toUpperCase()+h.slice(1))}</span>`;
   }).join('');
 
   const dirLabel = {long:'LONG ▲', short:'SHORT ▼', neutral:'HOLD ~'}[dir] || dir.toUpperCase();
@@ -534,11 +528,11 @@ function buildCard(symbol, horizons, activeH, marketId) {
 
   card.innerHTML = `
     <div class="card-symbol">
-      <span>${symbol}</span>
-      <span class="dir-badge dir-${dir}">${dirLabel}</span>
+      <span>${escHtml(symbol)}</span>
+      <span class="dir-badge dir-${escHtml(dir)}">${escHtml(dirLabel)}</span>
     </div>
     <div class="horizon-tabs">${tabs}</div>
-    ${priceHtml || '<div style="font-size:.75rem;color:#666;margin-bottom:.4rem">No price targets</div>'}
+    ${priceHtml || '<div style="font-size:.75rem;color:var(--text-muted);margin-bottom:.4rem">No price targets</div>'}
     ${kronosHtml}
     <div class="conf-wrap">
       <div class="conf-bar-bg">
@@ -546,12 +540,12 @@ function buildCard(symbol, horizons, activeH, marketId) {
       </div>
       <span class="conf-pct">${(conf*100).toFixed(0)}%</span>
     </div>
-    <div style="font-size:.68rem;color:#555;margin-top:.5rem;overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical">
+    <div style="font-size:.68rem;color:var(--text-muted);margin-top:.5rem;overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical">
       ${row.rationale ? escHtml(row.rationale.substring(0,120)) + (row.rationale.length > 120 ? '…' : '') : 'No rationale available'}
     </div>
     ${marketId === 'midas_funds' && fonolojiKeyPresent
         ? fonoImg('fund_holdings', symbol, symbol + ' holdings') : ''}
-    <div style="font-size:.65rem;color:#444;margin-top:.5rem">${ts}</div>
+    <div style="font-size:.65rem;color:var(--text-muted);margin-top:.5rem">${ts}</div>
   `;
 
   // Horizon tab click
@@ -576,9 +570,6 @@ function fmtNum(n) {
   return f.toFixed(6);
 }
 
-function escHtml(s) {
-  return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
-}
 
 // ── KAP high-confidence summary ──────────────────────────────────────────
 const KAP_POL = {
@@ -615,16 +606,16 @@ async function loadKapSummary() {
       const ts = r.disclosed_at ? new Date(r.disclosed_at).toLocaleString() : '—';
       const evt = r.event_type ? escHtml(r.event_type.replace(/_/g, ' ')) : '—';
       const link = r.url
-        ? `<a href="${escHtml(r.url)}" target="_blank" rel="noopener" style="color:var(--adv-blue);text-decoration:none">View on KAP</a>`
+        ? `<a href="${safeUrl(r.url)}" target="_blank" rel="noopener" style="color:var(--adv-blue);text-decoration:none">View on KAP</a>`
         : '';
       const tr = document.createElement('tr');
       tr.innerHTML = `
         <td><strong>${r.ticker ? escHtml(r.ticker) : '—'}</strong>
-            <span style="color:#888;font-size:.7rem">${escHtml((r.company_name || '').substring(0,28))}</span></td>
+            <span style="color:var(--text-muted);font-size:.7rem">${escHtml((r.company_name || '').substring(0,28))}</span></td>
         <td>${evt}</td>
-        <td style="color:${pol.color};font-weight:700;white-space:nowrap">${pol.glyph} ${pol.label}</td>
+        <td style="color:${escHtml(pol.color)};font-weight:700;white-space:nowrap">${escHtml(pol.glyph)} ${escHtml(pol.label)}</td>
         <td>${conf}</td>
-        <td class="d-none d-md-table-cell" style="font-size:.72rem;color:#888;white-space:nowrap">${ts}</td>
+        <td class="d-none d-md-table-cell" style="font-size:.72rem;color:var(--text-muted);white-space:nowrap">${ts}</td>
         <td style="font-size:.72rem">${link}</td>`;
       body.appendChild(tr);
     }
@@ -703,7 +694,7 @@ function renderDiscovery() {
     : discoveryRows.filter(r => r.market === discoveryMarketFilter);
   body.innerHTML = '';
   if (rows.length === 0) {
-    body.innerHTML = '<tr><td colspan="10" style="color:#777;font-style:italic;text-align:center;padding:.8rem 0">No gems for this market filter.</td></tr>';
+    body.innerHTML = '<tr><td colspan="10" style="color:var(--text-muted);font-style:italic;text-align:center;padding:.8rem 0">No gems for this market filter.</td></tr>';
     return;
   }
   for (const r of rows) {
@@ -720,15 +711,15 @@ function renderDiscovery() {
       const tr = document.createElement('tr');
       tr.innerHTML = `
         <td><strong>${escHtml(r.symbol || '—')}</strong></td>
-        <td style="font-size:.72rem;color:#aaa;white-space:nowrap">${escHtml(DISC_MKT_LABEL[r.market] || r.market || '—')}</td>
+        <td style="font-size:.72rem;color:var(--text-secondary);white-space:nowrap">${escHtml(DISC_MKT_LABEL[r.market] || r.market || '—')}</td>
         <td style="color:${dirColor};font-weight:700;text-transform:uppercase">${escHtml(dir)}</td>
-        <td style="font-size:.72rem;color:#aaa">${escHtml(HORIZON_LABEL[r.horizon] || r.horizon || '—')}</td>
-        <td>${entry}</td>
-        <td>${fmtPx(r.target_price)}</td>
-        <td>${fmtPx(r.stop_price)}</td>
+        <td style="font-size:.72rem;color:var(--text-secondary)">${escHtml(HORIZON_LABEL[r.horizon] || r.horizon || '—')}</td>
+        <td>${escHtml(entry)}</td>
+        <td>${escHtml(fmtPx(r.target_price))}</td>
+        <td>${escHtml(fmtPx(r.stop_price))}</td>
         <td>${conf}</td>
         <td class="d-none d-md-table-cell">${chg}</td>
-        <td class="d-none d-md-table-cell" style="font-size:.72rem;color:#888;white-space:nowrap">${ts}</td>`;
+        <td class="d-none d-md-table-cell" style="font-size:.72rem;color:var(--text-muted);white-space:nowrap">${ts}</td>`;
       body.appendChild(tr);
   }
 }

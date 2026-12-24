@@ -12,21 +12,19 @@
     'use strict';
 
     // module key -> control-endpoint spellings the backend accepts.
-    // enable/disable exists only for the 3 env-mapped modules (and is
-    // in-process only — MB-33); restart is unsupported for polymarket.
     var CONTROLS = {
-        dex:          { pause: 'dex',          restart: 'dex',          dry: 'dex', enable: 'dex_trading' },
-        futures:      { pause: 'futures',      restart: 'futures',      dry: 'futures', enable: 'futures_trading' },
-        solana:       { pause: 'solana',       restart: 'solana',       dry: 'solana', enable: 'solana_strategies' },
+        dex:          { pause: 'dex',          restart: 'dex',          dry: 'dex' },
+        futures:      { pause: 'futures',      restart: 'futures',      dry: 'futures' },
+        solana:       { pause: 'solana',       restart: 'solana',       dry: 'solana' },
         sniper:       { pause: 'sniper',       restart: 'sniper',       dry: 'sniper' },
         arbitrage:    { pause: 'arbitrage',    restart: 'arbitrage',    dry: 'arbitrage' },
         copy_trading: { pause: 'copy_trading', restart: 'copy_trading', dry: 'copy_trading' },
         ai:           { pause: 'ai',           restart: 'ai',           dry: 'ai' },
-        polymarket:   { pause: 'polymarket' }
+        polymarket:   { pause: 'polymarket',   restart: 'polymarket' }
     };
 
     var STATUS_LABELS = {
-        live: 'LIVE', dry_run: 'DRY RUN', paused: 'PAUSED',
+        live: 'RUNNING', dry_run: 'RUNNING', paused: 'PAUSED',
         offline: 'OFFLINE', disabled: 'DISABLED',
         killswitch: 'KILLSWITCH', unknown: 'UNKNOWN'
     };
@@ -41,11 +39,6 @@
     var perfCache = {};
     var currentDays = 7;
 
-    function esc(s) {
-        return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
-            return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
-        });
-    }
 
     function fmtPnl(v, unit) {
         if (v === null || v === undefined || isNaN(v)) { return '—'; }
@@ -82,12 +75,12 @@
         }
         var html = mods.map(function (m) {
             var status = m.status || 'unknown';
-            var badge = '<span class="cc-badge ' + esc(status) + '">' +
-                (STATUS_LABELS[status] || esc(status)) + '</span>';
+            var badge = '<span class="cc-badge ' + (status === 'dry_run' || status === 'live' ? 'running' : escHtml(status)) + '">' +
+                (STATUS_LABELS[status] || escHtml(status)) + '</span>';
             var modeBadge = '';
             if (status !== 'disabled' && status !== 'unknown') {
                 modeBadge = m.dry_run
-                    ? '<span class="cc-badge dry_run" title="No live broadcasts">DRY</span>'
+                    ? '<span class="cc-badge dry_run" title="Paper trades only">DRY RUN</span>'
                     : '<span class="cc-badge live" title="Live capital at risk">LIVE</span>';
             }
             var pnlCells;
@@ -101,16 +94,16 @@
                 pnlCells =
                     metric('Today', fmtPnl(m.pnl_today, m.unit), pnlClass(m.pnl_today)) +
                     metric('7D', fmtPnl(m.pnl_7d, m.unit), pnlClass(m.pnl_7d)) +
-                    metric('All', fmtPnl(m.pnl_all, m.unit), pnlClass(m.pnl_all));
+                    metric('All' + (m.basis ? (m.basis === 'live' ? ' (real)' : ' (paper)') : ''), fmtPnl(m.pnl_all, m.unit), pnlClass(m.pnl_all));
             }
             var statCells =
                 metric('Win rate', m.win_rate === null || m.win_rate === undefined ? '—' : fmtNum(m.win_rate, 1) + '%', '') +
                 metric('Closed', m.trades_closed, '') +
                 metric('Open', m.open_positions === null || m.open_positions === undefined ? '—' : m.open_positions, '');
             return (
-                '<div class="cc-card" data-module="' + esc(m.key) + '">' +
+                '<div class="cc-card" data-module="' + escHtml(m.key) + '">' +
                   '<div class="cc-card-head">' +
-                    '<span class="name">' + esc(m.name) + '</span>' +
+                    '<span class="name">' + escHtml(m.name) + '</span>' +
                     '<span class="cc-badges">' + badge + modeBadge + '</span>' +
                   '</div>' +
                   '<div class="cc-metrics">' + pnlCells + '</div>' +
@@ -126,8 +119,8 @@
     }
 
     function metric(lbl, val, cls) {
-        return '<div class="cc-metric"><span class="lbl">' + esc(lbl) +
-            '</span><span class="val ' + cls + '">' + val + '</span></div>';
+        return '<div class="cc-metric"><span class="lbl">' + escHtml(lbl) +
+            '</span><span class="val ' + escHtml(cls) + '">' + escHtml(val) + '</span></div>';
     }
 
     function actionButtons(m) {
@@ -151,25 +144,13 @@
                 m.dry_run ? 'Go LIVE' : 'Go DRY',
                 'Flips the DB dry_run flag. Takes effect after the module restarts.'));
         }
-        if (c.enable) {
-            // Honest semantics: flips the dashboard-process env flag only
-            // (MB-33) — the orchestrator subprocess is unaffected until
-            // its next start. Pause is the cross-process halt.
-            if (m.enabled) {
-                b.push(btn('disable', c.enable, 'warn', 'fa-power-off', 'Disable',
-                    'Clears the enable flag in the dashboard process (MB-33: .env and running subprocesses unaffected; use Pause to halt live writes now).'));
-            } else {
-                b.push(btn('enable', c.enable, 'ok', 'fa-power-off', 'Enable',
-                    'Sets the enable flag in the dashboard process (MB-33: .env unaffected; the orchestrator spawns the module on its next start).'));
-            }
-        }
         return b.join('');
     }
 
     function btn(action, target, cls, icon, label, title) {
         return '<button class="' + cls + '" data-action="' + action +
-            '" data-target="' + esc(target) + '" title="' + esc(title) + '">' +
-            '<i class="fas ' + icon + '"></i>' + esc(label) + '</button>';
+            '" data-target="' + escHtml(target) + '" title="' + escHtml(title) + '">' +
+            '<i class="fas ' + icon + '"></i>' + escHtml(label) + '</button>';
     }
 
     function bindActions(grid) {
@@ -184,7 +165,7 @@
         });
     }
 
-    function runAction(action, target, modKey, el) {
+    async function runAction(action, target, modKey, el) {
         var url = null, body = null, confirmMsg = null;
         if (action === 'pause') {
             url = '/api/modules/' + target + '/pause';
@@ -193,20 +174,14 @@
         } else if (action === 'restart') {
             url = '/api/modules/' + target + '/restart';
             confirmMsg = 'Restart ' + modKey + '? The orchestrator will respawn the subprocess.';
-        } else if (action === 'enable' || action === 'disable') {
-            url = '/api/modules/' + target + '/' + action;
-            confirmMsg = (action === 'disable' ? 'Disable ' : 'Enable ') + modKey +
-                '? This flips the dashboard-process flag only (running subprocesses are unaffected; use Pause for an immediate cross-process halt).';
         } else if (action === 'dry') {
             var goingLive = el.textContent.indexOf('LIVE') !== -1;
-            confirmMsg = goingLive
-                ? 'Switch ' + modKey + ' to LIVE mode? Real capital will be at risk after the module restarts.'
-                : 'Switch ' + modKey + ' to DRY RUN? Takes effect after the module restarts.';
+            confirmMsg = 'Switch ' + modKey + ' to DRY RUN? Takes effect after the module restarts.';
             url = '/api/modules/' + target + '/dry-run';
             body = JSON.stringify({ dry_run: !goingLive });
         }
         if (!url) { return; }
-        if (confirmMsg && !window.confirm(confirmMsg)) { return; }
+        if (goingLive ? !(await confirmGoLive(modKey)) : confirmMsg && !(await uiConfirm(confirmMsg))) { return; }
         el.disabled = true;
         fetch(url, {
             method: 'POST',
@@ -214,10 +189,10 @@
             body: body
         }).then(function (r) { return r.json().catch(function () { return {}; }); })
           .then(function (data) {
-              if (data && data.note) { console.info('[control-center]', data.note); }
+              showToast(data.success ? 'success' : 'error', data.success ? data.note || 'Done' : data.error || 'The request failed');
               return loadOverview();
           })
-          .catch(function (e) { console.error('[control-center] action failed', e); })
+          .catch(function (e) { showToast('error', 'The request failed: ' + e.message); })
           .then(function () { el.disabled = false; });
     }
 
@@ -231,7 +206,7 @@
             .catch(function (e) {
                 var state = document.getElementById('cc-overview-state');
                 state.className = 'cc-state error';
-                state.innerHTML = 'Could not load module overview (' + esc(e.message) +
+                state.innerHTML = 'Could not load module overview (' + escHtml(e.message) +
                     ') <button type="button" id="cc-retry-overview">Retry</button>';
                 state.style.display = 'block';
                 var rb = document.getElementById('cc-retry-overview');
@@ -288,26 +263,26 @@
             return;
         }
         tbody.innerHTML = mods.map(function (m) {
-            var mode = overviewMode(m.key);
+            var mode = m.basis ? bookBadge(m.basis) : overviewMode(m.key);
             if (m.pnl_available === false) {
                 return '<tr>' +
-                    '<td>' + esc(m.name) + '</td>' +
+                    '<td>' + escHtml(m.name) + '</td>' +
                     '<td>SHADOW</td>' +
-                    '<td class="num">' + (m.trades || 0) + '</td>' +
+                    '<td class="num">' + (escHtml(m.trades || 0)) + '</td>' +
                     '<td class="num" colspan="5">simulated only — avg expected edge ' +
                         (m.avg_edge_bps !== undefined ? fmtNum(m.avg_edge_bps, 1) + ' bps' : '—') + '</td>' +
                     '<td class="num">—</td>' +
                 '</tr>';
             }
             return '<tr>' +
-                '<td>' + esc(m.name) + '</td>' +
+                '<td>' + escHtml(m.name) + '</td>' +
                 '<td>' + mode + '</td>' +
-                '<td class="num">' + (m.trades || 0) + '</td>' +
-                '<td class="num ' + pnlClass(m.total_pnl) + '">' + fmtPnl(m.total_pnl, m.unit) + '</td>' +
+                '<td class="num">' + (escHtml(m.trades || 0)) + '</td>' +
+                '<td class="num ' + pnlClass(m.total_pnl) + '">' + escHtml(fmtPnl(m.total_pnl, m.unit)) + '</td>' +
                 '<td class="num">' + (m.win_rate === null ? '—' : fmtNum(m.win_rate, 1) + '%') + '</td>' +
-                '<td class="num ' + pnlClass(m.expectancy) + '">' + fmtPnl(m.expectancy, m.unit) + '</td>' +
+                '<td class="num ' + pnlClass(m.expectancy) + '">' + escHtml(fmtPnl(m.expectancy, m.unit)) + '</td>' +
                 '<td class="num">' + fmtNum(m.profit_factor, 2) + '</td>' +
-                '<td class="num">' + (m.max_drawdown === null ? '—' : fmtNum(m.max_drawdown, 4) + ' ' + esc(m.unit)) + '</td>' +
+                '<td class="num">' + (m.max_drawdown === null ? '—' : fmtNum(m.max_drawdown, 4) + ' ' + escHtml(m.unit)) + '</td>' +
                 '<td class="num">' + fmtNum(m.sharpe_per_trade, 2) + '</td>' +
             '</tr>';
         }).join('');
@@ -414,12 +389,12 @@
                             : new Date(d.created_at).toLocaleString();
                     }
                     return '<tr>' +
-                        '<td>' + esc(d.module) + '</td>' +
-                        '<td><span class="cc-meta-decision ' + cls + '">' + esc(d.decision) + '</span></td>' +
+                        '<td>' + escHtml(d.module) + '</td>' +
+                        '<td><span class="cc-meta-decision ' + escHtml(cls) + '">' + escHtml(d.decision) + '</span></td>' +
                         '<td class="num">' + (d.health_score === null ? '—' : fmtNum(d.health_score, 2)) + '</td>' +
                         '<td class="num">' + (d.confidence === null ? '—' : fmtNum(d.confidence, 2)) + '</td>' +
-                        '<td style="white-space:normal; max-width:380px; text-align:left;">' + esc(d.reason) + '</td>' +
-                        '<td>' + esc(when) + '</td>' +
+                        '<td style="white-space:normal; max-width:380px; text-align:left;">' + escHtml(d.reason) + '</td>' +
+                        '<td>' + escHtml(when) + '</td>' +
                     '</tr>';
                 }).join('');
                 section.style.display = 'block';

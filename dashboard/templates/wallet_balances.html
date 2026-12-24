@@ -3,68 +3,17 @@
 {% block title %}Wallet Balances{% endblock %}
 
 {% block extra_head %}
-<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 <style>
-    .page-container {
-        padding: 20px;
-        max-width: 1400px;
-        margin: 0 auto;
-    }
-
-    .page-header {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        margin-bottom: 24px;
-        flex-wrap: wrap;
-        gap: 16px;
-    }
-
-    .page-title {
-        font-size: 1.75rem;
-        font-weight: 700;
-        color: var(--text-primary);
-        display: flex;
-        align-items: center;
-        gap: 12px;
-    }
-
-    .page-title i { color: #3b82f6; }
-
-    .page-subtitle {
-        color: var(--text-secondary);
-        font-size: 0.9rem;
-        margin-top: 4px;
-    }
-
     .last-updated {
         font-size: 0.75rem;
-        color: #6b7280;
+        color: var(--text-muted);
         margin-top: 4px;
     }
-
-    .btn {
-        display: inline-flex;
-        align-items: center;
-        gap: 6px;
-        padding: 10px 18px;
-        border-radius: 8px;
-        font-size: 0.875rem;
-        font-weight: 500;
-        cursor: pointer;
-        border: none;
-        transition: all 0.2s;
-        text-decoration: none;
-    }
-
-    .btn-primary { background: linear-gradient(135deg, #3b82f6, #2563eb); color: white; }
-    .btn-secondary { background: var(--metric-bg); color: var(--text-primary); border: 1px solid var(--border-color); }
-    .btn:hover { transform: translateY(-2px); box-shadow: 0 4px 12px rgba(0,0,0,0.15); }
 
     /* Total Portfolio Card */
     .total-portfolio-card {
-        background: linear-gradient(135deg, #1e3a5f 0%, #0d1b2a 100%);
-        border: 2px solid #3b82f6;
+        background: #1e3a5f;
+        border: 2px solid var(--accent-primary);
         border-radius: 16px;
         padding: 28px;
         margin-bottom: 24px;
@@ -79,12 +28,12 @@
         left: 0;
         right: 0;
         height: 3px;
-        background: linear-gradient(90deg, #3b82f6, #8b5cf6, #10b981);
+        background: var(--solid-primary);
     }
 
     .total-label {
         font-size: 0.8rem;
-        color: #94a3b8;
+        color: var(--text-secondary);
         text-transform: uppercase;
         letter-spacing: 1px;
         margin-bottom: 6px;
@@ -93,7 +42,7 @@
     .total-value {
         font-size: 2.5rem;
         font-weight: 800;
-        color: #f8fafc;
+        color: var(--text-primary);
         margin-bottom: 12px;
     }
 
@@ -111,32 +60,21 @@
 
     .breakdown-label {
         font-size: 0.7rem;
-        color: #94a3b8;
+        color: var(--text-secondary);
         margin-bottom: 2px;
     }
 
     .breakdown-value {
         font-size: 1.1rem;
         font-weight: 700;
-        color: #f8fafc;
+        color: var(--text-primary);
     }
 
     /* Wallet Cards Section */
-    .section-title {
-        font-size: 1.1rem;
-        font-weight: 600;
-        color: var(--text-primary);
-        margin-bottom: 16px;
-        display: flex;
-        align-items: center;
-        gap: 8px;
-    }
-
-    .section-title i { color: #3b82f6; font-size: 0.95rem; }
 
     .wallets-grid {
         display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(350px, 1fr));
+        grid-template-columns: repeat(auto-fit, minmax(min(100%, 350px), 1fr));
         gap: 16px;
         margin-bottom: 24px;
     }
@@ -150,7 +88,7 @@
     }
 
     .wallet-card:hover {
-        border-color: #3b82f6;
+        border-color: var(--accent-primary);
         transform: translateY(-2px);
         box-shadow: 0 4px 12px rgba(0,0,0,0.1);
     }
@@ -183,7 +121,7 @@
     .chain-icon.polygon { background: rgba(130, 71, 229, 0.2); color: #8247e5; }
     .chain-icon.arbitrum { background: rgba(40, 160, 240, 0.2); color: #28a0f0; }
     .chain-icon.base { background: rgba(0, 82, 255, 0.2); color: #0052ff; }
-    .chain-icon.solana { background: rgba(153, 69, 255, 0.2); color: #9945ff; }
+    .chain-icon.solana { background: rgba(153, 69, 255, 0.2); color: var(--accent-primary); }
 
     .chain-name {
         font-size: 1rem;
@@ -235,7 +173,7 @@
     .wallet-address {
         font-family: 'JetBrains Mono', 'Fira Code', monospace;
         font-size: 0.8rem;
-        color: #3b82f6;
+        color: var(--accent-primary);
         background: rgba(59, 130, 246, 0.1);
         padding: 8px 10px;
         border-radius: 6px;
@@ -252,33 +190,6 @@
     .address-actions {
         display: flex;
         gap: 6px;
-    }
-
-    .icon-btn {
-        width: 32px;
-        height: 32px;
-        border-radius: 6px;
-        border: 1px solid var(--border-color);
-        background: var(--card-bg);
-        color: var(--text-secondary);
-        cursor: pointer;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        transition: all 0.2s;
-        text-decoration: none;
-    }
-
-    .icon-btn:hover {
-        background: #3b82f6;
-        color: white;
-        border-color: #3b82f6;
-    }
-
-    .icon-btn.copied {
-        background: #10b981;
-        color: white;
-        border-color: #10b981;
     }
 
     /* Explorer Links */
@@ -304,8 +215,8 @@
     }
 
     .explorer-link:hover {
-        color: #3b82f6;
-        border-color: #3b82f6;
+        color: var(--accent-primary);
+        border-color: var(--accent-primary);
         background: rgba(59, 130, 246, 0.1);
     }
 
@@ -314,23 +225,6 @@
     }
 
     /* Charts */
-    .charts-row {
-        display: grid;
-        grid-template-columns: repeat(2, 1fr);
-        gap: 20px;
-        margin-bottom: 24px;
-    }
-
-    @media (max-width: 900px) {
-        .charts-row { grid-template-columns: 1fr; }
-    }
-
-    .chart-card {
-        background: var(--card-bg);
-        border: 1px solid var(--border-color);
-        border-radius: 12px;
-        padding: 20px;
-    }
 
     .chart-container {
         position: relative;
@@ -338,15 +232,10 @@
     }
 
     /* Loading State */
-    .loading-state {
-        text-align: center;
-        padding: 60px 20px;
-        color: var(--text-secondary);
-    }
 
     .loading-spinner {
         border: 3px solid var(--border-color);
-        border-top: 3px solid #3b82f6;
+        border-top: 3px solid var(--accent-primary);
         border-radius: 50%;
         width: 40px;
         height: 40px;
@@ -364,7 +253,7 @@
         position: fixed;
         bottom: 20px;
         right: 20px;
-        background: #10b981;
+        background: var(--solid-success);
         color: white;
         padding: 12px 20px;
         border-radius: 8px;
@@ -383,20 +272,14 @@
     }
 
     [data-theme="dark"] {
-        --card-bg: #1f2937;
-        --border-color: #374151;
-        --text-primary: #f9fafb;
-        --text-secondary: #9ca3af;
-        --metric-bg: #111827;
+        --card-bg: var(--bg-secondary);
+        --border-color: var(--border-color);
+        --text-primary: var(--text-primary);
+        --text-secondary: var(--text-secondary);
+        --metric-bg: var(--bg-primary);
     }
 
-    [data-theme="light"] {
-        --card-bg: #ffffff;
-        --border-color: #e5e7eb;
-        --text-primary: #111827;
-        --text-secondary: #6b7280;
-        --metric-bg: #f3f4f6;
-    }
+
 </style>
 {% endblock %}
 
@@ -466,7 +349,7 @@
 </div>
 
 <!-- Toast -->
-<div class="toast" id="toast"></div>
+
 
 <script>
 let distributionChart = null;
@@ -475,7 +358,7 @@ let barChart = null;
 const CHAIN_CONFIG = {
     'ETHEREUM': { name: 'Ethereum', icon: 'fab fa-ethereum', class: 'ethereum', network: 'Mainnet', symbol: 'ETH', explorer: 'https://etherscan.io/address/' },
     'BSC': { name: 'BNB Chain', icon: 'fas fa-coins', class: 'bsc', network: 'BSC Mainnet', symbol: 'BNB', explorer: 'https://bscscan.com/address/' },
-    'POLYGON': { name: 'Polygon', icon: 'fas fa-hexagon', class: 'polygon', network: 'Polygon PoS', symbol: 'MATIC', explorer: 'https://polygonscan.com/address/' },
+    'POLYGON': { name: 'Polygon', icon: 'fas fa-draw-polygon', class: 'polygon', network: 'Polygon PoS', symbol: 'MATIC', explorer: 'https://polygonscan.com/address/' },
     'ARBITRUM': { name: 'Arbitrum', icon: 'fas fa-bolt', class: 'arbitrum', network: 'Arbitrum One', symbol: 'ETH', explorer: 'https://arbiscan.io/address/' },
     'BASE': { name: 'Base', icon: 'fas fa-circle', class: 'base', network: 'Base Mainnet', symbol: 'ETH', explorer: 'https://basescan.org/address/' },
     'SOLANA': { name: 'Solana', icon: 'fas fa-sun', class: 'solana', network: 'Mainnet', symbol: 'SOL', explorer: 'https://solscan.io/account/' },
@@ -576,39 +459,39 @@ function renderWalletCards(balances, wallets) {
         card.innerHTML = `
             <div class="wallet-header">
                 <div class="wallet-chain-info">
-                    <div class="chain-icon ${config.class}">
-                        <i class="${config.icon}"></i>
+                    <div class="chain-icon ${escHtml(config.class)}">
+                        <i class="${escHtml(config.icon)}"></i>
                     </div>
                     <div>
-                        <div class="chain-name">${config.name}</div>
-                        <div class="chain-network">${config.network}</div>
+                        <div class="chain-name">${escHtml(config.name)}</div>
+                        <div class="chain-network">${escHtml(config.network)}</div>
                     </div>
                 </div>
                 <div class="wallet-balance">
                     <div class="balance-usd">$${formatNumber(usdBalance)}</div>
-                    <div class="balance-native">${formatNumber(nativeBalance, 6)} ${config.symbol}</div>
+                    <div class="balance-native">${formatNumber(nativeBalance, 6)} ${escHtml(config.symbol)}</div>
                 </div>
             </div>
             ${evmAddress ? `
                 <div class="wallet-address-section">
                     <div class="address-label">Wallet Address</div>
                     <div class="address-row">
-                        <div class="wallet-address" onclick="copyAddress('${evmAddress}', this)" title="Click to copy">${evmAddress}</div>
+                        <div class="wallet-address" onclick="copyAddress('${escJs(evmAddress)}', this)" title="Click to copy">${escHtml(evmAddress)}</div>
                         <div class="address-actions">
-                            <button class="icon-btn" onclick="copyAddress('${evmAddress}', this)" title="Copy address">
+                            <button class="icon-btn" onclick="copyAddress('${escJs(evmAddress)}', this)" title="Copy address">
                                 <i class="fas fa-copy"></i>
                             </button>
-                            <a href="${config.explorer}${evmAddress}" target="_blank" class="icon-btn" title="View on Explorer">
+                            <a href="${safeUrl(config.explorer)}${escHtml(evmAddress)}" target="_blank" class="icon-btn" title="View on Explorer">
                                 <i class="fas fa-external-link-alt"></i>
                             </a>
                         </div>
                     </div>
                 </div>
                 <div class="explorer-links">
-                    <a href="${config.explorer}${evmAddress}" target="_blank" class="explorer-link">
+                    <a href="${safeUrl(config.explorer)}${escHtml(evmAddress)}" target="_blank" class="explorer-link">
                         <i class="fas fa-search"></i> View on ${config.name.includes('BSC') ? 'BscScan' : config.name.includes('Polygon') ? 'PolygonScan' : config.name.includes('Arbitrum') ? 'Arbiscan' : config.name.includes('Base') ? 'BaseScan' : 'Etherscan'}
                     </a>
-                    <a href="${config.explorer}${evmAddress}#tokentxns" target="_blank" class="explorer-link">
+                    <a href="${safeUrl(config.explorer)}${escHtml(evmAddress)}#tokentxns" target="_blank" class="explorer-link">
                         <i class="fas fa-coins"></i> Token Transfers
                     </a>
                 </div>
@@ -630,12 +513,12 @@ function renderWalletCards(balances, wallets) {
     solCard.innerHTML = `
         <div class="wallet-header">
             <div class="wallet-chain-info">
-                <div class="chain-icon ${solanaConfig.class}">
-                    <i class="${solanaConfig.icon}"></i>
+                <div class="chain-icon ${escHtml(solanaConfig.class)}">
+                    <i class="${escHtml(solanaConfig.icon)}"></i>
                 </div>
                 <div>
-                    <div class="chain-name">${solanaConfig.name}</div>
-                    <div class="chain-network">${solanaConfig.network}</div>
+                    <div class="chain-name">${escHtml(solanaConfig.name)}</div>
+                    <div class="chain-network">${escHtml(solanaConfig.network)}</div>
                 </div>
             </div>
             <div class="wallet-balance">
@@ -647,25 +530,25 @@ function renderWalletCards(balances, wallets) {
             <div class="wallet-address-section">
                 <div class="address-label">Wallet Address</div>
                 <div class="address-row">
-                    <div class="wallet-address" onclick="copyAddress('${solanaAddress}', this)" title="Click to copy">${solanaAddress}</div>
+                    <div class="wallet-address" onclick="copyAddress('${escJs(solanaAddress)}', this)" title="Click to copy">${escHtml(solanaAddress)}</div>
                     <div class="address-actions">
-                        <button class="icon-btn" onclick="copyAddress('${solanaAddress}', this)" title="Copy address">
+                        <button class="icon-btn" onclick="copyAddress('${escJs(solanaAddress)}', this)" title="Copy address">
                             <i class="fas fa-copy"></i>
                         </button>
-                        <a href="${solanaConfig.explorer}${solanaAddress}" target="_blank" class="icon-btn" title="View on Solscan">
+                        <a href="${safeUrl(solanaConfig.explorer)}${escHtml(solanaAddress)}" target="_blank" class="icon-btn" title="View on Solscan">
                             <i class="fas fa-external-link-alt"></i>
                         </a>
                     </div>
                 </div>
             </div>
             <div class="explorer-links">
-                <a href="${solanaConfig.explorer}${solanaAddress}" target="_blank" class="explorer-link">
+                <a href="${safeUrl(solanaConfig.explorer)}${escHtml(solanaAddress)}" target="_blank" class="explorer-link">
                     <i class="fas fa-search"></i> View on Solscan
                 </a>
-                <a href="${solanaConfig.explorer}${solanaAddress}#transfers" target="_blank" class="explorer-link">
+                <a href="${safeUrl(solanaConfig.explorer)}${escHtml(solanaAddress)}#transfers" target="_blank" class="explorer-link">
                     <i class="fas fa-exchange-alt"></i> Transactions
                 </a>
-                <a href="${solanaConfig.explorer}${solanaAddress}#tokenAccounts" target="_blank" class="explorer-link">
+                <a href="${safeUrl(solanaConfig.explorer)}${escHtml(solanaAddress)}#tokenAccounts" target="_blank" class="explorer-link">
                     <i class="fas fa-coins"></i> Token Holdings
                 </a>
             </div>
@@ -686,12 +569,12 @@ function renderWalletCards(balances, wallets) {
     solModCard.innerHTML = `
         <div class="wallet-header">
             <div class="wallet-chain-info">
-                <div class="chain-icon ${solModConfig.class}">
-                    <i class="${solModConfig.icon}"></i>
+                <div class="chain-icon ${escHtml(solModConfig.class)}">
+                    <i class="${escHtml(solModConfig.icon)}"></i>
                 </div>
                 <div>
-                    <div class="chain-name">${solModConfig.name}</div>
-                    <div class="chain-network">${solModConfig.network}</div>
+                    <div class="chain-name">${escHtml(solModConfig.name)}</div>
+                    <div class="chain-network">${escHtml(solModConfig.network)}</div>
                 </div>
             </div>
             <div class="wallet-balance">
@@ -703,25 +586,25 @@ function renderWalletCards(balances, wallets) {
             <div class="wallet-address-section">
                 <div class="address-label">Wallet Address</div>
                 <div class="address-row">
-                    <div class="wallet-address" onclick="copyAddress('${solanaModuleAddress}', this)" title="Click to copy">${solanaModuleAddress}</div>
+                    <div class="wallet-address" onclick="copyAddress('${escJs(solanaModuleAddress)}', this)" title="Click to copy">${escHtml(solanaModuleAddress)}</div>
                     <div class="address-actions">
-                        <button class="icon-btn" onclick="copyAddress('${solanaModuleAddress}', this)" title="Copy address">
+                        <button class="icon-btn" onclick="copyAddress('${escJs(solanaModuleAddress)}', this)" title="Copy address">
                             <i class="fas fa-copy"></i>
                         </button>
-                        <a href="${solModConfig.explorer}${solanaModuleAddress}" target="_blank" class="icon-btn" title="View on Solscan">
+                        <a href="${safeUrl(solModConfig.explorer)}${escHtml(solanaModuleAddress)}" target="_blank" class="icon-btn" title="View on Solscan">
                             <i class="fas fa-external-link-alt"></i>
                         </a>
                     </div>
                 </div>
             </div>
             <div class="explorer-links">
-                <a href="${solModConfig.explorer}${solanaModuleAddress}" target="_blank" class="explorer-link">
+                <a href="${safeUrl(solModConfig.explorer)}${escHtml(solanaModuleAddress)}" target="_blank" class="explorer-link">
                     <i class="fas fa-search"></i> View on Solscan
                 </a>
-                <a href="${solModConfig.explorer}${solanaModuleAddress}#transfers" target="_blank" class="explorer-link">
+                <a href="${safeUrl(solModConfig.explorer)}${escHtml(solanaModuleAddress)}#transfers" target="_blank" class="explorer-link">
                     <i class="fas fa-exchange-alt"></i> Transactions
                 </a>
-                <a href="${solModConfig.explorer}${solanaModuleAddress}#tokenAccounts" target="_blank" class="explorer-link">
+                <a href="${safeUrl(solModConfig.explorer)}${escHtml(solanaModuleAddress)}#tokenAccounts" target="_blank" class="explorer-link">
                     <i class="fas fa-coins"></i> Token Holdings
                 </a>
             </div>
@@ -864,18 +747,10 @@ async function copyAddress(address, element) {
     }
 }
 
-function showToast(message, isError = false) {
-    const toast = document.getElementById('toast');
-    toast.textContent = message;
-    toast.style.background = isError ? '#ef4444' : '#10b981';
-    toast.classList.add('show');
-    setTimeout(() => toast.classList.remove('show'), 3000);
-}
-
 function showError(message) {
     document.getElementById('loadingState').innerHTML = `
-        <i class="fas fa-exclamation-triangle" style="font-size: 2rem; color: #ef4444; margin-bottom: 16px;"></i>
-        <p>${message}</p>
+        <i class="fas fa-exclamation-triangle" style="font-size: 2rem; color: var(--accent-danger); margin-bottom: 16px;"></i>
+        <p>${escHtml(message)}</p>
         <button class="btn btn-primary" onclick="loadBalances()" style="margin-top: 16px;">
             <i class="fas fa-sync"></i> Retry
         </button>

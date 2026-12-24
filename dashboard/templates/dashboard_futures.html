@@ -3,14 +3,9 @@
 {% block title %}Futures Trading - Dashboard{% endblock %}
 
 {% block extra_head %}
-<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 <style>
-    .dashboard-container {
-        padding: 20px;
-    }
-
     .trading-status-banner {
-        background: linear-gradient(135deg, #f97316 0%, #dc2626 100%);
+        background: var(--accent-warning);
         border-radius: 12px;
         padding: 16px 24px;
         margin-bottom: 24px;
@@ -60,155 +55,14 @@
         gap: 12px;
     }
 
-    .trading-status-banner .btn-warning {
-        background: rgba(255,255,255,0.2);
-        border: 1px solid rgba(255,255,255,0.4);
-        color: white;
-    }
-
-    .trading-status-banner .btn-danger {
-        background: rgba(0,0,0,0.2);
-        border: 1px solid rgba(255,255,255,0.3);
-        color: white;
-    }
-
-    .trading-status-banner .btn:hover {
-        background: rgba(255,255,255,0.3);
-    }
-
-    .dashboard-header {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        margin-bottom: 30px;
-    }
-
-    .dashboard-title {
-        font-size: 2rem;
-        font-weight: 700;
-        color: var(--text-primary);
-    }
-
-    .dashboard-subtitle {
-        color: var(--text-secondary);
-        font-size: 1rem;
-        margin-top: 4px;
-    }
-
-    .stats-grid {
-        display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
-        gap: 20px;
-        margin-bottom: 30px;
-    }
-
-    .stat-card {
-        background: linear-gradient(145deg, var(--card-bg) 0%, rgba(31, 41, 55, 0.8) 100%);
-        border: 1px solid var(--border-color);
-        border-radius: 12px;
-        padding: 20px;
-        transition: all 0.3s ease;
-        position: relative;
-        overflow: hidden;
-    }
-
-    .stat-card::before {
-        content: '';
-        position: absolute;
-        top: 0;
-        left: 0;
-        right: 0;
-        height: 3px;
-        background: linear-gradient(90deg, #3b82f6, #8b5cf6);
-        opacity: 0;
-        transition: opacity 0.3s;
-    }
-
-    .stat-card:hover {
-        transform: translateY(-4px);
-        box-shadow: 0 12px 24px rgba(0, 0, 0, 0.3);
-        border-color: rgba(59, 130, 246, 0.3);
-    }
-
-    .stat-card:hover::before {
-        opacity: 1;
-    }
-
     .stat-card.pnl-card::before {
-        background: linear-gradient(90deg, #10b981, #059669);
+        background: var(--solid-success);
         opacity: 1;
     }
 
     .stat-card.winrate-card::before {
-        background: linear-gradient(90deg, #f59e0b, #d97706);
+        background: var(--accent-warning);
         opacity: 1;
-    }
-
-    .stat-label {
-        font-size: 0.875rem;
-        color: var(--text-secondary);
-        margin-bottom: 8px;
-        font-weight: 500;
-        text-transform: uppercase;
-        letter-spacing: 0.5px;
-    }
-
-    .stat-value {
-        font-size: 2rem;
-        font-weight: 700;
-        color: var(--text-primary);
-        margin-bottom: 4px;
-    }
-
-    .stat-change {
-        font-size: 0.875rem;
-        color: var(--text-tertiary);
-    }
-
-    .positive {
-        color: #10b981;
-    }
-
-    .negative {
-        color: #ef4444;
-    }
-
-    .section-card {
-        position: relative;
-        background: linear-gradient(145deg, #1e293b 0%, #0f172a 100%);
-        border: 2px solid #334155;
-        border-radius: 16px;
-        padding: 24px;
-        margin-bottom: 24px;
-        box-shadow: 0 4px 20px rgba(0, 0, 0, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.05);
-        transition: all 0.3s ease;
-        overflow: hidden;
-    }
-
-    .section-card:hover {
-        border-color: #475569;
-        box-shadow: 0 8px 30px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.08);
-        transform: translateY(-2px);
-    }
-
-    .section-card::before {
-        content: '';
-        position: absolute;
-        top: 0;
-        left: 0;
-        right: 0;
-        height: 1px;
-        background: linear-gradient(90deg, transparent, rgba(59, 130, 246, 0.3), transparent);
-    }
-
-    .section-title {
-        font-size: 1.25rem;
-        font-weight: 600;
-        color: var(--text-primary);
-        margin-bottom: 20px;
-        display: flex;
-        align-items: center;
-        gap: 10px;
     }
 
     .chart-container {
@@ -217,124 +71,16 @@
         margin-top: 20px;
     }
 
-    .table-responsive {
-        width: 100%;
-        overflow-x: auto;
-        -webkit-overflow-scrolling: touch;
-    }
-
-    .position-table {
-        width: 100%;
-        border-collapse: collapse;
-        min-width: 1000px;
-    }
-
-    .position-table th {
-        background: var(--metric-bg);
-        padding: 10px 8px;
-        text-align: left;
-        font-weight: 600;
-        color: var(--text-secondary);
-        font-size: 0.75rem;
-        text-transform: uppercase;
-        white-space: nowrap;
-    }
-
-    .position-table td {
-        padding: 10px 8px;
-        border-bottom: 1px solid var(--border-color);
-        white-space: nowrap;
-    }
-
-    .position-table tr:hover {
-        background: var(--metric-bg);
-    }
-
     /* Make Actions column sticky on right side */
-    .position-table th:last-child,
-    .position-table td:last-child {
-        position: sticky;
-        right: 0;
-        background: var(--card-bg);
-        z-index: 1;
-        box-shadow: -2px 0 4px rgba(0,0,0,0.1);
-    }
-
-    .position-table th:last-child {
-        background: var(--metric-bg);
-    }
-
-    .badge {
-        display: inline-block;
-        padding: 4px 8px;
-        border-radius: 4px;
-        font-size: 0.75rem;
-        font-weight: 600;
-    }
-
-    .badge-long {
-        background: #d1fae5;
-        color: #065f46;
-    }
-
-    .badge-short {
-        background: #fee2e2;
-        color: #991b1b;
-    }
-
-    .empty-state {
-        text-align: center;
-        padding: 40px;
-        color: var(--text-secondary);
-    }
-
-    .btn {
-        display: inline-flex;
-        align-items: center;
-        gap: 6px;
-        padding: 8px 16px;
-        border-radius: 6px;
-        font-size: 0.875rem;
-        font-weight: 500;
-        cursor: pointer;
-        border: none;
-        transition: all 0.2s;
-    }
-
-    .btn-danger {
-        background: #ef4444;
-        color: white;
-    }
-
-    .btn-danger:hover {
-        background: #dc2626;
-    }
-
-    .btn-danger:disabled {
-        background: #9ca3af;
-        cursor: not-allowed;
-    }
-
-    .btn-sm {
-        padding: 4px 10px;
-        font-size: 0.75rem;
-    }
-
-    .section-header {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        margin-bottom: 20px;
-    }
 
     .price-levels {
         font-size: 0.75rem;
         color: var(--text-secondary);
     }
 
-    .price-levels .sl { color: #ef4444; }
-    .price-levels .tp { color: #10b981; }
-    .price-levels .tsl { color: #8b5cf6; }
+    .price-levels .sl { color: var(--accent-danger); }
+    .price-levels .tp { color: var(--accent-success); }
+    .price-levels .tsl { color: var(--accent-primary); }
 
     .tp-levels-container {
         display: flex;
@@ -362,10 +108,10 @@
         font-size: 0.6rem;
     }
 
-    .tp-badge.tp1 { background: rgba(16, 185, 129, 0.2); color: #10b981; }
-    .tp-badge.tp2 { background: rgba(59, 130, 246, 0.2); color: #3b82f6; }
-    .tp-badge.tp3 { background: rgba(245, 158, 11, 0.2); color: #f59e0b; }
-    .tp-badge.tp4 { background: rgba(239, 68, 68, 0.2); color: #ef4444; }
+    .tp-badge.tp1 { background: rgba(16, 185, 129, 0.2); color: var(--accent-success); }
+    .tp-badge.tp2 { background: rgba(59, 130, 246, 0.2); color: var(--accent-primary); }
+    .tp-badge.tp3 { background: rgba(245, 158, 11, 0.2); color: var(--accent-warning); }
+    .tp-badge.tp4 { background: rgba(239, 68, 68, 0.2); color: var(--accent-danger); }
 
     .sl-tsl-container {
         display: flex;
@@ -375,11 +121,11 @@
     }
 
     .sl-tsl-container .sl {
-        color: #ef4444;
+        color: var(--accent-danger);
     }
 
     .sl-tsl-container .tsl {
-        color: #8b5cf6;
+        color: var(--accent-primary);
     }
 
     .exit-reason {
@@ -389,18 +135,18 @@
         background: var(--metric-bg);
     }
 
-    .exit-reason.tp_hit { background: #d1fae5; color: #065f46; }
-    .exit-reason.sl_hit { background: #fee2e2; color: #991b1b; }
-    .exit-reason.tsl_hit { background: #ede9fe; color: #5b21b6; }
-    .exit-reason.manual { background: #fef3c7; color: #92400e; }
+    .exit-reason.tp_hit { background: var(--soft-success); color: var(--accent-success); }
+    .exit-reason.sl_hit { background: var(--soft-danger); color: var(--accent-danger); }
+    .exit-reason.tsl_hit { background: var(--soft-primary); color: var(--accent-primary); }
+    .exit-reason.manual { background: var(--soft-warning); color: var(--accent-warning); }
 
     [data-theme="dark"] {
-        --card-bg: #1f2937;
-        --border-color: #374151;
-        --text-primary: #f9fafb;
-        --text-secondary: #d1d5db;
-        --text-tertiary: #9ca3af;
-        --metric-bg: #111827;
+        --card-bg: var(--bg-secondary);
+        --border-color: var(--border-color);
+        --text-primary: var(--text-primary);
+        --text-secondary: var(--text-secondary);
+        --text-tertiary: var(--text-secondary);
+        --metric-bg: var(--bg-primary);
     }
 
     /* Trading Status Card Styles */
@@ -445,12 +191,12 @@
 
     .status-icon.success {
         background: rgba(16, 185, 129, 0.2);
-        color: #10b981;
+        color: var(--accent-success);
     }
 
     .status-icon.danger {
         background: rgba(239, 68, 68, 0.2);
-        color: #ef4444;
+        color: var(--accent-danger);
     }
 
     .status-label {
@@ -464,11 +210,11 @@
     }
 
     .status-value.success {
-        color: #10b981;
+        color: var(--accent-success);
     }
 
     .status-value.danger {
-        color: #ef4444;
+        color: var(--accent-danger);
     }
 
     .reset-block-btn {
@@ -476,7 +222,7 @@
         border-radius: 6px;
         border: none;
         background: rgba(239, 68, 68, 0.2);
-        color: #ef4444;
+        color: var(--accent-danger);
         cursor: pointer;
         font-weight: 500;
         transition: all 0.2s;
@@ -497,7 +243,7 @@
     .block-reasons-title {
         font-size: 0.85rem;
         font-weight: 600;
-        color: #ef4444;
+        color: var(--accent-danger);
         margin-bottom: 8px;
         display: flex;
         align-items: center;
@@ -521,13 +267,13 @@
 
     .block-details {
         display: grid;
-        grid-template-columns: repeat(4, 1fr);
+        grid-template-columns: repeat(4, minmax(0, 1fr));
         gap: 12px;
     }
 
     @media (max-width: 768px) {
         .block-details {
-            grid-template-columns: repeat(2, 1fr);
+            grid-template-columns: repeat(2, minmax(0, 1fr));
         }
     }
 
@@ -562,7 +308,7 @@
     .block-duration-title {
         font-size: 0.85rem;
         font-weight: 600;
-        color: #f59e0b;
+        color: var(--accent-warning);
         margin-bottom: 4px;
         display: flex;
         align-items: center;
@@ -681,31 +427,6 @@
         </div>
     </div>
 
-    <!-- FUT-RM-09 (Wave 3): Funding Cost — predicted vs realized -->
-    <div class="section-card">
-        <div class="section-header">
-            <div class="section-title" style="margin-bottom: 0;">
-                <i class="fas fa-coins"></i>
-                Funding Cost (last <span id="funding-hours-label">24</span>h)
-            </div>
-            <div>
-                <select id="funding-hours-select" class="setting-select" onchange="loadFundingCost()" style="width:auto;">
-                    <option value="6">6h</option>
-                    <option value="12">12h</option>
-                    <option value="24" selected>24h</option>
-                    <option value="72">72h</option>
-                </select>
-            </div>
-        </div>
-        <div class="setting-description" style="margin-bottom:10px;">
-            Positive = cost to the book (you paid funding). Negative = revenue.
-            Realized populates after the exchange-income importer ships.
-        </div>
-        <div class="chart-container">
-            <canvas id="fundingCostChart"></canvas>
-        </div>
-    </div>
-
     <!-- FUT-RM-09b (Wave 4): Per-symbol 24h forward funding-cost forecast -->
     <div class="section-card">
         <div class="section-header">
@@ -792,7 +513,7 @@
             <i class="fas fa-inbox" style="font-size: 3rem; margin-bottom: 16px; display: block;"></i>
             <p>No trades yet. Trade history will appear here once trading begins.</p>
         </div>
-        <table class="position-table" id="trades-table" style="display: none;">
+        <div class="table-responsive"><table class="position-table" id="trades-table" style="display: none;">
             <thead>
                 <tr>
                     <th>Symbol</th>
@@ -807,7 +528,7 @@
             </thead>
             <tbody id="tradesTableBody">
             </tbody>
-        </table>
+        </table></div>
     </div>
 </div>
 
@@ -821,8 +542,8 @@ const pnlChart = new Chart(ctx, {
         datasets: [{
             label: 'P&L ($)',
             data: [],
-            borderColor: '#8b5cf6',
-            backgroundColor: 'rgba(139, 92, 246, 0.1)',
+            borderColor: '#5b9bff',
+            backgroundColor: 'rgba(91, 155, 255, 0.1)',
             fill: true,
             tension: 0.4
         }]
@@ -852,70 +573,6 @@ const pnlChart = new Chart(ctx, {
     }
 });
 
-// FUT-RM-09: Funding Cost chart (predicted vs realized)
-let fundingCostChart = null;
-function initFundingCostChart() {
-    const el = document.getElementById('fundingCostChart');
-    if (!el) return;
-    const fctx = el.getContext('2d');
-    fundingCostChart = new Chart(fctx, {
-        type: 'bar',
-        data: {
-            labels: [],
-            datasets: [
-                {
-                    label: 'Predicted ($)',
-                    data: [],
-                    backgroundColor: 'rgba(139, 92, 246, 0.6)',
-                    borderColor: '#8b5cf6',
-                    borderWidth: 1,
-                },
-                {
-                    label: 'Realized ($)',
-                    data: [],
-                    backgroundColor: 'rgba(16, 185, 129, 0.6)',
-                    borderColor: '#10b981',
-                    borderWidth: 1,
-                },
-            ],
-        },
-        options: {
-            responsive: true,
-            maintainAspectRatio: false,
-            plugins: { legend: { display: true, position: 'top' } },
-            scales: {
-                y: { beginAtZero: true, grid: { color: 'rgba(0,0,0,0.05)' } },
-                x: { grid: { display: false } },
-            },
-        },
-    });
-}
-async function loadFundingCost() {
-    if (!fundingCostChart) initFundingCostChart();
-    if (!fundingCostChart) return;
-    const sel = document.getElementById('funding-hours-select');
-    const lbl = document.getElementById('funding-hours-label');
-    const hours = sel ? parseInt(sel.value, 10) || 24 : 24;
-    if (lbl) lbl.textContent = String(hours);
-    try {
-        const resp = await fetch('/api/futures/funding-cost?hours=' + hours);
-        if (!resp.ok) return;
-        const data = await resp.json();
-        if (!data.success || !data.buckets) return;
-        const labels = data.buckets.map(b => {
-            const d = new Date(b.hour);
-            // HH:00 form for compact axis
-            return ('0' + d.getHours()).slice(-2) + ':00';
-        });
-        fundingCostChart.data.labels = labels;
-        fundingCostChart.data.datasets[0].data = data.buckets.map(b => Number(b.predicted_usd || 0));
-        fundingCostChart.data.datasets[1].data = data.buckets.map(b => Number(b.realized_usd  || 0));
-        fundingCostChart.update();
-    } catch (e) {
-        console.debug('Could not load funding-cost chart:', e);
-    }
-}
-
 // FUT-RM-09b: Per-symbol 24h forward funding-cost forecast
 async function loadFundingForecast() {
     try {
@@ -929,8 +586,7 @@ async function loadFundingForecast() {
         if (windowEl) windowEl.textContent = String(data.window_hours || 24);
         const total = Number(data.total_forecast_usd || 0);
         if (totalEl) {
-            const sign = total >= 0 ? '' : '-';
-            totalEl.textContent = 'Total: ' + sign + '$' + Math.abs(total).toFixed(2);
+            totalEl.textContent = 'Total: ' + formatCurrency(total, 2);
             totalEl.style.color = total > 0 ? '#dc2626' : (total < 0 ? '#10b981' : '');
         }
         if (!body) return;
@@ -938,18 +594,14 @@ async function loadFundingForecast() {
             body.innerHTML = '<tr><td colspan="6" style="text-align:center;opacity:0.6;">No active funding snapshots yet.</td></tr>';
             return;
         }
-        const fmt = (v, d) => {
-            const n = Number(v || 0);
-            const s = n >= 0 ? '' : '-';
-            return s + '$' + Math.abs(n).toFixed(d == null ? 2 : d);
-        };
+        const fmt = (v, d) => formatCurrency(v || 0, d);
         const rowsHtml = data.rows.map(r => {
             const fc = Number(r.forecast_24h_usd || 0);
             const apr = Number(r.implied_apr_pct || 0);
             const fcColor = fc > 0 ? '#dc2626' : (fc < 0 ? '#10b981' : '');
             return '<tr>' +
-                '<td><b>' + r.symbol + '</b></td>' +
-                '<td>' + r.side + '</td>' +
+                '<td><b>' + escHtml(r.symbol) + '</b></td>' +
+                '<td>' + escHtml(r.side) + '</td>' +
                 '<td>' + fmt(r.notional_usd) + '</td>' +
                 '<td>' + fmt(r.per_interval_usd, 4) + '</td>' +
                 '<td style="color:' + fcColor + ';font-weight:600;">' + fmt(fc) + '</td>' +
@@ -973,9 +625,6 @@ async function loadFuturesData() {
                 updateStats(data.futures);
             }
         }
-
-        // FUT-RM-09: refresh funding cost widget alongside main data.
-        loadFundingCost();
         // FUT-RM-09b: refresh per-symbol forward forecast next to it.
         loadFundingForecast();
 
@@ -995,7 +644,7 @@ async function loadFuturesData() {
         if (tradesResponse.ok) {
             const tradesData = await tradesResponse.json();
             if (tradesData.success && tradesData.trades) {
-                updateStatsFromTrades(tradesData.trades);
+                updateStatsFromTrades(oneBook(tradesData.trades, () => { loadFuturesData(); loadPerformanceChart(); }));
             }
         }
 
@@ -1026,7 +675,7 @@ function updateStatsFromTrades(trades) {
 
     // Update Total P&L from historical trades
     const pnlEl = document.getElementById('stat-pnl');
-    pnlEl.textContent = `$${totalPnl.toFixed(2)}`;
+    pnlEl.textContent = formatCurrency(totalPnl, 2);
     pnlEl.className = 'stat-value ' + (totalPnl >= 0 ? 'positive' : 'negative');
 
     // Update Win Rate from historical trades
@@ -1039,13 +688,13 @@ function updateStatsFromTrades(trades) {
 // Load and update Performance History chart
 async function loadPerformanceChart() {
     try {
-        const response = await fetch('/api/futures/trades?limit=50');
+        const response = await fetch('/api/futures/trades?limit=1000');
         if (!response.ok) return;
         const data = await response.json();
+        const book = oneBook(data.trades, () => { loadFuturesData(); loadPerformanceChart(); });
 
-        if (data.success && data.trades && data.trades.length > 0) {
-            // Calculate cumulative P&L from trades
-            const trades = data.trades.slice().reverse(); // Oldest first
+        if (book.length) {
+            const trades = book.slice(0, 200).reverse(); // Oldest first
             let cumPnl = 0;
             const labels = [];
             const pnlData = [];
@@ -1146,10 +795,10 @@ function updatePositions(positions) {
         // Build SL/TSL display
         let slTslHtml = '<div class="sl-tsl-container">';
         if (stopLoss) {
-            slTslHtml += `<div><span class="sl">SL: $${parseFloat(stopLoss).toFixed(4)}</span></div>`;
+            slTslHtml += `<div><span class="sl">SL: ${formatCurrency(parseFloat(stopLoss), 4)}</span></div>`;
         }
         if (trailingStopPrice) {
-            slTslHtml += `<div><span class="tsl">TSL: $${parseFloat(trailingStopPrice).toFixed(4)}</span></div>`;
+            slTslHtml += `<div><span class="tsl">TSL: ${formatCurrency(parseFloat(trailingStopPrice), 4)}</span></div>`;
         } else if (trailingStopEnabled) {
             // TSL enabled but not yet active (price hasn't moved enough)
             const trackPrice = side === 'long' ? highestPrice : lowestPrice;
@@ -1169,9 +818,9 @@ function updatePositions(positions) {
                 const icon = tp.hit ? '✓' : '○';
                 tpHtml += `
                     <div class="tp-level ${hitClass}">
-                        <span class="tp-badge tp${tp.level}">TP${tp.level}</span>
-                        <span>$${parseFloat(tp.price).toFixed(4)}</span>
-                        <span style="color: #9ca3af;">(${tp.size_pct}%)</span>
+                        <span class="tp-badge tp${escHtml(tp.level)}">TP${escHtml(tp.level)}</span>
+                        <span>${formatCurrency(parseFloat(tp.price), 4)}</span>
+                        <span style="color: var(--text-secondary);">(${escHtml(tp.size_pct)}%)</span>
                         <span>${icon}</span>
                     </div>
                 `;
@@ -1179,25 +828,25 @@ function updatePositions(positions) {
             tpHtml += '</div>';
         } else if (pos.take_profit) {
             // Fallback to single TP if no tp_levels
-            tpHtml = `<span class="tp">$${parseFloat(pos.take_profit).toFixed(4)}</span>`;
+            tpHtml = `<span class="tp">${formatCurrency(parseFloat(pos.take_profit), 4)}</span>`;
         } else {
             tpHtml = '-';
         }
 
         return `
             <tr>
-                <td><strong>${symbol}</strong></td>
-                <td><span class="badge badge-${side}">${side.toUpperCase()}</span></td>
+                <td><strong>${escHtml(symbol)}</strong></td>
+                <td><span class="badge badge-${escHtml(side)}">${escHtml(side.toUpperCase())}</span></td>
                 <td>${parseFloat(size).toFixed(6)}</td>
-                <td>$${parseFloat(notionalValue).toFixed(2)}</td>
-                <td>${leverage}x</td>
+                <td>${formatCurrency(parseFloat(notionalValue), 2)}</td>
+                <td>${escHtml(leverage)}x</td>
                 <td>$${parseFloat(entryPrice).toLocaleString()}</td>
                 <td>$${parseFloat(currentPrice).toLocaleString()}</td>
                 <td class="price-levels">${slTslHtml}</td>
                 <td>${tpHtml}</td>
-                <td class="${pnlUsd >= 0 ? 'positive' : 'negative'}">$${pnlUsd.toFixed(2)} (${pnlPct.toFixed(2)}%)</td>
+                <td class="${pnlUsd >= 0 ? 'positive' : 'negative'}">${formatCurrency(pnlUsd, 2)} (${pnlPct.toFixed(2)}%)</td>
                 <td>
-                    <button class="btn btn-danger btn-sm" onclick="closeFuturesPosition('${symbol}')" title="Close Position">
+                    <button class="btn btn-danger btn-sm" onclick="closeFuturesPosition('${escJs(symbol)}')" title="Close Position">
                         <i class="fas fa-times"></i> Close
                     </button>
                 </td>
@@ -1246,14 +895,14 @@ function updateTrades(trades) {
 
         return `
             <tr>
-                <td><strong>${trade.symbol}</strong></td>
-                <td><span class="badge badge-${trade.side}">${trade.side.toUpperCase()}</span></td>
+                <td><strong>${escHtml(trade.symbol)}</strong></td>
+                <td><span class="badge badge-${escHtml(trade.side)}">${escHtml(trade.side.toUpperCase())}</span></td>
                 <td>$${parseFloat(trade.entry_price).toLocaleString()}</td>
                 <td>$${parseFloat(trade.exit_price).toLocaleString()}</td>
-                <td class="${pnl >= 0 ? 'positive' : 'negative'}">$${pnl.toFixed(2)}</td>
+                <td class="${pnl >= 0 ? 'positive' : 'negative'}">${formatCurrency(pnl, 2)}</td>
                 <td class="${pnlPct >= 0 ? 'positive' : 'negative'}">${pnlPct.toFixed(2)}%</td>
                 <td>${exitReason}</td>
-                <td>${closedAt}</td>
+                <td>${escHtml(closedAt)}</td>
             </tr>
         `;
     }).join('');
@@ -1280,9 +929,9 @@ function formatExitReason(reason) {
     const info = reasonMap[reason];
     if (!info) {
         // Show the raw reason if not in map
-        return `<span class="exit-reason">${reason}</span>`;
+        return `<span class="exit-reason">${escHtml(reason)}</span>`;
     }
-    return `<span class="exit-reason ${info.class}">${info.label}</span>`;
+    return `<span class="exit-reason ${escHtml(info.class)}">${escHtml(info.label)}</span>`;
 }
 
 // Check trading status (blocked/unblocked)
@@ -1311,7 +960,7 @@ async function checkTradingStatus() {
             reasonEl.textContent = reason;
 
             // Show details
-            detailsEl.textContent = `Daily P&L: $${data.daily_pnl.toFixed(2)} | Limit: $${data.daily_loss_limit.toFixed(2)} | Consecutive Losses: ${data.consecutive_losses}`;
+            detailsEl.textContent = `Daily P&L: ${formatCurrency(data.daily_pnl, 2)} | Limit: ${formatCurrency(data.daily_loss_limit, 2)} | Consecutive Losses: ${data.consecutive_losses}`;
         } else {
             banner.classList.add('hidden');
         }
@@ -1322,7 +971,7 @@ async function checkTradingStatus() {
 
 // Unblock trading
 async function unblockTrading(resetType) {
-    if (!confirm(`Reset ${resetType === 'all' ? 'daily loss AND consecutive losses' : 'daily loss'} and unblock trading?`)) {
+    if (!(await uiConfirm(`Reset ${resetType === 'all' ? 'daily loss AND consecutive losses' : 'daily loss'} and unblock trading?`))) {
         return;
     }
 
@@ -1335,18 +984,18 @@ async function unblockTrading(resetType) {
 
         const data = await response.json();
         if (data.success) {
-            alert(`Trading unblocked! Previous daily P&L: $${data.previous_daily_pnl?.toFixed(2) || '0.00'}`);
+            notify(`Trading unblocked! Previous daily P&L: $${data.previous_daily_pnl?.toFixed(2) || '0.00'}`);
             loadFuturesData();
         } else {
-            alert('Error: ' + (data.error || 'Failed to unblock trading'));
+            notify('Error: ' + (data.error || 'Failed to unblock trading'));
         }
     } catch (error) {
-        alert('Failed to unblock trading: ' + error.message);
+        notify('Failed to unblock trading: ' + error.message);
     }
 }
 
 async function closeFuturesPosition(symbol) {
-    if (!confirm(`Close position ${symbol}?`)) return;
+    if (!(await uiConfirm(`Close position ${symbol}?`))) return;
 
     // Find and disable the button
     const rows = document.querySelectorAll('#positionsTableBody tr');
@@ -1369,18 +1018,18 @@ async function closeFuturesPosition(symbol) {
         });
         const data = await response.json();
         if (data.success) {
-            alert(data.message);
+            notify(data.message);
         } else if (response.status === 404 || data.already_closed) {
             // Position not found - show debug info
             const activeList = data.active_positions ? data.active_positions.join(', ') : 'unknown';
             console.error(`Close failed - Symbol: '${symbol}', Active: [${activeList}]`);
-            alert(`Position ${symbol} not found.\n\nActive positions: ${activeList}\n\nThe position may have been closed by TP/SL hit.`);
+            notify(`Position ${symbol} not found.\n\nActive positions: ${activeList}\n\nThe position may have been closed by TP/SL hit.`);
         } else {
-            alert('Error: ' + data.error);
+            notify('Error: ' + data.error);
         }
     } catch (error) {
         console.error('Failed to close position:', error);
-        alert('Connection error. The position may still be open. Refreshing...');
+        notify('Connection error. The position may still be open. Refreshing...');
     } finally {
         // Always refresh to show current state
         loadFuturesData();
@@ -1388,7 +1037,7 @@ async function closeFuturesPosition(symbol) {
 }
 
 async function closeAllPositions() {
-    if (!confirm('Close ALL positions?')) return;
+    if (!(await uiConfirm('Close ALL positions?'))) return;
 
     const btn = document.getElementById('closeAllBtn');
     btn.disabled = true;
@@ -1402,12 +1051,12 @@ async function closeAllPositions() {
         });
         const data = await response.json();
         if (data.success) {
-            alert(data.message);
+            notify(data.message);
         } else {
-            alert('Error: ' + data.error);
+            notify('Error: ' + data.error);
         }
     } catch (error) {
-        alert('Failed: ' + error.message);
+        notify('Failed: ' + error.message);
     } finally {
         btn.innerHTML = '<i class="fas fa-times-circle"></i> Close All';
         loadFuturesData();
@@ -1444,7 +1093,7 @@ async function loadTradingStatus() {
         } else {
             document.getElementById('tradingStatusContent').innerHTML = `
                 <div class="text-center text-danger">
-                    <i class="fas fa-exclamation-triangle"></i> ${data.error || 'Failed to load status'}
+                    <i class="fas fa-exclamation-triangle"></i> ${escHtml(data.error || 'Failed to load status')}
                 </div>
             `;
         }
@@ -1500,7 +1149,7 @@ function renderTradingStatus(data) {
                     ${reasons.map(reason => `
                         <li>
                             <i class="fas fa-times-circle"></i>
-                            ${reason}
+                            ${escHtml(reason)}
                         </li>
                     `).join('')}
                 </ul>
@@ -1513,35 +1162,35 @@ function renderTradingStatus(data) {
         <div class="block-details">
             <div class="block-detail-item">
                 <span class="block-detail-label">Capital</span>
-                <span class="block-detail-value">$${(data.capital || 0).toFixed(2)}</span>
+                <span class="block-detail-value">${formatCurrency(data.capital || 0, 2)}</span>
             </div>
             <div class="block-detail-item">
                 <span class="block-detail-label">Daily P&L</span>
-                <span class="block-detail-value ${(data.daily_pnl || 0) >= 0 ? 'positive' : 'negative'}">$${(data.daily_pnl || 0).toFixed(2)}</span>
+                <span class="block-detail-value ${(data.daily_pnl || 0) >= 0 ? 'positive' : 'negative'}">${formatCurrency(data.daily_pnl || 0, 2)}</span>
             </div>
             <div class="block-detail-item">
                 <span class="block-detail-label">Daily Loss Limit</span>
-                <span class="block-detail-value">$${(data.daily_loss_limit || 0).toFixed(2)}</span>
+                <span class="block-detail-value">${formatCurrency(data.daily_loss_limit || 0, 2)}</span>
             </div>
             <div class="block-detail-item">
                 <span class="block-detail-label">Positions</span>
-                <span class="block-detail-value">${data.active_positions || 0} / ${data.max_positions || 10}</span>
+                <span class="block-detail-value">${escHtml(data.active_positions || 0)} / ${escHtml(data.max_positions || 10)}</span>
             </div>
             <div class="block-detail-item">
                 <span class="block-detail-label">Consecutive Losses</span>
-                <span class="block-detail-value ${(data.consecutive_losses || 0) >= 4 ? 'text-danger' : ''}">${data.consecutive_losses || 0}</span>
+                <span class="block-detail-value ${(data.consecutive_losses || 0) >= 4 ? 'text-danger' : ''}">${escHtml(data.consecutive_losses || 0)}</span>
             </div>
             <div class="block-detail-item">
                 <span class="block-detail-label">Max Consecutive</span>
-                <span class="block-detail-value">${data.max_consecutive_losses || 5}</span>
+                <span class="block-detail-value">${escHtml(data.max_consecutive_losses || 5)}</span>
             </div>
             <div class="block-detail-item">
                 <span class="block-detail-label">Leverage</span>
-                <span class="block-detail-value">${data.leverage || 1}x</span>
+                <span class="block-detail-value">${escHtml(data.leverage || 1)}x</span>
             </div>
             <div class="block-detail-item">
                 <span class="block-detail-label">Mode</span>
-                <span class="block-detail-value">${data.mode || 'Unknown'}</span>
+                <span class="block-detail-value">${escHtml(data.mode || 'Unknown')}</span>
             </div>
         </div>
     `;
@@ -1592,8 +1241,8 @@ function renderReconcileExtras(data) {
                     <i class="fas fa-${isError ? 'exclamation-triangle' : 'exclamation-circle'}"></i>
                     ${isError ? 'RESTART OVER-CAP' : 'RESTART AT-CAP'}
                 </div>
-                <div style="font-size:0.85rem;">${alert.message}</div>
-                ${alert.timestamp ? `<div style="font-size:0.75rem; opacity:0.7; margin-top:4px;">at ${alert.timestamp}</div>` : ''}
+                <div style="font-size:0.85rem;">${escHtml(alert.message)}</div>
+                ${alert.timestamp ? `<div style="font-size:0.75rem; opacity:0.7; margin-top:4px;">at ${escHtml(alert.timestamp)}</div>` : ''}
             </div>
         `;
     }
@@ -1601,8 +1250,8 @@ function renderReconcileExtras(data) {
         html += `
             <div style="margin-top:10px; font-size:0.8rem; opacity:0.75;">
                 <i class="fas fa-rotate"></i>
-                Last position reconcile: ${data.last_reconcile_count ?? '?'} position(s)
-                seeded at ${data.last_reconcile_at}
+                Last position reconcile: ${escHtml(data.last_reconcile_count ?? '?')} position(s)
+                seeded at ${escHtml(data.last_reconcile_at)}
             </div>
         `;
     }
@@ -1639,7 +1288,7 @@ loadRuntimeBadge();
 setInterval(loadRuntimeBadge, 30000);
 
 async function resetFuturesTradingBlock() {
-    if (!confirm('Reset trading block and allow new trades?')) {
+    if (!(await uiConfirm('Reset trading block and allow new trades?'))) {
         return;
     }
 
@@ -1652,14 +1301,14 @@ async function resetFuturesTradingBlock() {
 
         const data = await response.json();
         if (data.success) {
-            alert('Trading block reset successfully!');
+            notify('Trading block reset successfully!');
             loadTradingStatus();
             loadFuturesData();
         } else {
-            alert('Error: ' + (data.error || 'Failed to reset block'));
+            notify('Error: ' + (data.error || 'Failed to reset block'));
         }
     } catch (error) {
-        alert('Failed to reset block: ' + error.message);
+        notify('Failed to reset block: ' + error.message);
     }
 }
 

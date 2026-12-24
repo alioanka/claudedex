@@ -1,71 +1,52 @@
-// dashboard/static/js/logs.js
-//
-// Renders /logs page. Calls /api/logs with operator-tunable filters:
-//   ?module=<name>  - one of dex, futures, solana, sniper, arbitrage,
-//                     copy_trading, ai, dashboard
-//   ?level=ERROR    - INFO / WARNING / ERROR / CRITICAL (server-side
-//                     simple substring filter)
-//   ?limit=N        - capped at 2000 server-side
-// Backend returns {success, data: [{module, file, timestamp, level, message}],
-// count}.
-//
-// Client-side: free-text search inside the message field.
-
-document.addEventListener('DOMContentLoaded', function () {
-    const logTableBody = document.getElementById('logTableBody');
-    const logSearch = document.getElementById('logSearch');
-    const logLevelFilter = document.getElementById('logLevelFilter');
-    const logModuleFilter = document.getElementById('logModuleFilter');
-
+// /logs: newest lines of the module log files. Module and level are filtered
+// on the server, the search box filters what was loaded.
+document.addEventListener('DOMContentLoaded', () => {
+    const $ = id => document.getElementById(id);
     let logs = [];
 
-    async function fetchLogs() {
+    // Most loggers write one JSON object per line; others write plain text.
+    // Access-log messages hold unescaped quotes, so the line is not always valid JSON.
+    function parse(row) {
+        const raw = row.message || '';
+        if (!raw.startsWith('{"timestamp"')) return row;
+        let entry;
         try {
-            const params = new URLSearchParams();
-            params.set('limit', '500');
-            const mod = logModuleFilter ? logModuleFilter.value : 'all';
-            const level = logLevelFilter ? logLevelFilter.value : 'all';
-            if (mod && mod !== 'all') params.set('module', mod);
-            if (level && level !== 'all') params.set('level', level);
-            const response = await apiGet(`/api/logs?${params.toString()}`);
-            if (response && response.success) {
-                logs = response.data || [];
-                renderLogs();
-            }
-        } catch (error) {
-            console.error('Failed to fetch logs:', error);
-            if (typeof showToast === 'function') showToast('error', 'Failed to load logs');
+            entry = JSON.parse(raw);
+        } catch (e) {
+            const m = raw.match(/^\{"timestamp": "([^"]*)", "level": "(\w+)".*?"message": "(.*?)"(?:, "module": |$)/);
+            if (!m) return row;
+            entry = { timestamp: m[1], level: m[2], message: m[3] };
+        }
+        return { ...row, timestamp: entry.timestamp, level: entry.level, message: entry.message + (entry.exception ? '\n' + entry.exception : '') };
+    }
+
+    function render() {
+        const term = $('logSearch').value.toLowerCase();
+        const rows = logs.filter(l => l.message.toLowerCase().includes(term));
+        $('logTableBody').innerHTML = rows.map(l => {
+            const level = (l.level || 'INFO').toUpperCase();
+            const tone = level === 'WARNING' ? 'warning' : level === 'ERROR' || level === 'CRITICAL' ? 'danger' : 'neutral';
+            return `<tr><td class="nowrap">${escHtml((l.timestamp || '').replace(/,\d+$/, ''))}</td>
+                <td>${escHtml(l.module)}</td><td><span class="badge badge-${tone}">${escHtml(level)}</span></td>
+                <td class="log-message">${escHtml(l.message)}</td></tr>`;
+        }).join('') || '<tr><td colspan="4" class="empty-state">No log lines match the filters.</td></tr>';
+    }
+
+    async function load() {
+        const q = new URLSearchParams({ limit: 500 });
+        if ($('logModuleFilter').value !== 'all') q.set('module', $('logModuleFilter').value);
+        if ($('logLevelFilter').value !== 'all') q.set('level', $('logLevelFilter').value);
+        try {
+            const res = await apiGet('/api/logs?' + q);
+            logs = (res.data || []).map(parse).map(l => ({ ...l, message: String(l.message || '') }));
+            render();
+        } catch (e) {
+            if (!logs.length) $('logTableBody').innerHTML = `<tr><td colspan="4" class="error-state">Logs could not be read: ${escHtml(e.message)}</td></tr>`;
         }
     }
 
-    function renderLogs() {
-        const searchTerm = (logSearch.value || '').toLowerCase();
-        const filtered = logs.filter(log =>
-            (log.message || '').toLowerCase().includes(searchTerm)
-        );
-
-        if (filtered.length === 0) {
-            logTableBody.innerHTML = '<tr><td colspan="4" class="text-center text-muted" style="padding:20px;">No logs match the current filters.</td></tr>';
-            return;
-        }
-
-        logTableBody.innerHTML = filtered.map(log => {
-            const lvl = (log.level || 'INFO').toUpperCase();
-            return `
-                <tr>
-                    <td style="white-space:nowrap;">${log.timestamp || ''}</td>
-                    <td><span class="badge badge-secondary">${log.module || ''}</span></td>
-                    <td><span class="log-level ${lvl.toLowerCase()}">${lvl}</span></td>
-                    <td style="font-family:monospace;font-size:0.85rem;">${log.message || ''}</td>
-                </tr>
-            `;
-        }).join('');
-    }
-
-    logSearch.addEventListener('input', renderLogs);
-    logLevelFilter.addEventListener('change', fetchLogs);  // re-fetch since level is server-side
-    if (logModuleFilter) logModuleFilter.addEventListener('change', fetchLogs);
-
-    fetchLogs();
-    setInterval(fetchLogs, 30000);  // 30s — was 10s, lighter on the DB
+    $('logSearch').oninput = render;
+    $('logLevelFilter').onchange = $('logModuleFilter').onchange = load;
+    load();
+    setInterval(() => { if (!document.hidden) load(); }, 30000);
 });

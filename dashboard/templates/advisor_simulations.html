@@ -1,30 +1,22 @@
 {% extends "base.html" %}
 {% block title %}Advisor — Simulations{% endblock %}
 
-{% block content %}
+{% block extra_css %}
 <style>
   .sim-summary-bar {
-    display:grid; grid-template-columns: repeat(auto-fit, minmax(140px,1fr)); gap:.8rem; margin-bottom:1.25rem;
+    display:grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 140px), 1fr)); gap:.8rem; margin-bottom:1.25rem;
   }
   .sim-stat {
     background:rgba(255,255,255,.04); border:1px solid rgba(255,255,255,.08);
     border-radius:10px; padding:.8rem 1rem; text-align:center;
   }
   .sim-stat .sv { font-size:1.45rem; font-weight:700; line-height:1.1; }
-  .sim-stat .sl { font-size:.7rem; text-transform:uppercase; letter-spacing:.05em; color:#666; margin-top:.2rem; }
+  .sim-stat .sl { font-size:.7rem; text-transform:uppercase; letter-spacing:.05em; color:var(--text-muted); margin-top:.2rem; }
 
-  .dir-badge { font-size:.68rem; font-weight:700; padding:.18rem .55rem; border-radius:20px; }
-  .dir-long    { background:rgba(0,227,150,.15); color:#00e396; }
-  .dir-short   { background:rgba(255,69,96,.15);  color:#ff4560; }
-  .dir-neutral { background:rgba(254,176,25,.15); color:#feb019; }
-
-  .status-open   { color:#00e396; font-weight:600; }
-  .status-closed { color:#888; }
-  .status-expired{ color:#feb019; }
-
-  .pnl-pos { color:#00e396; }
-  .pnl-neg { color:#ff4560; }
-  .pnl-zero{ color:#888; }
+  .status-open   { color:var(--accent-success); font-weight:600; }
+  .status-closed { color:var(--text-muted); }
+  .status-expired{ color:var(--accent-warning); }
+  .pnl-zero{ color:var(--text-muted); }
 
   .close-btn { font-size:.72rem; padding:.18rem .5rem; }
 
@@ -40,9 +32,9 @@
   }
   .chan-name { font-size:.92rem; font-weight:700; letter-spacing:.04em; text-transform:uppercase; }
   .chan-cap { font-size:.78rem; font-weight:700; padding:.2rem .6rem; border-radius:20px;
-              background:rgba(0,227,150,.12); color:#00e396; }
-  .chan-cap.full { background:rgba(255,69,96,.15); color:#ff4560; }
-  .chan-cap.warn { background:rgba(254,176,25,.15); color:#feb019; }
+              background:rgba(0,227,150,.12); color:var(--accent-success); }
+  .chan-cap.full { background:rgba(255,69,96,.15); color:var(--accent-danger); }
+  .chan-cap.warn { background:rgba(254,176,25,.15); color:var(--accent-warning); }
 
   /* Sticky table header so column captions stay visible while scrolling */
   .chan-scroll { max-height:420px; overflow:auto; }
@@ -57,7 +49,7 @@
     position:sticky; bottom:0; background:#15171d; font-weight:700;
     border-top:2px solid rgba(255,255,255,.12);
   }
-  .empty-row td { color:#777; font-style:italic; text-align:center; padding:1.1rem 0; }
+  .empty-row td { color:var(--text-muted); font-style:italic; text-align:center; padding:1.1rem 0; }
 
   /* Performance panel (dashboard v2) */
   .perf-grid {
@@ -65,24 +57,27 @@
   }
   .perf-chart-wrap { position:relative; height:240px; }
   .perf-stats {
-    display:grid; grid-template-columns: repeat(2,1fr); gap:.5rem;
+    display:grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap:.5rem;
   }
   .perf-tile {
     background:rgba(255,255,255,.03); border:1px solid rgba(255,255,255,.07);
     border-radius:8px; padding:.45rem .65rem;
   }
   .perf-tile .pv { font-size:.95rem; font-weight:700; line-height:1.15; }
-  .perf-tile .pl { font-size:.62rem; text-transform:uppercase; letter-spacing:.05em; color:#777; }
+  .perf-tile .pl { font-size:.62rem; text-transform:uppercase; letter-spacing:.05em; color:var(--text-muted); }
   .hz-chip {
     display:inline-block; font-size:.7rem; font-weight:600; padding:.2rem .55rem;
     border-radius:20px; background:rgba(255,255,255,.05); margin-right:.35rem; margin-top:.25rem;
   }
 
   @media (max-width:640px) {
-    .sim-summary-bar { grid-template-columns: repeat(2,1fr); }
+    .sim-summary-bar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .perf-grid { grid-template-columns: 1fr; }
   }
 </style>
+{% endblock %}
+
+{% block content %}
 
 <div class="container-fluid py-3">
   <div class="d-flex justify-content-between align-items-center mb-3">
@@ -264,7 +259,7 @@ async function loadSims() {
     const pnl = s.total_pnl_usd || 0;
     document.getElementById('ssOpen').textContent = s.total_open != null ? s.total_open : '—';
     const pnlEl = document.getElementById('ssPnl');
-    pnlEl.textContent = (pnl >= 0 ? '+' : '') + '$' + Math.abs(pnl).toFixed(2);
+    pnlEl.textContent = (pnl >= 0 ? '+' : '') + formatCurrency(pnl, 2);
     pnlEl.className = 'sv ' + (pnl > 0 ? 'text-success' : pnl < 0 ? 'text-danger' : 'text-muted');
     document.getElementById('ssWin').textContent = (s.win_rate != null ? s.win_rate : 0) + '%';
     document.getElementById('ssCap').textContent = capPerChannel;
@@ -277,15 +272,15 @@ async function loadSims() {
 }
 
 async function closeAllInChannel(channel) {
-  if (!confirm('Close ALL open sims in the "' + channel + '" channel?\n' +
-               'They are marked closed at their current price (dry-run — no real orders).')) return;
+  if (!(await uiConfirm('Close ALL open sims in the "' + channel + '" channel?\n' +
+               'They are marked closed at their current price (dry-run — no real orders).'))) return;
   try {
     const res = await fetch('/api/advisor/simulations/channel/' +
                             encodeURIComponent(channel) + '/close-all', {method: 'POST'});
     const j = await res.json();
-    if (j.success) { alert('Closed ' + j.closed + ' sim(s) in ' + channel + '.'); loadSims(); }
-    else { alert('Close-all failed: ' + (j.error || 'unknown')); }
-  } catch (e) { alert('Close-all error: ' + e); }
+    if (j.success) { notify('Closed ' + j.closed + ' sim(s) in ' + channel + '.'); loadSims(); }
+    else { notify('Close-all failed: ' + (j.error || 'unknown')); }
+  } catch (e) { notify('Close-all error: ' + e); }
 }
 
 function renderPanels() {
@@ -332,15 +327,15 @@ function renderChannelPanel(channel, rows) {
   let wrBadge = '';
   if (wr && wr.decided > 0 && wr.win_rate != null) {
     const wrColor = wr.win_rate >= 50 ? '#00e396' : wr.win_rate > 0 ? '#feb019' : '#ff4560';
-    wrBadge = `<span title="Realized win rate: ${wr.wins}/${wr.decided} decided sims profitable"
+    wrBadge = `<span title="Realized win rate: ${escHtml(wr.wins)}/${escHtml(wr.decided)} decided sims profitable"
                      style="font-size:.72rem;font-weight:700;padding:.2rem .55rem;border-radius:20px;
                             background:rgba(255,255,255,.05);color:${wrColor};">
-                 WR ${wr.win_rate}% <span style="color:#9aa0aa;font-weight:500;">(${wr.wins}/${wr.decided})</span>
+                 WR ${escHtml(wr.win_rate)}% <span style="color:#9aa0aa;font-weight:500;">(${escHtml(wr.wins)}/${escHtml(wr.decided)})</span>
                </span>`;
   } else {
     wrBadge = `<span title="No decided (closed/expired) sims yet for this channel"
                      style="font-size:.72rem;font-weight:600;padding:.2rem .55rem;border-radius:20px;
-                            background:rgba(255,255,255,.04);color:#777;">WR —</span>`;
+                            background:rgba(255,255,255,.04);color:var(--text-muted);">WR —</span>`;
   }
 
   let bodyRows = '';
@@ -355,11 +350,11 @@ function renderChannelPanel(channel, rows) {
   return `
     <div class="chan-panel">
       <div class="chan-head">
-        <span class="chan-name">${CHANNEL_ICONS[channel]||''} ${fmtChannel(channel)}</span>
+        <span class="chan-name">${CHANNEL_ICONS[channel]||''} ${escHtml(fmtChannel(channel))}</span>
         <span style="display:flex;align-items:center;gap:8px;">
           ${wrBadge}
-          <span class="${capCls}">${openCount}/${capPerChannel}</span>
-          ${openCount > 0 ? `<button onclick="closeAllInChannel('${channel}')" title="Close every open sim in this channel (dry-run)" style="font-size:11px;padding:2px 8px;background:#3a1f24;color:#ff6b6b;border:1px solid #5a2a30;border-radius:4px;cursor:pointer;">Close all</button>` : ''}
+          <span class="${capCls}">${openCount}/${escHtml(capPerChannel)}</span>
+          ${openCount > 0 ? `<button onclick="closeAllInChannel('${escJs(channel)}')" title="Close every open sim in this channel (dry-run)" style="font-size:11px;padding:2px 8px;background:#3a1f24;color:#ff6b6b;border:1px solid #5a2a30;border-radius:4px;cursor:pointer;">Close all</button>` : ''}
         </span>
       </div>
       <div class="chan-scroll">
@@ -394,23 +389,23 @@ function renderSimRow(r) {
     : (r.current_price != null ? fmtN(r.current_price) : '—');
   const ts = r.opened_at ? new Date(r.opened_at).toLocaleDateString() : '—';
   const actionCell = r.status === 'open'
-    ? `<button class="btn btn-danger close-btn" onclick="openCloseModal(${r.id})">
+    ? `<button class="btn btn-danger close-btn" onclick="openCloseModal(${escJs(r.id)})">
          <i class="fas fa-times-circle me-1"></i>Close</button>`
-    : `<span class="status-${r.status}" style="font-size:.72rem">${escHtml(r.close_reason||r.status)}</span>`;
+    : `<span class="status-${escHtml(r.status)}" style="font-size:.72rem">${escHtml(r.close_reason||r.status)}</span>`;
 
   return `
     <tr>
-      <td class="text-muted">${r.id}</td>
+      <td class="text-muted">${escHtml(r.id)}</td>
       <td><strong>${escHtml(r.symbol)}</strong></td>
-      <td><span class="dir-badge dir-${r.direction}">${dirLabel(r.direction)}</span></td>
+      <td><span class="dir-badge dir-${escHtml(r.direction)}">${dirLabel(r.direction)}</span></td>
       <td>${fmtN(r.entry_price)}</td>
       <td>${currentOrExit}</td>
-      <td style="color:#00e396">${fmtN(r.target_price)}</td>
-      <td style="color:#ff4560">${fmtN(r.stop_price)}</td>
+      <td style="color:var(--accent-success)">${fmtN(r.target_price)}</td>
+      <td style="color:var(--accent-danger)">${fmtN(r.stop_price)}</td>
       <td class="${pnlCls}">${pnlPct != null ? (pnlPct >= 0 ? '+':'') + pnlPct.toFixed(2) + '%' : '—'}</td>
       <td class="${pnlCls}">${pnlUsd != null ? (pnlUsd >= 0 ? '+$':'-$') + Math.abs(pnlUsd).toFixed(2) : '—'}</td>
       <td style="font-size:.75rem">${ts}</td>
-      <td><span class="badge bg-secondary">${r.horizon}</span></td>
+      <td><span class="badge bg-secondary">${escHtml(r.horizon)}</span></td>
       <td>${actionCell}</td>
     </tr>`;
 }
@@ -437,9 +432,9 @@ async function confirmClose() {
       bootstrap.Modal.getInstance(document.getElementById('closeSimModal')).hide();
       loadSims();
     } else {
-      alert('Error: ' + data.error);
+      notify('Error: ' + data.error);
     }
-  } catch(e) { alert('Request failed: ' + e.message); }
+  } catch(e) { notify('Request failed: ' + e.message); }
 }
 
 // ---------------------------------------------------------------------------
@@ -472,8 +467,8 @@ function renderPerf(data) {
   }
 
   const tile = (label, value, color) =>
-    `<div class="perf-tile"><div class="pv" style="color:${color || '#ddd'}">${value}</div>` +
-    `<div class="pl">${label}</div></div>`;
+    `<div class="perf-tile"><div class="pv" style="color:${escHtml(color || '#ddd')}">${escHtml(value)}</div>` +
+    `<div class="pl">${escHtml(label)}</div></div>`;
   const wr = o.win_rate != null
     ? o.win_rate + '% (' + (o.wins || 0) + '/' + (o.decided_count || 0) + ')' : '—';
   document.getElementById('perfStats').innerHTML =
@@ -495,9 +490,9 @@ function renderPerf(data) {
   for (const h of ['short','mid','long']) {
     const s = hz[h];
     chips += s
-      ? `<span class="hz-chip" title="${s.wins}/${s.decided} decided profitable; expectancy ${fmtUsd(s.expectancy_usd)}/sim"
-              style="color:${s.hit_rate >= 50 ? '#00e396' : s.hit_rate > 0 ? '#feb019' : '#ff4560'}">${h}: ${s.hit_rate}% (${s.wins}/${s.decided})</span>`
-      : `<span class="hz-chip" style="color:#777">${h}: —</span>`;
+      ? `<span class="hz-chip" title="${escHtml(s.wins)}/${escHtml(s.decided)} decided profitable; expectancy ${fmtUsd(s.expectancy_usd)}/sim"
+              style="color:${s.hit_rate >= 50 ? '#00e396' : s.hit_rate > 0 ? '#feb019' : '#ff4560'}">${escHtml(h)}: ${escHtml(s.hit_rate)}% (${escHtml(s.wins)}/${escHtml(s.decided)})</span>`
+      : `<span class="hz-chip" style="color:var(--text-muted)">${escHtml(h)}: —</span>`;
   }
   document.getElementById('perfHorizon').innerHTML =
     '<div class="text-muted text-uppercase" style="font-size:.62rem;letter-spacing:.05em">Hit rate by horizon</div>' + chips;
@@ -514,8 +509,8 @@ function renderPerf(data) {
       const p = byCh[c] || {};
       const cell = v => `<td style="color:${pnlColor(v)}">${fmtUsd(v)}</td>`;
       return `<tr><td><strong>${escHtml(fmtChannel(c))}</strong></td>` +
-        `<td>${p.decided_count != null ? p.decided_count : '—'}</td>` +
-        `<td>${p.win_rate != null ? p.win_rate + '%' : '—'}</td>` +
+        `<td>${p.decided_count != null ? escHtml(p.decided_count) : '—'}</td>` +
+        `<td>${p.win_rate != null ? escHtml(p.win_rate + '%') : '—'}</td>` +
         cell(p.avg_win_usd) + cell(p.avg_loss_usd) + cell(p.expectancy_usd) +
         cell(p.realized_pnl_usd) + cell(p.unrealized_pnl_usd) + cell(p.total_pnl_usd) + '</tr>';
     }).join('');
@@ -577,7 +572,6 @@ function fmtN(n) {
   if (f >= 1) return f.toFixed(4);
   return f.toFixed(6);
 }
-function escHtml(s) { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
 
 loadSims();
 loadPerf();

@@ -1,5 +1,32 @@
 {% extends "base.html" %}
 
+{% block extra_css %}
+<style>
+.gs-row { border: 1px solid var(--border-color); border-radius: 8px; padding: 10px 14px; margin-bottom: 10px;
+          background: rgba(255,255,255,0.02); }
+.gs-row.gs-dirty { border-color: var(--accent-warning); }
+.gs-row.gs-danger { border-color: var(--accent-danger); background: rgba(185,28,28,0.07); }
+.gs-row.gs-error { border-color: var(--accent-danger); }
+.gs-key { font-family: monospace; font-weight: 600; font-size: 0.9rem; word-break: break-all; }
+.gs-desc { font-size: 0.78rem; color: var(--text-secondary); margin-top: 4px; white-space: pre-wrap; }
+.gs-input-error { font-size: 0.75rem; color: var(--accent-danger); margin-top: 3px; }
+.gs-json { font-family: monospace; font-size: 0.8rem; min-height: 70px; }
+.gs-type-card { border: 1px solid var(--border-color); border-radius: 8px; padding: 12px 16px;
+                display: block; color: inherit; text-decoration: none; height: 100%;
+                background: rgba(255,255,255,0.02); transition: border-color .15s; }
+.gs-type-card:hover { border-color: var(--accent-primary); color: inherit; }
+.gs-module-h { border-bottom: 1px solid var(--border-color); padding-bottom: 4px; margin: 18px 0 10px;
+               font-size: 0.95rem; color: #c7d0e0; }
+.theme-light .gs-row { background: var(--bg-tertiary); border-color: var(--border-color); }
+.theme-light .gs-desc { color: #5b6472; }
+.theme-light .gs-type-card { background: var(--bg-tertiary); border-color: var(--border-color); }
+.theme-light .gs-module-h { color: #2c3444; border-color: var(--border-color); }
+@media (max-width: 768px) {
+    .gs-row .row > [class*='col-'] { margin-bottom: 6px; }
+}
+</style>
+{% endblock %}
+
 {% block content %}
 <div class="row mb-4">
     <div class="col-md-12">
@@ -44,31 +71,6 @@
     </span>
 </div>
 
-<style>
-.gs-row { border: 1px solid #313a4d; border-radius: 8px; padding: 10px 14px; margin-bottom: 10px;
-          background: rgba(255,255,255,0.02); }
-.gs-row.gs-dirty { border-color: #f59e0b; }
-.gs-row.gs-danger { border-color: #b91c1c; background: rgba(185,28,28,0.07); }
-.gs-row.gs-error { border-color: #ef4444; }
-.gs-key { font-family: monospace; font-weight: 600; font-size: 0.9rem; word-break: break-all; }
-.gs-desc { font-size: 0.78rem; color: #9aa4b5; margin-top: 4px; white-space: pre-wrap; }
-.gs-meta .badge { font-size: 0.65rem; margin-left: 4px; }
-.gs-input-error { font-size: 0.75rem; color: #f87171; margin-top: 3px; }
-.gs-json { font-family: monospace; font-size: 0.8rem; min-height: 70px; }
-.gs-type-card { border: 1px solid #313a4d; border-radius: 8px; padding: 12px 16px;
-                display: block; color: inherit; text-decoration: none; height: 100%;
-                background: rgba(255,255,255,0.02); transition: border-color .15s; }
-.gs-type-card:hover { border-color: #6366f1; color: inherit; }
-.gs-module-h { border-bottom: 1px solid #313a4d; padding-bottom: 4px; margin: 18px 0 10px;
-               font-size: 0.95rem; color: #c7d0e0; }
-.theme-light .gs-row { background: #f8fafc; border-color: #d7dde8; }
-.theme-light .gs-desc { color: #5b6472; }
-.theme-light .gs-type-card { background: #f8fafc; border-color: #d7dde8; }
-.theme-light .gs-module-h { color: #2c3444; border-color: #d7dde8; }
-@media (max-width: 768px) {
-    .gs-row .row > [class*='col-'] { margin-bottom: 6px; }
-}
-</style>
 
 <script>
 (function () {
@@ -84,13 +86,8 @@
     let rows = [];          // server rows for editor view
     let dirty = {};         // key -> new typed value
 
-    function setStatus(html, cls) {
-        elStatus.innerHTML = html ? '<div class="alert alert-' + (cls || 'info') + ' py-2">' + html + '</div>' : '';
-    }
-    function esc(s) {
-        return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
-            return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
-        });
+    function setStatus(text, cls) {
+        elStatus.innerHTML = text ? '<div class="alert alert-' + (escHtml(cls || 'info')) + ' py-2">' + escHtml(text) + '</div>' : '';
     }
 
     /* ---------- INDEX VIEW (/config) ---------- */
@@ -116,13 +113,13 @@
         const moduleNames = Object.keys(byModule).sort();
         let html = '';
         moduleNames.forEach(m => {
-            html += '<div class="gs-module-h">' + esc(m) + '</div><div class="row g-2">';
+            html += '<div class="gs-module-h">' + escHtml(m) + '</div><div class="row g-2">';
             byModule[m].forEach(t => {
-                html += '<div class="col-md-4 col-sm-6 gs-idx-item" data-name="' + esc(t.config_type.toLowerCase()) + '">'
+                html += '<div class="col-md-4 col-sm-6 gs-idx-item" data-name="' + escHtml(t.config_type.toLowerCase()) + '">'
                     + '<a class="gs-type-card" href="/config/' + encodeURIComponent(t.config_type) + '">'
-                    + '<div class="gs-key">' + esc(t.config_type) + '</div>'
-                    + '<div class="gs-desc">' + t.editable + ' editable / ' + t.total + ' keys'
-                    + (t.last_updated ? ' &middot; updated ' + esc(t.last_updated.slice(0, 10)) : '') + '</div>'
+                    + '<div class="gs-key">' + escHtml(t.config_type) + '</div>'
+                    + '<div class="gs-desc">' + escHtml(t.editable) + ' editable / ' + escHtml(t.total) + ' keys'
+                    + (t.last_updated ? ' &middot; updated ' + escHtml(t.last_updated.slice(0, 10)) : '') + '</div>'
                     + '</a></div>';
             });
             html += '</div>';
@@ -137,27 +134,27 @@
         const v = row.value;
         if (!row.is_editable) {
             return '<input type="text" class="form-control form-control-sm" id="' + id + '" value="'
-                + esc(typeof v === 'object' ? JSON.stringify(v) : v) + '" disabled aria-label="' + esc(row.key) + '">';
+                + escHtml(typeof v === 'object' ? JSON.stringify(v) : v) + '" disabled aria-label="' + escHtml(row.key) + '">';
         }
         if (row.value_type === 'bool') {
             return '<div class="form-check form-switch">'
-                + '<input class="form-check-input gs-input" type="checkbox" id="' + id + '" data-key="' + esc(row.key) + '"'
-                + (v ? ' checked' : '') + ' aria-label="' + esc(row.key) + '"></div>';
+                + '<input class="form-check-input gs-input" type="checkbox" id="' + id + '" data-key="' + escHtml(row.key) + '"'
+                + (v ? ' checked' : '') + ' aria-label="' + escHtml(row.key) + '"></div>';
         }
         if (row.value_type === 'int' || row.value_type === 'float') {
             return '<input type="number" class="form-control form-control-sm gs-input" id="' + id + '"'
-                + ' data-key="' + esc(row.key) + '" value="' + esc(v) + '"'
+                + ' data-key="' + escHtml(row.key) + '" value="' + escHtml(v) + '"'
                 + (row.value_type === 'int' ? ' step="1"' : ' step="any"')
-                + ' aria-label="' + esc(row.key) + '">';
+                + ' aria-label="' + escHtml(row.key) + '">';
         }
         if (row.value_type === 'json') {
             let txt;
             try { txt = JSON.stringify(v, null, 2); } catch (e) { txt = String(v); }
             return '<textarea class="form-control form-control-sm gs-json gs-input" id="' + id + '"'
-                + ' data-key="' + esc(row.key) + '" aria-label="' + esc(row.key) + '">' + esc(txt) + '</textarea>';
+                + ' data-key="' + escHtml(row.key) + '" aria-label="' + escHtml(row.key) + '">' + escHtml(txt) + '</textarea>';
         }
         return '<input type="text" class="form-control form-control-sm gs-input" id="' + id + '"'
-            + ' data-key="' + esc(row.key) + '" value="' + esc(v) + '" aria-label="' + esc(row.key) + '">';
+            + ' data-key="' + escHtml(row.key) + '" value="' + escHtml(v) + '" aria-label="' + escHtml(row.key) + '">';
     }
 
     function renderEditor() {
@@ -171,17 +168,17 @@
             html += '<div class="gs-row' + danger + isDirty + '" id="gs-row-' + idx + '">'
                 + '<div class="row align-items-center">'
                 + '<div class="col-md-5">'
-                + '<span class="gs-key">' + esc(row.key) + '</span>'
+                + '<span class="gs-key">' + escHtml(row.key) + '</span>'
                 + '<span class="gs-meta">'
                 + (row.danger ? '<span class="badge bg-danger" title="Flipping this can enable live capital movement">LIVE-GATING</span>' : '')
                 + (row.requires_restart ? '<span class="badge bg-warning text-dark">restart required</span>' : '')
                 + (!row.is_editable ? '<span class="badge bg-secondary">read-only</span>' : '')
                 + (row.parse_error ? '<span class="badge bg-danger">stored value malformed</span>' : '')
-                + '<span class="badge bg-secondary">' + esc(row.value_type) + '</span>'
+                + '<span class="badge bg-secondary">' + escHtml(row.value_type) + '</span>'
                 + '</span>'
-                + (row.description ? '<div class="gs-desc">' + esc(row.description) + '</div>' : '')
-                + (row.updated_at ? '<div class="gs-desc">Last change: ' + esc(row.updated_at.replace('T', ' ').slice(0, 16))
-                    + (row.updated_by ? ' by ' + esc(row.updated_by) : '') + '</div>' : '')
+                + (row.description ? '<div class="gs-desc">' + escHtml(row.description) + '</div>' : '')
+                + (row.updated_at ? '<div class="gs-desc">Last change: ' + escHtml(row.updated_at.replace('T', ' ').slice(0, 16))
+                    + (row.updated_by ? ' by ' + escHtml(row.updated_by) : '') + '</div>' : '')
                 + '</div>'
                 + '<div class="col-md-7">' + inputFor(row, idx)
                 + '<div class="gs-input-error" id="gs-err-' + idx + '"></div>'
@@ -246,7 +243,7 @@
             msg = 'WARNING: you are changing LIVE-GATING key(s):\n\n  ' + dangerKeys.join('\n  ')
                 + '\n\nThese can enable real capital movement. Double-check DRY_RUN / kill-switch state first.\n\n' + msg;
         }
-        if (!window.confirm(msg)) return;
+        if (!(await uiConfirm(msg))) return;
 
         setStatus('Saving…');
         let resp, data;
@@ -257,7 +254,7 @@
             });
             data = await resp.json();
         } catch (e) {
-            setStatus('Save failed: ' + esc(e.message), 'danger');
+            setStatus('Save failed: ' + e.message, 'danger');
             return;
         }
         if (data && data.success) {
@@ -270,7 +267,7 @@
             renderEditor();
             const skipped = (data.skipped || []).length;
             setStatus('Saved ' + (data.updated || []).length + ' setting(s).'
-                + (skipped ? ' Skipped unknown keys: ' + esc(data.skipped.join(', ')) : ''), 'success');
+                + (skipped ? ' Skipped unknown keys: ' + data.skipped.join(', ') : ''), 'success');
             setTimeout(() => setStatus(''), 4000);
         } else {
             const errs = (data && data.errors) || {};
@@ -286,14 +283,14 @@
             });
             updateSaveBar();
             setStatus('Some settings failed to save — see inline errors. '
-                + esc((data && data.error) || ''), 'danger');
+                + ((data && data.error) || ''), 'danger');
         }
     }
 
     async function loadEditor() {
         document.getElementById('gs-title').textContent = 'Settings: ' + CONFIG_TYPE;
         document.getElementById('gs-back').style.display = '';
-        setStatus('Loading ' + esc(CONFIG_TYPE) + '…');
+        setStatus('Loading ' + CONFIG_TYPE + '…');
         let data;
         try {
             const r = await fetch('/api/config/' + encodeURIComponent(CONFIG_TYPE));
@@ -303,17 +300,17 @@
             return;
         }
         if (!data || !data.success) {
-            setStatus('Failed to load: ' + esc((data && data.error) || 'unknown error'), 'danger');
+            setStatus('Failed to load: ' + ((data && data.error) || 'unknown error'), 'danger');
             return;
         }
         rows = data.settings || [];
         setStatus('');
         if (!rows.length) {
-            setStatus('No rows exist for <code>' + esc(CONFIG_TYPE) + '</code>. Its seed migration may not have run yet.', 'secondary');
+            setStatus('No rows exist for ' + CONFIG_TYPE + '. Its seed migration may not have run yet.', 'secondary');
             return;
         }
         document.getElementById('gs-subtitle').innerHTML =
-            esc(data.module || '') + ' &middot; ' + rows.length + ' keys &middot; descriptions come from the DB seeds. '
+            escHtml(data.module || '') + ' &middot; ' + rows.length + ' keys &middot; descriptions come from the DB seeds. '
             + 'Changes are audited in <code>config_history</code>.';
         renderEditor();
     }

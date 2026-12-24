@@ -4,33 +4,18 @@
 
 {% block extra_head %}
 <style>
-    .dashboard-container { padding: 20px; }
-    .dashboard-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px; }
-    .dashboard-title { font-size: 2rem; font-weight: 700; color: var(--text-primary); }
-    .dashboard-subtitle { color: var(--text-secondary); font-size: 1rem; margin-top: 4px; }
-    .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; margin-bottom: 24px; }
-    .stat-card { background: var(--card-bg); border: 1px solid var(--border-color); border-radius: 12px; padding: 18px; }
-    .stat-label { font-size: 0.85rem; color: var(--text-secondary); margin-bottom: 6px; }
-    .stat-value { font-size: 1.6rem; font-weight: 700; color: var(--text-primary); }
-    .stat-change { font-size: 0.8rem; color: var(--text-secondary); margin-top: 4px; }
-    .section-card { background: var(--card-bg); border: 1px solid var(--border-color); border-radius: 12px; padding: 20px; margin-bottom: 24px; }
-    .section-title { font-size: 1.1rem; font-weight: 600; color: var(--text-primary); margin-bottom: 14px; }
-    .section-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; }
     .chart-container { position: relative; height: 300px; }
-    .gate-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; }
+    .gate-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)); gap: 10px; }
     .gate-item { border: 1px solid var(--border-color); border-radius: 8px; padding: 12px; display: flex; align-items: center; gap: 10px; }
     .gate-dot { width: 12px; height: 12px; border-radius: 50%; flex-shrink: 0; }
-    .gate-dot.blocking { background: #10b981; }   /* gate CLOSED = safe = green */
-    .gate-dot.open { background: #dc2626; }       /* gate OPEN toward live = red */
+    .gate-dot.blocking { background: var(--solid-success); }   /* gate CLOSED = safe = green */
+    .gate-dot.open { background: var(--solid-danger); }       /* gate OPEN toward live = red */
     .gate-name { font-size: 0.85rem; color: var(--text-primary); font-weight: 600; }
     .gate-state { font-size: 0.75rem; color: var(--text-secondary); }
-    .data-table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
-    .data-table th, .data-table td { padding: 8px 10px; text-align: left; border-bottom: 1px solid var(--border-color); color: var(--text-primary); }
-    .data-table th { color: var(--text-secondary); font-weight: 600; font-size: 0.78rem; text-transform: uppercase; }
     .badge-type { padding: 2px 8px; border-radius: 10px; font-size: 0.72rem; font-weight: 600; }
-    .badge-arb { background: rgba(16,185,129,0.15); color: #10b981; }
-    .badge-momentum { background: rgba(59,130,246,0.15); color: #3b82f6; }
-    .badge-new { background: rgba(245,158,11,0.15); color: #f59e0b; }
+    .badge-arb { background: rgba(16,185,129,0.15); color: var(--accent-success); }
+    .badge-momentum { background: rgba(59,130,246,0.15); color: var(--accent-primary); }
+    .badge-new { background: rgba(245,158,11,0.15); color: var(--accent-warning); }
     #module-runtime-badge { display: none; padding: 4px 12px; border-radius: 12px; font-size: 0.8rem; font-weight: 700; }
 </style>
 {% endblock %}
@@ -141,7 +126,7 @@ async function loadOverview() {
         document.getElementById('gate-grid').innerHTML = gates.map(x => `
             <div class="gate-item">
                 <div class="gate-dot ${x.blocking ? 'blocking' : 'open'}"></div>
-                <div><div class="gate-name">${x.name}</div><div class="gate-state">${x.state}</div></div>
+                <div><div class="gate-name">${escHtml(x.name)}</div><div class="gate-state">${escHtml(x.state)}</div></div>
             </div>`).join('');
         document.getElementById('stat-signals-24h').textContent = t.signals_24h ?? '--';
         const bt = t.signals_24h_by_type || {};
@@ -163,11 +148,10 @@ async function loadSignalStats() {
         if (!body.success) return;
         const buckets = [...new Set(body.hourly.map(r => r.bucket))].sort();
         const types = [...new Set(body.hourly.map(r => r.signal_type))];
-        const colors = { risk_free_arb: '#10b981', momentum: '#3b82f6', new_market: '#f59e0b' };
         const datasets = types.map(tp => ({
             label: tp,
             data: buckets.map(b => (body.hourly.find(r => r.bucket === b && r.signal_type === tp) || {n: 0}).n),
-            backgroundColor: colors[tp] || '#8b5cf6',
+            backgroundColor: seriesColor(tp),
         }));
         const labels = buckets.map(b => b.slice(5, 16).replace('T', ' '));
         if (signalsChart) signalsChart.destroy();
@@ -192,7 +176,7 @@ async function loadPnl() {
         pnlChart = new Chart(document.getElementById('pnlChart'), {
             type: 'line',
             data: { labels, datasets: [{ label: 'Cumulative expected PnL ($, simulated)', data,
-                    borderColor: '#8b5cf6', backgroundColor: 'rgba(139,92,246,0.1)', fill: true, tension: 0.3 }] },
+                    borderColor: '#5b9bff', backgroundColor: 'rgba(91, 155, 255, 0.1)', fill: true, tension: 0.3 }] },
             options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { position: 'top' } } }
         });
     } catch (e) { /* fail-soft */ }
@@ -210,14 +194,14 @@ async function loadTopMarkets() {
         }
         tb.innerHTML = rows.map(m => `
             <tr>
-                <td title="${m.market_id}">${(m.question || m.market_id).slice(0, 70)}</td>
-                <td>${m.category || '-'}</td>
-                <td>${m.yes_price?.toFixed ? m.yes_price.toFixed(3) : m.yes_price}</td>
-                <td>${m.no_price?.toFixed ? m.no_price.toFixed(3) : m.no_price}</td>
-                <td style="${m.pair_cost !== null && m.pair_cost < 0.99 ? 'color:#10b981;font-weight:700;' : ''}">${m.pair_cost ?? '-'}</td>
+                <td title="${escHtml(m.market_id)}">${escHtml((m.question || m.market_id).slice(0, 70))}</td>
+                <td>${escHtml(m.category || '-')}</td>
+                <td>${m.yes_price?.toFixed ? m.yes_price.toFixed(3) : escHtml(m.yes_price)}</td>
+                <td>${m.no_price?.toFixed ? m.no_price.toFixed(3) : escHtml(m.no_price)}</td>
+                <td style="${m.pair_cost !== null && m.pair_cost < 0.99 ? 'color:var(--accent-success);font-weight:700;' : ''}">${escHtml(m.pair_cost ?? '-')}</td>
                 <td>${fmtUsd(m.liquidity)}</td>
                 <td>${fmtUsd(m.volume_24h)}</td>
-                <td>${m.signals_24h}</td>
+                <td>${escHtml(m.signals_24h)}</td>
             </tr>`).join('');
     } catch (e) { /* fail-soft */ }
 }

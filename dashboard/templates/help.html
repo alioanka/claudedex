@@ -1,5 +1,16 @@
 {% extends "base.html" %}
 
+{% block extra_css %}
+<style>
+.hp-table { font-size: 0.8rem; width: 100%; }
+.hp-table th { color: var(--text-secondary); font-weight: 600; border-bottom: 1px solid var(--border-color);
+               padding: 8px 12px; text-align: left; white-space: nowrap; }
+.hp-table td { padding: 7px 12px; border-bottom: 1px solid #232a3a; vertical-align: top; }
+.theme-light .hp-table th { color: #475063; border-color: var(--border-color); }
+.theme-light .hp-table td { border-color: #e4e9f2; }
+</style>
+{% endblock %}
+
 {% block content %}
 <div class="row mb-3">
     <div class="col-md-12">
@@ -31,7 +42,7 @@
                     <li><strong>Tune:</strong> every knob of every module is editable with inline documentation at <a href="/config">All Settings</a>. Changes are typed-validated, audited in <code>config_history</code>, and re-read for confirmation.</li>
                     <li><strong>Approve advice:</strong> advisory layers (meta controller, regime allocator, param tuner, copy discovery) never act alone — review and approve their proposals at <a href="/proposals">Proposals</a>.</li>
                     <li><strong>Go live (deliberately):</strong> flip the LIVE-gating keys — marked <span class="badge bg-danger">LIVE-GATING</span> in settings — only after reviewing shadow results. Typical pairs: <code>dry_run=false</code>, or <code>shadow_mode=false</code> <em>and</em> <code>live_execution_enabled=true</code>. The UI requires an explicit confirmation for these keys.</li>
-                    <li><strong>Stop instantly:</strong> the red <em>EMERGENCY STOP</em> button (every page) writes <code>logs/.killswitch</code>, which every module polls; per-module <em>Pause</em> writes <code>logs/.pause_&lt;module&gt;</code>. Both are honored inside the engines via <code>should_skip_live()</code>.</li>
+                    <li><strong>Stop instantly:</strong> the red <em>Kill switch</em> button (every page) writes <code>logs/.killswitch</code>, which every module polls; per-module <em>Pause</em> writes <code>logs/.pause_&lt;module&gt;</code>. Both are honored inside the engines via <code>should_skip_live()</code>.</li>
                 </ol>
                 <div class="text-muted">Health ports: dashboard 8080, trading modules 8081-8089, meta controller 8090, Intelligence &amp; Ops 8091-8105. Deeper docs live under <code>docs/</code> and each module's <code>CLAUDE.md</code> in the repo (optional reading — this page is self-contained).</div>
             </div>
@@ -105,7 +116,7 @@
             <div class="card-header"><h6 class="mb-0"><i class="fas fa-shield-halved me-2"></i>Safety primitives (memorize these)</h6></div>
             <div class="card-body small">
                 <ul class="mb-0">
-                    <li><code>logs/.killswitch</code> — global stop. Written by EMERGENCY STOP or <code>scripts/emergency_stop.py</code>; polled by every module.</li>
+                    <li><code>logs/.killswitch</code> — global stop. Written by the Kill switch button or <code>scripts/emergency_stop.py</code>; polled by every module.</li>
                     <li><code>logs/.pause_&lt;module&gt;</code> — per-module pause flag (short engine key, e.g. <code>.pause_futures</code>, <code>.pause_stat_arb</code>).</li>
                     <li><code>DRY_RUN</code> / <code>shadow_mode</code> — per-module simulation modes; the safe default everywhere.</li>
                     <li><code>RiskManager.validate_trade</code> / <code>FuturesRiskManager.validate_new_position</code> — pre-broadcast gates inside the engines; the dashboard never bypasses them.</li>
@@ -116,12 +127,4 @@
     </div>
 </div>
 
-<style>
-.hp-table { font-size: 0.8rem; width: 100%; }
-.hp-table th { color: #9aa4b5; font-weight: 600; border-bottom: 1px solid #313a4d;
-               padding: 8px 12px; text-align: left; white-space: nowrap; }
-.hp-table td { padding: 7px 12px; border-bottom: 1px solid #232a3a; vertical-align: top; }
-.theme-light .hp-table th { color: #475063; border-color: #d7dde8; }
-.theme-light .hp-table td { border-color: #e4e9f2; }
-</style>
 {% endblock %}

@@ -4,23 +4,14 @@
 
 {% block extra_head %}
 <style>
-    .dashboard-container { padding: 20px; }
-    .dashboard-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px; flex-wrap: wrap; gap: 10px; }
-    .dashboard-title { font-size: 2rem; font-weight: 700; color: var(--text-primary); }
-    .dashboard-subtitle { color: var(--text-secondary); font-size: 1rem; margin-top: 4px; }
-    .section-card { background: var(--card-bg); border: 1px solid var(--border-color); border-radius: 12px; padding: 20px; margin-bottom: 24px; }
-    .section-title { font-size: 1.1rem; font-weight: 600; color: var(--text-primary); margin-bottom: 14px; }
     .chart-container { position: relative; height: 300px; }
     .filters { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
-    .data-table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
-    .data-table th, .data-table td { padding: 8px 10px; text-align: left; border-bottom: 1px solid var(--border-color); color: var(--text-primary); }
-    .data-table th { color: var(--text-secondary); font-weight: 600; font-size: 0.78rem; text-transform: uppercase; }
     .badge-type { padding: 2px 8px; border-radius: 10px; font-size: 0.72rem; font-weight: 600; }
-    .badge-risk_free_arb { background: rgba(16,185,129,0.15); color: #10b981; }
-    .badge-momentum { background: rgba(59,130,246,0.15); color: #3b82f6; }
-    .badge-new_market { background: rgba(245,158,11,0.15); color: #f59e0b; }
-    .ret-pos { color: #10b981; font-weight: 600; }
-    .ret-neg { color: #dc2626; font-weight: 600; }
+    .badge-risk_free_arb { background: rgba(16,185,129,0.15); color: var(--accent-success); }
+    .badge-momentum { background: rgba(59,130,246,0.15); color: var(--accent-primary); }
+    .badge-new_market { background: rgba(245,158,11,0.15); color: var(--accent-warning); }
+    .ret-pos { color: var(--accent-success); font-weight: 600; }
+    .ret-neg { color: var(--accent-danger); font-weight: 600; }
     .ret-none { color: var(--text-secondary); }
 </style>
 {% endblock %}
@@ -96,13 +87,13 @@ async function loadSignals() {
         }
         tb.innerHTML = rows.map(s => `
             <tr>
-                <td>${(s.created_at || '').slice(5, 19).replace('T', ' ')}</td>
-                <td><span class="badge-type badge-${s.signal_type}">${s.signal_type}</span></td>
-                <td title="${s.market_id}">${(s.market_question || s.market_id).slice(0, 60)}</td>
-                <td>${s.direction || '-'}</td>
-                <td>${s.yes_price?.toFixed ? s.yes_price.toFixed(3) : s.yes_price}</td>
-                <td>${s.edge_bps ?? '-'}</td>
-                <td>${s.score ?? '-'}</td>
+                <td>${escHtml((s.created_at || '').slice(5, 19).replace('T', ' '))}</td>
+                <td><span class="badge-type badge-${escHtml(s.signal_type)}">${escHtml(s.signal_type)}</span></td>
+                <td title="${escHtml(s.market_id)}">${escHtml((s.market_question || s.market_id).slice(0, 60))}</td>
+                <td>${escHtml(s.direction || '-')}</td>
+                <td>${s.yes_price?.toFixed ? s.yes_price.toFixed(3) : escHtml(s.yes_price)}</td>
+                <td>${escHtml(s.edge_bps ?? '-')}</td>
+                <td>${escHtml(s.score ?? '-')}</td>
                 <td>${fmtRet(s.fwd_return_1h)}</td>
                 <td>${fmtRet(s.fwd_return_6h)}</td>
                 <td>${fmtRet(s.fwd_return_24h)}</td>
@@ -117,14 +108,13 @@ async function loadEdgeChart() {
         const rows = body.daily_edge || [];
         const days = [...new Set(rows.map(r => r.day))].sort();
         const types = [...new Set(rows.map(r => r.signal_type))];
-        const colors = { risk_free_arb: '#10b981', momentum: '#3b82f6', new_market: '#f59e0b' };
         const datasets = types.map(tp => ({
             label: tp,
             data: days.map(d => {
                 const r = rows.find(x => x.day === d && x.signal_type === tp);
                 return r ? r.avg_fwd_24h : null;
             }),
-            borderColor: colors[tp] || '#8b5cf6', tension: 0.2, spanGaps: true,
+            borderColor: seriesColor(tp), tension: 0.2, spanGaps: true,
         }));
         if (edgeChart) edgeChart.destroy();
         edgeChart = new Chart(document.getElementById('edgeChart'), {

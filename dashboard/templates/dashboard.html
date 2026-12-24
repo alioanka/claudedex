@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 
-{% block title %}Dashboard - DexScreener Trading Bot{% endblock %}
+{% block title %}Dashboard - ClaudeDex{% endblock %}
 
 {% block content %}
 <div class="page-header">
@@ -28,7 +28,7 @@
         </div>
     </div>
     
-    <div class="stat-card success">
+    <div class="stat-card">
         <i class="fas fa-chart-line stat-icon"></i>
         <div class="stat-label">Total P&L</div>
         <div class="stat-value" id="totalPnlStat">$0.00</div>
@@ -64,9 +64,6 @@
             Trading Status
         </h3>
         <div class="card-actions">
-            <button class="btn btn-sm btn-warning" onclick="reconcileDexPositions()" title="Close stale positions older than 7 days">
-                <i class="fas fa-broom"></i> Reconcile P&L
-            </button>
             <button class="btn btn-sm btn-secondary" onclick="refreshBlockStatus()">
                 <i class="fas fa-sync"></i> Refresh
             </button>
@@ -183,7 +180,7 @@
             <!-- Solana -->
             <div class="balance-card">
                 <div class="balance-header">
-                    <span class="chain-icon" style="background: linear-gradient(90deg, #9945FF, #14F195);">
+                    <span class="chain-icon" style="background: var(--solid-primary);">
                         <i class="fas fa-bolt"></i>
                     </span>
                     <span class="chain-name">Solana</span>
@@ -360,12 +357,12 @@
                 <span class="metric-value text-danger" id="maxDrawdown">0.00%</span>
             </div>
             <div class="metric-row">
-                <span class="metric-label">VaR (95%)</span>
-                <span class="metric-value" id="var95">$0.00</span>
+                <span class="metric-label">Sortino Ratio</span>
+                <span class="metric-value" id="sortinoRatio">0.00</span>
             </div>
             <div class="metric-row">
-                <span class="metric-label">Portfolio Beta</span>
-                <span class="metric-value" id="portfolioBeta">0.00</span>
+                <span class="metric-label">Profit Factor</span>
+                <span class="metric-value" id="profitFactorRisk">0.00</span>
             </div>
         </div>
     </div>
@@ -527,18 +524,6 @@
 
 {% block extra_css %}
 <style>
-.page-header {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    margin-bottom: var(--spacing-xl);
-}
-
-.page-actions {
-    display: flex;
-    gap: var(--spacing-md);
-}
-
 .metric-row {
     display: flex;
     justify-content: space-between;
@@ -549,16 +534,6 @@
 
 .metric-row:last-child {
     border-bottom: none;
-}
-
-.metric-label {
-    color: var(--text-secondary);
-    font-size: 0.875rem;
-}
-
-.metric-value {
-    font-weight: 600;
-    font-size: 1rem;
 }
 
 .notification-item {
@@ -632,24 +607,24 @@
 }
 
 .block-status-header.can-trade {
-    border-left: 4px solid #10b981;
+    border-left: 4px solid var(--accent-success);
 }
 
 .block-status-header.blocked {
-    border-left: 4px solid #ef4444;
+    border-left: 4px solid var(--accent-danger);
 }
 
 .block-status-header.standalone {
-    border-left: 4px solid #f59e0b;
+    border-left: 4px solid var(--accent-warning);
     background: linear-gradient(135deg, rgba(245, 158, 11, 0.1), var(--bg-tertiary));
 }
 
 .status-icon.warning {
-    background: linear-gradient(135deg, #f59e0b, #d97706);
+    background: var(--accent-warning);
 }
 
 .status-value.warning {
-    color: #f59e0b;
+    color: var(--accent-warning);
 }
 
 .status-indicator {
@@ -670,12 +645,12 @@
 
 .status-icon.success {
     background: rgba(16, 185, 129, 0.2);
-    color: #10b981;
+    color: var(--accent-success);
 }
 
 .status-icon.danger {
     background: rgba(239, 68, 68, 0.2);
-    color: #ef4444;
+    color: var(--accent-danger);
 }
 
 .status-text {
@@ -694,11 +669,11 @@
 }
 
 .status-value.success {
-    color: #10b981;
+    color: var(--accent-success);
 }
 
 .status-value.danger {
-    color: #ef4444;
+    color: var(--accent-danger);
 }
 
 .block-reasons {
@@ -710,7 +685,7 @@
 
 .block-reasons-title {
     font-weight: 600;
-    color: #ef4444;
+    color: var(--accent-danger);
     margin-bottom: 12px;
     display: flex;
     align-items: center;
@@ -737,12 +712,12 @@
 }
 
 .block-reasons-list li i {
-    color: #ef4444;
+    color: var(--accent-danger);
 }
 
 .block-details {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
     gap: 12px;
     margin-top: 16px;
     padding: 16px;
@@ -769,8 +744,8 @@
 }
 
 .reset-block-btn {
-    background: linear-gradient(135deg, #f59e0b 0%, #d97706 100%);
-    color: #ffffff;
+    background: var(--accent-warning);
+    color: var(--text-primary);
     border: none;
     padding: 12px 24px;
     border-radius: 8px;
@@ -783,7 +758,7 @@
 }
 
 .reset-block-btn:hover {
-    background: linear-gradient(135deg, #d97706 0%, #b45309 100%);
+    background: var(--accent-warning);
     transform: translateY(-2px);
     box-shadow: 0 4px 12px rgba(245, 158, 11, 0.4);
 }
@@ -797,7 +772,7 @@
 /* ML Training Section Styles */
 .ml-status-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
     gap: 16px;
     margin-bottom: 24px;
 }
@@ -840,7 +815,7 @@
 
 .ml-models-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
     gap: 12px;
 }
 
@@ -859,7 +834,7 @@
 }
 
 .ml-model-item.trained {
-    border-left: 3px solid #10b981;
+    border-left: 3px solid var(--accent-success);
 }
 
 .model-icon {
@@ -867,7 +842,7 @@
     height: 40px;
     border-radius: 8px;
     background: rgba(59, 130, 246, 0.2);
-    color: #3b82f6;
+    color: var(--accent-primary);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -890,7 +865,7 @@
 }
 
 .model-status.trained {
-    color: #10b981;
+    color: var(--accent-success);
 }
 
 .ml-metrics-section {
@@ -901,7 +876,7 @@
 
 .ml-metrics-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr));
     gap: 12px;
 }
 
@@ -939,10 +914,6 @@
     flex-wrap: wrap;
 }
 
-.training-options .form-group {
-    min-width: 150px;
-}
-
 .training-options label {
     font-size: 0.8rem;
     color: var(--text-secondary);
@@ -976,7 +947,7 @@
 }
 
 .training-note i {
-    color: #3b82f6;
+    color: var(--accent-primary);
 }
 
 .btn-lg {
@@ -1007,7 +978,7 @@
 
 .progress-fill {
     height: 100%;
-    background: linear-gradient(90deg, #3b82f6, #10b981);
+    background: var(--solid-primary);
     border-radius: 4px;
     transition: width 0.5s ease;
 }
@@ -1043,12 +1014,12 @@ async function loadInsights() {
             return;
         }
         list.innerHTML = items.slice(0, 10).map(it => {
-            const title = (it && it.title) ? `<strong>${it.title}: </strong>` : '';
+            const title = (it && it.title) ? `<strong>${escHtml(it.title)}: </strong>` : '';
             const text = (it && (it.message || it.text || it.insight)) || String(it);
             // Backend emits 'type' (info/warning/success/danger);
             // accept 'severity' too for forward-compat with other producers.
             const sev = (it && (it.type || it.severity)) || 'info';
-            return `<li class="insight-${sev}">${title}${text}</li>`;
+            return `<li class="insight-${escHtml(sev)}">${title}${escHtml(text).replace(/\$-(\d)/g, "-$$$1")}</li>`;
         }).join('');
     } catch (e) {
         // Silent; don't spam console on every refresh tick if the
@@ -1066,7 +1037,7 @@ async function loadBlockStatus() {
         } else {
             document.getElementById('blockStatusContent').innerHTML = `
                 <div class="text-center text-danger">
-                    <i class="fas fa-exclamation-triangle"></i> Failed to load status: ${data.error}
+                    <i class="fas fa-exclamation-triangle"></i> Failed to load status: ${escHtml(data.error)}
                 </div>
             `;
         }
@@ -1154,7 +1125,7 @@ function renderBlockStatus(data) {
                     ${reasons.map(reason => `
                         <li>
                             <i class="fas fa-times-circle"></i>
-                            ${reason}
+                            ${escHtml(reason)}
                         </li>
                     `).join('')}
                 </ul>
@@ -1167,27 +1138,27 @@ function renderBlockStatus(data) {
         <div class="block-details">
             <div class="block-detail-item">
                 <span class="block-detail-label">Balance</span>
-                <span class="block-detail-value">$${(data.balance || 0).toFixed(2)}</span>
+                <span class="block-detail-value">${formatCurrency(data.balance || 0, 2)}</span>
             </div>
             <div class="block-detail-item">
                 <span class="block-detail-label">Available</span>
-                <span class="block-detail-value">$${(data.available_balance || 0).toFixed(2)}</span>
+                <span class="block-detail-value">${formatCurrency(data.available_balance || 0, 2)}</span>
             </div>
             <div class="block-detail-item">
                 <span class="block-detail-label">Min Position</span>
-                <span class="block-detail-value">$${(data.min_position_size || 5).toFixed(2)}</span>
+                <span class="block-detail-value">${formatCurrency(data.min_position_size || 5, 2)}</span>
             </div>
             <div class="block-detail-item">
                 <span class="block-detail-label">Positions</span>
-                <span class="block-detail-value">${data.positions_count || 0} / ${data.max_positions || 10}</span>
+                <span class="block-detail-value">${escHtml(data.positions_count || 0)} / ${escHtml(data.max_positions || 10)}</span>
             </div>
             <div class="block-detail-item">
                 <span class="block-detail-label">Consecutive Losses</span>
-                <span class="block-detail-value ${(data.consecutive_losses || 0) >= 4 ? 'text-danger' : ''}">${data.consecutive_losses || 0}</span>
+                <span class="block-detail-value ${(data.consecutive_losses || 0) >= 4 ? 'text-danger' : ''}">${escHtml(data.consecutive_losses || 0)}</span>
             </div>
             <div class="block-detail-item">
                 <span class="block-detail-label">Lifetime Blocks</span>
-                <span class="block-detail-value">${data.consecutive_losses_block_count || 0}</span>
+                <span class="block-detail-value">${escHtml(data.consecutive_losses_block_count || 0)}</span>
             </div>
             <div class="block-detail-item">
                 <span class="block-detail-label">Risk Exposure</span>
@@ -1212,7 +1183,7 @@ function renderBlockStatus(data) {
 
         html += `
             <div class="block-reasons" style="background: rgba(245, 158, 11, 0.1); border-color: rgba(245, 158, 11, 0.3);">
-                <div class="block-reasons-title" style="color: #f59e0b;">
+                <div class="block-reasons-title" style="color: var(--accent-warning);">
                     <i class="fas fa-clock"></i>
                     Block Duration
                 </div>
@@ -1229,12 +1200,13 @@ function renderBlockStatus(data) {
 }
 
 async function resetTradingBlock() {
-    if (!confirm('Are you sure you want to reset the trading block?\n\nThis will:\n- Clear consecutive losses counter\n- Remove any active time-based blocks\n\nNote: If the block is due to low balance, you need to add funds instead.')) {
+    if (!(await uiConfirm('Are you sure you want to reset the trading block?\n\nThis will:\n- Clear consecutive losses counter\n- Remove any active time-based blocks\n\nNote: If the block is due to low balance, you need to add funds instead.'))) {
         return;
     }
 
-    const reason = prompt('Enter reason for reset (optional):', 'Manual reset via dashboard');
-    if (reason === null) return; // User cancelled
+    const reason = await confirmDialog({ title: 'Reason for the reset', ok: 'Reset block',
+        input: { label: 'Recorded in the log', value: 'Manual reset via dashboard' } });
+    if (reason === null) return;
 
     try {
         showToast('info', 'Resetting trading block...');
@@ -1276,37 +1248,9 @@ function refreshBlockStatus() {
     loadBlockStatus();
 }
 
-// Reconcile stale DEX positions
-async function reconcileDexPositions() {
-    if (!confirm('This will close stale positions older than 7 days with estimated P&L.\n\nActive positions will be preserved.\n\nContinue?')) {
-        return;
-    }
-
-    try {
-        showToast('info', 'Reconciling stale positions...');
-        const response = await apiPost('/api/dex/reconcile', {});
-
-        if (response.success) {
-            const stats = response.stats || {};
-            showToast('success', `Reconciled ${stats.positions_closed || 0} positions. P&L: $${(stats.total_estimated_pnl || 0).toFixed(2)}`);
-            // Refresh the block status and positions
-            refreshBlockStatus();
-            loadOpenPositions();
-        } else {
-            showToast('error', response.error || 'Failed to reconcile');
-        }
-    } catch (error) {
-        console.error('Error reconciling:', error);
-        showToast('error', 'Failed to reconcile: ' + error.message);
-    }
-}
-
 // Dashboard-specific JavaScript
 async function refreshDashboard() {
-    showToast('info', 'Refreshing dashboard...');
-    await loadDashboardData();
-    await loadCharts();
-    showToast('success', 'Dashboard refreshed');
+    await Promise.all([loadHistoricalStats(), loadCharts(), loadPositions(), loadOrders(), loadInsights(), loadBlockStatus()]);
 }
 
 async function loadCharts() {
@@ -1530,12 +1474,14 @@ async function loadHistoricalStats() {
             
             // ✅ Update Portfolio Value and Total P&L with percentages
             const totalPnl = hist.total_pnl || 0;
-            const startingBalance = 400;
+            const startingBalance = hist.initial_balance || 0;
             const portfolioValue = startingBalance + totalPnl;
-            const pnlPercent = (totalPnl / startingBalance) * 100;
+            const pnlPercent = startingBalance ? (totalPnl / startingBalance) * 100 : 0;
             
             document.getElementById('portfolioValueStat').textContent = formatCurrency(portfolioValue);
-            document.getElementById('totalPnlStat').textContent = formatCurrency(totalPnl);
+            const pnlStat = document.getElementById('totalPnlStat');
+            pnlStat.textContent = formatCurrency(totalPnl);
+            pnlStat.className = 'stat-value ' + (totalPnl >= 0 ? 'positive' : 'negative');
             document.getElementById('winRateStat').textContent = `${(hist.win_rate || 0).toFixed(1)}%`;
             
             // ✅ Update percentage indicators
@@ -1558,11 +1504,9 @@ async function loadHistoricalStats() {
             const maxDrawdown = document.getElementById('maxDrawdown');
             if (maxDrawdown) maxDrawdown.textContent = `${Math.abs(hist.max_drawdown || 0).toFixed(2)}%`;
             
-            const var95 = document.getElementById('var95');
-            if (var95) var95.textContent = formatCurrency(portfolioValue * 0.05);
+            document.getElementById('sortinoRatio').textContent = (hist.sortino_ratio || 0).toFixed(2);
             
-            const portfolioBeta = document.getElementById('portfolioBeta');
-            if (portfolioBeta) portfolioBeta.textContent = (hist.portfolio_beta || 0).toFixed(2);
+            document.getElementById('profitFactorRisk').textContent = (hist.profit_factor || 0).toFixed(2);
         }
     } catch (error) {
         console.error('Error loading historical stats:', error);
@@ -1662,17 +1606,17 @@ function updatePositionsTable(positions) {
         
         return `
             <tr>
-                <td>${pos.token_symbol || 'Unknown'}</td>
-                <td>$${entryPrice.toFixed(8)}</td>
-                <td>$${currentPrice.toFixed(8)}</td>
+                <td>${escHtml(pos.token_symbol || 'Unknown')}</td>
+                <td>${formatPrice(entryPrice)}</td>
+                <td>${formatPrice(currentPrice)}</td>
                 <td>${amount.toFixed(2)}</td>
                 <td class="${unrealizedPnl >= 0 ? 'text-success' : 'text-danger'}">
                     ${formatCurrency(unrealizedPnl)} (${pnlPercent >= 0 ? '+' : ''}${pnlPercent.toFixed(2)}%)
                 </td>
-                <td><span class="badge badge-success">${pos.status || 'open'}</span></td>
-                <td><span class="badge badge-info">${pos.chain ? pos.chain.toUpperCase() : (pos.network ? pos.network.toUpperCase() : 'SOL')}</span></td>
+                <td><span class="badge badge-success">${escHtml(pos.status || 'open')}</span></td>
+                <td><span class="badge badge-info">${pos.chain ? escHtml(pos.chain.toUpperCase()) : (pos.network ? escHtml(pos.network.toUpperCase()) : 'SOL')}</span></td>
                 <td>
-                    <button class="btn btn-sm btn-danger" onclick="closePosition('${pos.id}')">
+                    <button class="btn btn-sm btn-danger" onclick="closePosition('${escJs(pos.id)}')">
                         Close
                     </button>
                 </td>
@@ -1683,7 +1627,7 @@ function updatePositionsTable(positions) {
 
 
 async function closePosition(positionId) {
-    if (!confirm('Are you sure you want to close this position?')) {
+    if (!(await uiConfirm('Are you sure you want to close this position?'))) {
         return;
     }
     
@@ -1744,14 +1688,14 @@ function updateBalanceDisplay(balances) {
         // Update balance
         const balanceEl = document.getElementById(`${chainKey}-balance`);
         if (balanceEl) {
-            balanceEl.textContent = `$${chainData.balance.toFixed(2)}`;
+            balanceEl.textContent = formatCurrency(chainData.balance, 2);
         }
         
         // Update P&L
         const pnlEl = document.getElementById(`${chainKey}-pnl`);
         if (pnlEl) {
             const pnl = chainData.pnl || 0;
-            pnlEl.textContent = `${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)}`;
+            pnlEl.textContent = `${pnl >= 0 ? '+' : ''}${formatCurrency(pnl, 2)}`;
             pnlEl.className = `value ${pnl >= 0 ? 'positive' : 'negative'}`;
         }
         
@@ -1822,14 +1766,14 @@ function updateOrdersTable(orders) {
         
         return `
             <tr>
-                <td>${tokenSymbol}</td>
-                <td><span class="badge badge-${order.side === 'buy' ? 'success' : 'danger'}">${(order.side || 'N/A').toUpperCase()}</span></td>
+                <td>${escHtml(tokenSymbol)}</td>
+                <td><span class="badge badge-${order.side === 'buy' ? 'success' : 'danger'}">${escHtml((order.side || 'N/A').toUpperCase())}</span></td>
                 <td>Market</td>
-                <td>$${(order.entry_price || 0).toFixed(8)}</td>
+                <td>${formatPrice(order.entry_price || 0)}</td>
                 <td>${(order.amount || 0).toFixed(2)}</td>
                 <td class="${pnlClass}">${pnlDisplay}</td>
-                <td><span class="badge badge-${order.status === 'open' ? 'info' : order.status === 'closed' ? 'success' : 'secondary'}">${order.status || 'N/A'}</span></td>
-                <td><span class="badge badge-info">${order.chain ? order.chain.toUpperCase() : 'N/A'}</span></td>
+                <td><span class="badge badge-${order.status === 'open' ? 'info' : order.status === 'closed' ? 'success' : 'secondary'}">${escHtml(order.status || 'N/A')}</span></td>
+                <td><span class="badge badge-info">${order.chain ? escHtml(order.chain.toUpperCase()) : 'N/A'}</span></td>
                 <td>${timeAgo(order.entry_timestamp || Date.now())}</td>
             </tr>
         `;
@@ -1920,8 +1864,8 @@ async function loadMLStatus() {
                     metricsSection.style.display = 'block';
                     metricsGrid.innerHTML = Object.entries(data.metrics).map(([key, value]) => `
                         <div class="ml-metric-item">
-                            <div class="ml-metric-label">${key.replace(/_/g, ' ')}</div>
-                            <div class="ml-metric-value">${typeof value === 'number' ? value.toFixed(4) : value}</div>
+                            <div class="ml-metric-label">${escHtml(key.replace(/_/g, ' '))}</div>
+                            <div class="ml-metric-value">${typeof value === 'number' ? value.toFixed(4) : escHtml(value)}</div>
                         </div>
                     `).join('');
                 }
@@ -1934,7 +1878,7 @@ async function loadMLStatus() {
 
 async function startMLTraining() {
     if (mlTrainingInProgress) {
-        alert('Training is already in progress');
+        notify('Training is already in progress');
         return;
     }
 
@@ -2007,18 +1951,18 @@ async function startMLTraining() {
                     resultMsg += `${model}: Error - ${metrics.error}\n`;
                 }
             });
-            alert(resultMsg);
+            notify(resultMsg);
 
             // Reload status
             await loadMLStatus();
         } else {
             progressStatus.textContent = 'Training failed: ' + (result.error || 'Unknown error');
-            alert('Training failed: ' + (result.error || 'Unknown error'));
+            notify('Training failed: ' + (result.error || 'Unknown error'));
         }
     } catch (error) {
         clearInterval(progressInterval);
         progressStatus.textContent = 'Training failed: ' + error.message;
-        alert('Training failed: ' + error.message);
+        notify('Training failed: ' + error.message);
     } finally {
         mlTrainingInProgress = false;
         trainBtn.disabled = false;
@@ -2045,11 +1989,6 @@ document.addEventListener('DOMContentLoaded', function() {
     // Add timeframe change listeners (these will reload specific charts)
     document.getElementById('portfolioTimeframe').addEventListener('change', loadPortfolioChart);
     document.getElementById('pnlTimeframe').addEventListener('change', loadPnLChart);
-
-    // Initialize WebSocket
-    if (typeof initWebSocket === 'function') {
-        initWebSocket();
-    }
 
     // ✅ DON'T call loadCharts() repeatedly - only load once!
     // ✅ Auto-refresh positions and orders every 5 seconds

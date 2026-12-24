@@ -1,22 +1,15 @@
 {% extends "base.html" %}
 {% block title %}Advisor — Advice History{% endblock %}
 
-{% block content %}
+{% block extra_css %}
 <style>
   .adv-filter-bar {
     display: flex; flex-wrap: wrap; gap: .6rem; margin-bottom: 1.25rem; align-items: center;
   }
-  .adv-filter-bar .form-select, .adv-filter-bar .form-control {
-    width: auto; min-width: 120px; font-size: .82rem;
-  }
-  .dir-badge { font-size:.68rem; font-weight:700; padding:.18rem .55rem; border-radius:20px; white-space:nowrap; }
-  .dir-long    { background:rgba(0,227,150,.15); color:#00e396; }
-  .dir-short   { background:rgba(255,69,96,.15);  color:#ff4560; }
-  .dir-neutral { background:rgba(254,176,25,.15); color:#feb019; }
-  .dsrc-available   { color:#00e396; }
-  .dsrc-degraded    { color:#feb019; }
-  .dsrc-not_configured { color:#888; }
-  .dsrc-error       { color:#ff4560; }
+  .dsrc-available   { color:var(--accent-success); }
+  .dsrc-degraded    { color:var(--accent-warning); }
+  .dsrc-not_configured { color:var(--text-muted); }
+  .dsrc-error       { color:var(--accent-danger); }
   .conf-chip {
     display:inline-block; width:48px; height:8px; border-radius:4px;
     vertical-align:middle; margin-right:4px;
@@ -28,12 +21,12 @@
     text-overflow: ellipsis;
     cursor: pointer;
     font-size: .78rem;
-    color: #ccc;
+    color: var(--text-secondary);
   }
-  .rationale-cell:hover { color: #fff; white-space: normal; max-width:none; }
+  .rationale-cell:hover { color: var(--text-primary); white-space: normal; max-width:none; }
 
   .adv-table td, .adv-table th { vertical-align:middle; font-size:.82rem; }
-  .adv-table th { text-transform:uppercase; letter-spacing:.05em; font-size:.7rem; color:#888; }
+  .adv-table th { text-transform:uppercase; letter-spacing:.05em; font-size:.7rem; color:var(--text-muted); }
 
   /* Pagination */
   .adv-pagination { display:flex; gap:.4rem; margin-top:1rem; align-items:center; flex-wrap:wrap; }
@@ -41,6 +34,9 @@
 
   @media (max-width:640px) { .rationale-cell { display:none; } }
 </style>
+{% endblock %}
+
+{% block content %}
 
 <div class="container-fluid py-3">
   <div class="d-flex justify-content-between align-items-center mb-3">
@@ -174,32 +170,32 @@ async function loadPage(offset) {
       const dsClass = 'dsrc-' + (r.data_source_status || 'not_configured');
       const kronosHtml = r.kronos_signal != null
         ? `<span style="color:${r.kronos_signal>0?'#00e396':'#ff4560'}">${r.kronos_signal>0?'+':''}${r.kronos_signal.toFixed(3)}</span>`
-        : '<span style="color:#555">—</span>';
+        : '<span style="color:var(--text-muted)">—</span>';
       const shortRat = r.rationale
         ? escHtml(r.rationale.substring(0,80)) + (r.rationale.length>80?'…':'')
-        : '<span style="color:#555">—</span>';
+        : '<span style="color:var(--text-muted)">—</span>';
 
       tr.innerHTML = `
-        <td class="text-muted">${r.id}</td>
+        <td class="text-muted">${escHtml(r.id)}</td>
         <td style="white-space:nowrap;font-size:.75rem">${ts}</td>
-        <td>${fmtMarket(r.market)}</td>
+        <td>${escHtml(fmtMarket(r.market))}</td>
         <td><strong>${escHtml(r.symbol)}</strong></td>
-        <td><span class="badge bg-secondary">${r.horizon}</span></td>
-        <td><span class="dir-badge dir-${dir}">${dirLabel(dir)}</span></td>
+        <td><span class="badge bg-secondary">${escHtml(r.horizon)}</span></td>
+        <td><span class="dir-badge dir-${escHtml(dir)}">${dirLabel(dir)}</span></td>
         <td style="white-space:nowrap">${entryRange}</td>
-        <td style="color:#00e396">${fmtN(r.target_price)}</td>
-        <td style="color:#ff4560">${fmtN(r.stop_price)}</td>
+        <td style="color:var(--accent-success)">${fmtN(r.target_price)}</td>
+        <td style="color:var(--accent-danger)">${fmtN(r.stop_price)}</td>
         <td>
           <span class="conf-chip" style="background:${confColor};opacity:.7"></span>
           ${hasConf ? (conf*100).toFixed(0) + '%' : '—'}
         </td>
-        <td class="${dsClass}">${(r.data_source_status||'').replace('_',' ')}</td>
+        <td class="${escHtml(dsClass)}">${escHtml((r.data_source_status||'').replace('_',' '))}</td>
         <td>${kronosHtml}</td>
         <td class="rationale-cell d-none d-md-table-cell" title="Click to expand"
-            onclick="showRationale(${r.id}, this)">
+            onclick="showRationale(${escJs(r.id)}, this)">
           ${shortRat}
         </td>
-        <td style="font-size:.7rem;color:#777">${escHtml(r.model_id||'')}</td>
+        <td style="font-size:.7rem;color:var(--text-muted)">${escHtml(r.model_id||'')}</td>
       `;
       tr.dataset.rationale = r.rationale || '';
       tr.dataset.title = `${r.symbol || ''} ${dir.toUpperCase()} ${r.horizon || ''}`.trim();
@@ -207,7 +203,7 @@ async function loadPage(offset) {
     }
     renderPagination();
   } catch(e) {
-    tbody.innerHTML = `<tr><td colspan="14" class="text-center text-danger py-4">Error: ${e.message}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="14" class="text-center text-danger py-4">Error: ${escHtml(e.message)}</td></tr>`;
   }
 }
 
@@ -257,7 +253,6 @@ function fmtN(n) {
   if (f >= 1) return f.toFixed(4);
   return f.toFixed(6);
 }
-function escHtml(s) { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
 
 // Enter key filter
 document.getElementById('fSymbol').addEventListener('keydown', e => {

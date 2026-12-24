@@ -4,111 +4,20 @@
 
 {% block extra_css %}
 <style>
-    .settings-container {
-        padding: 20px;
-        max-width: 1200px;
-        margin: 0 auto;
-    }
-
-    .settings-header {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        margin-bottom: 30px;
-        padding-bottom: 20px;
-        border-bottom: 2px solid #2d3548;
-    }
-
-    .settings-title {
-        font-size: 2rem;
-        font-weight: 700;
-        color: #e8eaed;
-        display: flex;
-        align-items: center;
-        gap: 12px;
-    }
-
-    .settings-title i {
-        color: #8b5cf6;
-    }
-
     /* Dark Blue Section Cards */
-    .settings-section {
-        background: #1a1f2e;
-        border: 1px solid #2d3548;
-        border-radius: 12px;
-        padding: 24px;
-        margin-bottom: 24px;
-        box-shadow: 0 4px 6px rgba(0, 0, 0, 0.3);
-    }
-
-    .section-header {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        margin-bottom: 20px;
-        padding-bottom: 16px;
-        border-bottom: 1px solid #2d3548;
-    }
-
-    .section-title {
-        font-size: 1.25rem;
-        font-weight: 600;
-        color: #e8eaed;
-        display: flex;
-        align-items: center;
-        gap: 10px;
-    }
-
-    .section-title i {
-        color: #8b5cf6;
-    }
 
     .setting-grid {
         display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+        grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
         gap: 20px;
     }
 
     /* Setting Items - Darker Blue */
     .setting-item {
-        background: #242b3d;
+        background: var(--bg-secondary);
         padding: 18px;
         border-radius: 10px;
-        border: 1px solid #2d3548;
-    }
-
-    .setting-label {
-        font-size: 0.9rem;
-        font-weight: 600;
-        color: #e8eaed;
-        margin-bottom: 8px;
-        display: flex;
-        align-items: center;
-        gap: 8px;
-    }
-
-    .setting-description {
-        font-size: 0.8rem;
-        color: #9aa0a6;
-        margin-bottom: 12px;
-        line-height: 1.4;
-    }
-
-    .setting-input {
-        width: 100%;
-        padding: 12px 14px;
-        background: #1a1f2e;
-        border: 1px solid #2d3548;
-        border-radius: 8px;
-        color: #e8eaed;
-        font-size: 0.9rem;
-    }
-
-    .setting-input:focus {
-        outline: none;
-        border-color: #8b5cf6;
-        box-shadow: 0 0 0 3px rgba(139, 92, 246, 0.2);
+        border: 1px solid var(--border-color);
     }
 
     .setting-input[type="checkbox"] {
@@ -116,34 +25,18 @@
         margin-right: 8px;
     }
 
-    .setting-select {
-        width: 100%;
-        padding: 12px 14px;
-        background: #1a1f2e;
-        border: 1px solid #2d3548;
-        border-radius: 8px;
-        color: #e8eaed;
-        font-size: 0.9rem;
-        cursor: pointer;
-    }
-
-    .setting-select:focus {
-        outline: none;
-        border-color: #8b5cf6;
-    }
-
     .toggle-switch {
         display: flex;
         align-items: center;
         gap: 12px;
-        color: #9aa0a6;
+        color: var(--text-secondary);
     }
 
     .toggle-switch input[type="checkbox"] {
         width: 48px;
         height: 24px;
         appearance: none;
-        background: #2d3548;
+        background: var(--bg-hover);
         border-radius: 12px;
         position: relative;
         cursor: pointer;
@@ -151,7 +44,7 @@
     }
 
     .toggle-switch input[type="checkbox"]:checked {
-        background: #8b5cf6;
+        background: var(--solid-primary);
     }
 
     .toggle-switch input[type="checkbox"]::before {
@@ -172,8 +65,8 @@
 
     /* Buttons - Gradient Styling */
     .btn-save {
-        background: linear-gradient(135deg, #8b5cf6 0%, #7c3aed 100%);
-        color: #ffffff;
+        background: var(--solid-primary);
+        color: var(--text-primary);
         padding: 12px 24px;
         border: none;
         border-radius: 8px;
@@ -183,16 +76,16 @@
     }
 
     .btn-save:hover {
-        background: linear-gradient(135deg, #7c3aed 0%, #6d28d9 100%);
+        background: var(--solid-primary);
         transform: translateY(-2px);
-        box-shadow: 0 4px 12px rgba(139, 92, 246, 0.4);
+        box-shadow: 0 4px 12px rgba(91, 155, 255, 0.4);
     }
 
     .btn-reset {
-        background: #242b3d;
-        color: #e8eaed;
+        background: var(--bg-secondary);
+        color: var(--text-primary);
         padding: 12px 24px;
-        border: 1px solid #2d3548;
+        border: 1px solid var(--border-color);
         border-radius: 8px;
         font-weight: 600;
         cursor: pointer;
@@ -200,7 +93,7 @@
     }
 
     .btn-reset:hover {
-        background: #2d3548;
+        background: var(--bg-hover);
         border-color: #3d4a5c;
     }
 
@@ -209,7 +102,7 @@
         border: 1px solid rgba(245, 158, 11, 0.4);
         border-radius: 10px;
         padding: 16px;
-        color: #f59e0b;
+        color: var(--accent-warning);
         font-size: 0.875rem;
         display: flex;
         align-items: start;
@@ -218,11 +111,11 @@
     }
 
     .info-box {
-        background: rgba(139, 92, 246, 0.15);
-        border: 1px solid rgba(139, 92, 246, 0.4);
+        background: rgba(91, 155, 255, 0.15);
+        border: 1px solid rgba(91, 155, 255, 0.4);
         border-radius: 10px;
         padding: 16px;
-        color: #a78bfa;
+        color: var(--accent-primary);
         font-size: 0.875rem;
         display: flex;
         align-items: start;
@@ -230,32 +123,18 @@
         margin-bottom: 20px;
     }
 
-    .status-badge {
-        padding: 6px 14px;
-        border-radius: 20px;
-        font-size: 0.75rem;
-        font-weight: 600;
-        text-transform: uppercase;
-        letter-spacing: 0.5px;
-    }
-
     .status-enabled {
         background: rgba(16, 185, 129, 0.2);
-        color: #10b981;
+        color: var(--accent-success);
     }
 
     .status-disabled {
         background: rgba(107, 114, 128, 0.2);
-        color: #9aa0a6;
+        color: var(--text-secondary);
     }
 
     /* Responsive */
     @media (max-width: 768px) {
-        .settings-header {
-            flex-direction: column;
-            gap: 16px;
-            align-items: flex-start;
-        }
 
         .setting-grid {
             grid-template-columns: 1fr;
@@ -266,8 +145,8 @@
 
 {% block content %}
 <div class="settings-container">
-    <div style="background:#1e293b;border:1px solid #334155;border-radius:8px;padding:10px 14px;margin-bottom:14px;font-size:.85rem;color:#cbd5e1">
-      💡 <strong>All Settings:</strong> this page curates the most-used futures knobs. The <a href="/config" style="color:#38bdf8;text-decoration:underline">unified settings editor</a> exposes <em>every</em> key across all futures config groups (futures_general / futures_risk / futures_funding / futures_leverage / …) with inline docs &amp; validation.
+    <div style="background:var(--bg-secondary);border:1px solid var(--border-color);border-radius:8px;padding:10px 14px;margin-bottom:14px;font-size:.85rem;color:var(--text-secondary)">
+      💡 <strong>All Settings:</strong> this page curates the most-used futures knobs. The <a href="/config" style="color:var(--accent-primary);text-decoration:underline">unified settings editor</a> exposes <em>every</em> key across all futures config groups (futures_general / futures_risk / futures_funding / futures_leverage / …) with inline docs &amp; validation.
     </div>
     <!-- Header -->
     <div class="settings-header">
@@ -295,8 +174,8 @@
             <span class="status-badge status-disabled" id="moduleStatus">CHECKING...</span>
         </div>
 
-        <div class="info-box" id="runningInfo" style="display: none; background: #d1fae5; border-color: #10b981;">
-            <i class="fas fa-check-circle" style="color: #10b981;"></i>
+        <div class="info-box" id="runningInfo" style="display: none; background: var(--soft-success); border-color: var(--accent-success);">
+            <i class="fas fa-check-circle" style="color: var(--accent-success);"></i>
             <div id="runningInfoText">
                 <strong>Module Running:</strong> The Futures module is currently active.
             </div>
@@ -417,8 +296,8 @@
         </div>
 
         <!-- Dynamic Position Sizing Sub-section -->
-        <div style="margin-top: 24px; padding-top: 20px; border-top: 1px solid #2d3548;">
-            <h4 style="color: #a78bfa; margin-bottom: 16px; display: flex; align-items: center; gap: 8px;">
+        <div style="margin-top: 24px; padding-top: 20px; border-top: 1px solid var(--border-color);">
+            <h4 style="color: var(--accent-primary); margin-bottom: 16px; display: flex; align-items: center; gap: 8px;">
                 <i class="fas fa-sliders-h"></i>
                 Dynamic Position Sizing
             </h4>
@@ -515,7 +394,7 @@
                     rows="4"
                     style="font-family: monospace; white-space: pre;"
                     placeholder='{"BTC/USDT": 10, "PEPE/USDT": 5}'>{}</textarea>
-                <div id="futures_max_leverage_overrides_err" style="color:#dc2626;font-size:0.85rem;margin-top:6px;display:none;"></div>
+                <div id="futures_max_leverage_overrides_err" style="color:var(--accent-danger);font-size:0.85rem;margin-top:6px;display:none;"></div>
             </div>
         </div>
     </div>
@@ -613,7 +492,7 @@
         <div class="setting-grid">
             <!-- TP1 -->
             <div class="setting-item">
-                <label class="setting-label" style="color: #10b981;">
+                <label class="setting-label" style="color: var(--accent-success);">
                     <i class="fas fa-flag"></i>
                     TP1 Price (%)
                 </label>
@@ -622,7 +501,7 @@
             </div>
 
             <div class="setting-item">
-                <label class="setting-label" style="color: #10b981;">
+                <label class="setting-label" style="color: var(--accent-success);">
                     <i class="fas fa-percentage"></i>
                     TP1 Size (%)
                 </label>
@@ -632,7 +511,7 @@
 
             <!-- TP2 -->
             <div class="setting-item">
-                <label class="setting-label" style="color: #3b82f6;">
+                <label class="setting-label" style="color: var(--accent-primary);">
                     <i class="fas fa-flag"></i>
                     TP2 Price (%)
                 </label>
@@ -641,7 +520,7 @@
             </div>
 
             <div class="setting-item">
-                <label class="setting-label" style="color: #3b82f6;">
+                <label class="setting-label" style="color: var(--accent-primary);">
                     <i class="fas fa-percentage"></i>
                     TP2 Size (%)
                 </label>
@@ -651,7 +530,7 @@
 
             <!-- TP3 -->
             <div class="setting-item">
-                <label class="setting-label" style="color: #f59e0b;">
+                <label class="setting-label" style="color: var(--accent-warning);">
                     <i class="fas fa-flag"></i>
                     TP3 Price (%)
                 </label>
@@ -660,7 +539,7 @@
             </div>
 
             <div class="setting-item">
-                <label class="setting-label" style="color: #f59e0b;">
+                <label class="setting-label" style="color: var(--accent-warning);">
                     <i class="fas fa-percentage"></i>
                     TP3 Size (%)
                 </label>
@@ -670,7 +549,7 @@
 
             <!-- TP4 -->
             <div class="setting-item">
-                <label class="setting-label" style="color: #ef4444;">
+                <label class="setting-label" style="color: var(--accent-danger);">
                     <i class="fas fa-flag"></i>
                     TP4 Price (%)
                 </label>
@@ -679,7 +558,7 @@
             </div>
 
             <div class="setting-item">
-                <label class="setting-label" style="color: #ef4444;">
+                <label class="setting-label" style="color: var(--accent-danger);">
                     <i class="fas fa-percentage"></i>
                     TP4 Size (%)
                 </label>
@@ -748,7 +627,7 @@
 
         <div class="alert-warning" style="background: #433d1e; border: 1px solid #6b5e22; padding: 12px; border-radius: 8px; margin-bottom: 16px;">
             <i class="fas fa-lightbulb" style="color: #f5c518;"></i>
-            <span style="color: #e8eaed;">For paper trading, use a shorter timeframe (5m or 15m) and lower signal score (2-3) to collect more simulated trade data.</span>
+            <span style="color: var(--text-primary);">For paper trading, use a shorter timeframe (5m or 15m) and lower signal score (2-3) to collect more simulated trade data.</span>
         </div>
 
         <div class="setting-grid">
@@ -833,12 +712,12 @@
         </div>
 
         <!-- Wave-5 Risk-Tightening (FUT-RM-15/16/17) -->
-        <div style="margin-top: 24px; padding-top: 20px; border-top: 1px solid #2d3548;">
-            <h4 style="color: #fbbf24; margin-bottom: 16px; display: flex; align-items: center; gap: 8px;">
+        <div style="margin-top: 24px; padding-top: 20px; border-top: 1px solid var(--border-color);">
+            <h4 style="color: var(--accent-warning); margin-bottom: 16px; display: flex; align-items: center; gap: 8px;">
                 <i class="fas fa-shield-alt"></i>
                 Wave-5 Risk Tightening (FUT-RM-15/16/17)
             </h4>
-            <div class="info-box" style="background: rgba(251,191,36,0.10); border-color: rgba(251,191,36,0.30); color: #fbbf24;">
+            <div class="info-box" style="background: rgba(251,191,36,0.10); border-color: rgba(251,191,36,0.30); color: var(--accent-warning);">
                 <i class="fas fa-lightbulb"></i>
                 <div>
                     These three knobs ship default-ON. They reduce trade frequency
@@ -883,8 +762,8 @@
         </div>
 
         <!-- NEW: Advanced Signal Filters -->
-        <div style="margin-top: 24px; padding-top: 20px; border-top: 1px solid #2d3548;">
-            <h4 style="color: #a78bfa; margin-bottom: 16px; display: flex; align-items: center; gap: 8px;">
+        <div style="margin-top: 24px; padding-top: 20px; border-top: 1px solid var(--border-color);">
+            <h4 style="color: var(--accent-primary); margin-bottom: 16px; display: flex; align-items: center; gap: 8px;">
                 <i class="fas fa-filter"></i>
                 Advanced Signal Filters (Profitability Improvements)
             </h4>
@@ -1080,7 +959,7 @@ async function checkModuleRunningStatus() {
                 const network = data.futures.network ? String(data.futures.network).toUpperCase() : '--';
                 const exchange = data.futures.exchange ? String(data.futures.exchange).toUpperCase() : '--';
                 const positions = data.futures.active_positions || 0;
-                runningInfoText.innerHTML = `<strong>Module Running:</strong> ${exchange} ${network} - ${mode} mode | ${positions} active position(s)`;
+                runningInfoText.innerHTML = `<strong>Module Running:</strong> ${escHtml(exchange)} ${escHtml(network)} - ${escHtml(mode)} mode | ${escHtml(positions)} active position(s)`;
                 return;
             }
         }
@@ -1190,8 +1069,8 @@ async function saveSettings() {
     }
 }
 
-function resetSettings() {
-    if (confirm('Reset all futures settings to defaults?')) {
+async function resetSettings() {
+    if ((await uiConfirm('Reset all futures settings to defaults?'))) {
         // Set default values
         document.getElementById('futures_enabled').checked = false;
         document.getElementById('futures_exchange').value = 'binance';
@@ -1284,26 +1163,6 @@ document.addEventListener('DOMContentLoaded', function() {
         }
     });
 });
-
-function showToast(message, type = 'info') {
-    const toast = document.createElement('div');
-    toast.style.cssText = `
-        position: fixed;
-        top: 80px;
-        right: 20px;
-        padding: 16px 24px;
-        background: ${type === 'success' ? '#10b981' : type === 'error' ? '#ef4444' : '#3b82f6'};
-        color: white;
-        border-radius: 8px;
-        box-shadow: 0 4px 12px rgba(0,0,0,0.15);
-        z-index: 10000;
-        font-weight: 600;
-        animation: slideIn 0.3s ease-out;
-    `;
-    toast.textContent = message;
-    document.body.appendChild(toast);
-    setTimeout(() => toast.remove(), 3000);
-}
 
 // Load settings on page load
 document.addEventListener('DOMContentLoaded', loadSettings);

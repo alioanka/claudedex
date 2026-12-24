@@ -1,38 +1,40 @@
 {% extends "base.html" %}
 {% block title %}Advisor — Settings{% endblock %}
 
-{% block content %}
+{% block extra_css %}
 <style>
-  .settings-tabs .nav-link { color: #aaa; border-radius: 8px 8px 0 0; }
-  .settings-tabs .nav-link.active { color: #fff; background: rgba(0,143,251,.18); border-color: rgba(0,143,251,.4) rgba(0,143,251,.4) transparent; }
-  .settings-tabs .nav-link:hover:not(.active) { color: #ddd; }
+  .settings-tabs .nav-link { color: var(--text-secondary); border-radius: 8px 8px 0 0; }
+  .settings-tabs .nav-link.active { color: var(--text-primary); background: rgba(0,143,251,.18); border-color: rgba(0,143,251,.4) rgba(0,143,251,.4) transparent; }
+  .settings-tabs .nav-link:hover:not(.active) { color: var(--text-primary); }
 
   .tab-section-title {
-    font-size:.7rem; text-transform:uppercase; letter-spacing:.07em; color:#555;
+    font-size:.7rem; text-transform:uppercase; letter-spacing:.07em; color:var(--text-muted);
     margin: 1.4rem 0 .6rem; padding-bottom:.3rem; border-bottom:1px solid rgba(255,255,255,.07);
   }
-  .form-label-sm { font-size:.8rem; color:#ccc; }
-  .form-text    { font-size:.72rem; color:#666; }
+  .form-label-sm { font-size:.8rem; color:var(--text-secondary); }
 
   .guide-block {
     background:rgba(255,255,255,.03); border:1px solid rgba(255,255,255,.07);
     border-radius:8px; padding:1rem 1.2rem; margin-bottom:1rem;
   }
-  .guide-block h6 { font-size:.82rem; color:#aaa; margin-bottom:.4rem; }
-  .guide-block p  { font-size:.8rem; color:#888; margin:0; }
-  .guide-block .guide-default { color:#00e396; font-size:.78rem; }
-  .guide-block .guide-recommended { color:#008ffb; font-size:.78rem; }
+  .guide-block h6 { font-size:.82rem; color:var(--text-secondary); margin-bottom:.4rem; }
+  .guide-block p  { font-size:.8rem; color:var(--text-muted); margin:0; }
+  .guide-block .guide-default { color:var(--accent-success); font-size:.78rem; }
+  .guide-block .guide-recommended { color:var(--accent-primary); font-size:.78rem; }
 
   .token-notice {
     background:rgba(254,176,25,.1); border:1px solid rgba(254,176,25,.3);
-    border-radius:8px; padding:.6rem 1rem; font-size:.8rem; color:#feb019;
+    border-radius:8px; padding:.6rem 1rem; font-size:.8rem; color:var(--accent-warning);
     margin-bottom:.8rem;
   }
 </style>
+{% endblock %}
+
+{% block content %}
 
 <div class="container-fluid py-3">
-  <div style="background:#1e293b;border:1px solid #334155;border-radius:8px;padding:10px 14px;margin-bottom:14px;font-size:.85rem;color:#cbd5e1">
-    💡 <strong>All Settings:</strong> the <a href="/config/advisor_config" style="color:#38bdf8;text-decoration:underline">unified settings editor</a> lists <em>every</em> key for this module with inline docs &amp; validation. This page is a curated view.
+  <div style="background:var(--bg-secondary);border:1px solid var(--border-color);border-radius:8px;padding:10px 14px;margin-bottom:14px;font-size:.85rem;color:var(--text-secondary)">
+    💡 <strong>All Settings:</strong> the <a href="/config/advisor_config" style="color:var(--accent-primary);text-decoration:underline">unified settings editor</a> lists <em>every</em> key for this module with inline docs &amp; validation. This page is a curated view.
   </div>
   <div class="d-flex justify-content-between align-items-center mb-3">
     <h5 class="mb-0"><i class="fas fa-cog me-2 text-secondary"></i>Advisor Settings</h5>
@@ -391,7 +393,7 @@
     </div>
     <div class="guide-block">
       <h6>Activation Checklist</h6>
-      <ol style="font-size:.8rem;color:#aaa;padding-left:1.2rem">
+      <ol style="font-size:.8rem;color:var(--text-secondary);padding-left:1.2rem">
         <li>Set <code>ADVISOR_ANTHROPIC_API_KEY</code> in Secure Credentials.</li>
         <li>Set <code>ADVISOR_MODULE_ENABLED=true</code> in <code>.env</code>.</li>
         <li>Optionally set Telegram bot token + chat ID in Secure Credentials.</li>
@@ -475,7 +477,7 @@ async function saveSettings() {
     const data = await res.json();
     const msgEl = document.getElementById('saveMsg');
     if (data.success) {
-      msgEl.innerHTML = '<span class="text-success"><i class="fas fa-check me-1"></i>' + data.message + '</span>';
+      msgEl.innerHTML = '<span class="text-success"><i class="fas fa-check me-1"></i>' + escHtml(data.message) + '</span>';
       setTimeout(() => { msgEl.innerHTML = ''; }, 3000);
     } else {
       msgEl.innerHTML = '<span class="text-danger">Error: ' + escHtml(data.error) + '</span>';
@@ -485,7 +487,6 @@ async function saveSettings() {
   }
 }
 
-function escHtml(s) { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
 
 loadSettings();
 </script>

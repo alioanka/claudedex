@@ -1,43 +1,45 @@
 {% extends "base.html" %}
 {% block title %}Advisor — KAP Disclosures{% endblock %}
 
-{% block content %}
+{% block extra_css %}
 <style>
   .adv-filter-bar {
     display: flex; flex-wrap: wrap; gap: .6rem; margin-bottom: 1rem; align-items: center;
   }
-  .adv-filter-bar .form-control { width: auto; min-width: 120px; font-size: .82rem; }
 
   .pol-badge { font-size:.66rem; font-weight:700; padding:.18rem .55rem; border-radius:20px; white-space:nowrap; }
-  .pol-strong_positive { background:rgba(0,227,150,.22); color:#00e396; }
-  .pol-positive        { background:rgba(0,227,150,.13); color:#00e396; }
-  .pol-neutral         { background:rgba(254,176,25,.15); color:#feb019; }
-  .pol-negative        { background:rgba(255,69,96,.13);  color:#ff4560; }
-  .pol-very_negative   { background:rgba(255,69,96,.25);  color:#ff4560; }
-  .pol-unclassified    { background:rgba(136,136,136,.15); color:#888; }
+  .pol-strong_positive { background:rgba(0,227,150,.22); color:var(--accent-success); }
+  .pol-positive        { background:rgba(0,227,150,.13); color:var(--accent-success); }
+  .pol-neutral         { background:rgba(254,176,25,.15); color:var(--accent-warning); }
+  .pol-negative        { background:rgba(255,69,96,.13);  color:var(--accent-danger); }
+  .pol-very_negative   { background:rgba(255,69,96,.25);  color:var(--accent-danger); }
+  .pol-unclassified    { background:rgba(136,136,136,.15); color:var(--text-muted); }
 
-  .stage-rule { color:#00e396; }
-  .stage-llm  { color:#feb019; }
-  .stage-unclassified, .stage-none { color:#888; }
+  .stage-rule { color:var(--accent-success); }
+  .stage-llm  { color:var(--accent-warning); }
+  .stage-unclassified, .stage-none { color:var(--text-muted); }
 
   .kap-subject {
     max-width: 360px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-    font-size: .8rem; color:#ccc;
+    font-size: .8rem; color:var(--text-secondary);
   }
-  .kap-subject:hover { color:#fff; white-space: normal; max-width:none; }
+  .kap-subject:hover { color:var(--text-primary); white-space: normal; max-width:none; }
 
   .kap-table td, .kap-table th { vertical-align:middle; font-size:.82rem; }
-  .kap-table th { text-transform:uppercase; letter-spacing:.05em; font-size:.7rem; color:#888; }
+  .kap-table th { text-transform:uppercase; letter-spacing:.05em; font-size:.7rem; color:var(--text-muted); }
 
   .kap-disclaimer {
     background:rgba(254,176,25,.08); border:1px solid rgba(254,176,25,.3);
-    border-radius:8px; padding:.7rem 1rem; margin-bottom:1rem; font-size:.82rem; color:#feb019;
+    border-radius:8px; padding:.7rem 1rem; margin-bottom:1rem; font-size:.82rem; color:var(--accent-warning);
   }
   .kap-note {
     background:rgba(0,143,255,.06); border:1px solid rgba(0,143,255,.25);
     border-radius:8px; padding:.6rem 1rem; margin-bottom:1.25rem; font-size:.78rem; color:#7fb4ff;
   }
 </style>
+{% endblock %}
+
+{% block content %}
 
 <div class="container-fluid py-3">
   <div class="d-flex justify-content-between align-items-center mb-3">
@@ -133,35 +135,33 @@ async function loadKap() {
       const conf = r.confidence;
       const confHtml = (conf != null)
         ? `${(conf * 100).toFixed(0)}%`
-        : '<span style="color:#555">—</span>';
-      const evt = r.event_type ? escHtml(r.event_type.replace(/_/g, ' ')) : '<span style="color:#555">—</span>';
+        : '<span style="color:var(--text-muted)">—</span>';
+      const evt = r.event_type ? escHtml(r.event_type.replace(/_/g, ' ')) : '<span style="color:var(--text-muted)">—</span>';
       const tickerHtml = r.ticker ? escHtml(r.ticker) : '—';
       // Only allow http(s) links; escape for attribute context (quotes too).
-      const safeUrl = (r.url && /^https?:\/\//i.test(r.url)) ? escAttr(r.url) : '';
+      const safeUrl = (r.url && /^https?:\/\//i.test(r.url)) ? escHtml(r.url) : '';
       const linkSubject = safeUrl
         ? `<a href="${safeUrl}" target="_blank" rel="noopener noreferrer" style="color:inherit;text-decoration:none">${escHtml(r.subject || '')}</a>`
         : escHtml(r.subject || '');
 
       tr.innerHTML = `
         <td><strong>${tickerHtml}</strong></td>
-        <td style="font-size:.76rem;color:#aaa">${escHtml(r.company_name || '')}</td>
+        <td style="font-size:.76rem;color:var(--text-secondary)">${escHtml(r.company_name || '')}</td>
         <td style="white-space:nowrap;font-size:.75rem">${ts}</td>
         <td>${evt}</td>
-        <td><span class="pol-badge ${polClass(r.base_polarity)}">${polLabel(r.base_polarity)}</span></td>
-        <td class="${stageClass(r.classifier_stage)}" style="font-size:.75rem">${escHtml(r.classifier_stage || '—')}</td>
+        <td><span class="pol-badge ${escHtml(polClass(r.base_polarity))}">${escHtml(polLabel(r.base_polarity))}</span></td>
+        <td class="${escHtml(stageClass(r.classifier_stage))}" style="font-size:.75rem">${escHtml(r.classifier_stage || '—')}</td>
         <td>${confHtml}</td>
-        <td class="kap-subject d-none d-md-table-cell" title="${escAttr(r.subject || '')}">${linkSubject}</td>
+        <td class="kap-subject d-none d-md-table-cell" title="${escHtml(r.subject || '')}">${linkSubject}</td>
       `;
       tbody.appendChild(tr);
     }
   } catch(e) {
-    tbody.innerHTML = `<tr><td colspan="8" class="text-center text-danger py-4">Error: ${e.message}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="8" class="text-center text-danger py-4">Error: ${escHtml(e.message)}</td></tr>`;
   }
 }
 
-function escHtml(s) { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
 // Attribute context also needs quotes escaped.
-function escAttr(s) { return escHtml(s).replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
 
 document.getElementById('fTicker').addEventListener('keydown', e => {
   if (e.key === 'Enter') loadKap();

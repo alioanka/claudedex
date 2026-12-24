@@ -4,141 +4,34 @@
 
 {% block extra_css %}
 <style>
-    .settings-container {
-        padding: 20px;
-        max-width: 1200px;
-        margin: 0 auto;
-    }
-
-    .settings-header {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        margin-bottom: 30px;
-        padding-bottom: 20px;
-        border-bottom: 2px solid #2d3548;
-    }
-
-    .settings-title {
-        font-size: 2rem;
-        font-weight: 700;
-        color: #e8eaed;
-        display: flex;
-        align-items: center;
-        gap: 12px;
-    }
-
-    .settings-title i {
-        color: #14f195;
-    }
-
     /* Dark Blue Section Cards */
-    .settings-section {
-        background: #1a1f2e;
-        border: 1px solid #2d3548;
-        border-radius: 12px;
-        padding: 24px;
-        margin-bottom: 24px;
-        box-shadow: 0 4px 6px rgba(0, 0, 0, 0.3);
-    }
-
-    .section-header {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        margin-bottom: 20px;
-        padding-bottom: 16px;
-        border-bottom: 1px solid #2d3548;
-    }
-
-    .section-title {
-        font-size: 1.25rem;
-        font-weight: 600;
-        color: #e8eaed;
-        display: flex;
-        align-items: center;
-        gap: 10px;
-    }
-
-    .section-title i {
-        color: #14f195;
-    }
 
     .setting-grid {
         display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+        grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
         gap: 20px;
     }
 
     /* Setting Items - Darker Blue */
     .setting-item {
-        background: #242b3d;
+        background: var(--bg-secondary);
         padding: 18px;
         border-radius: 10px;
-        border: 1px solid #2d3548;
-    }
-
-    .setting-label {
-        font-size: 0.9rem;
-        font-weight: 600;
-        color: #e8eaed;
-        margin-bottom: 8px;
-        display: flex;
-        align-items: center;
-        gap: 8px;
-    }
-
-    .setting-description {
-        font-size: 0.8rem;
-        color: #9aa0a6;
-        margin-bottom: 12px;
-        line-height: 1.4;
-    }
-
-    .setting-input {
-        width: 100%;
-        padding: 12px 14px;
-        background: #1a1f2e;
-        border: 1px solid #2d3548;
-        border-radius: 8px;
-        color: #e8eaed;
-        font-size: 0.9rem;
-    }
-
-    .setting-input:focus {
-        outline: none;
-        border-color: #14f195;
-        box-shadow: 0 0 0 3px rgba(20, 241, 149, 0.2);
-    }
-
-    .setting-select {
-        width: 100%;
-        padding: 12px 14px;
-        background: #1a1f2e;
-        border: 1px solid #2d3548;
-        border-radius: 8px;
-        color: #e8eaed;
-        font-size: 0.9rem;
-        cursor: pointer;
-    }
-
-    .setting-select:focus {
-        outline: none;
-        border-color: #14f195;
+        border: 1px solid var(--border-color);
     }
 
     .toggle-switch {
         display: flex;
         align-items: center;
         gap: 12px;
-        color: #9aa0a6;
+        color: var(--text-secondary);
     }
 
     .toggle-switch input[type="checkbox"] {
         width: 48px;
         height: 24px;
         appearance: none;
-        background: #2d3548;
+        background: var(--bg-hover);
         border-radius: 12px;
         position: relative;
         cursor: pointer;
@@ -146,7 +39,7 @@
     }
 
     .toggle-switch input[type="checkbox"]:checked {
-        background: #14f195;
+        background: var(--solid-success);
     }
 
     .toggle-switch input[type="checkbox"]::before {
@@ -167,7 +60,7 @@
 
     /* Buttons - Gradient Styling */
     .btn-save {
-        background: linear-gradient(135deg, #14f195 0%, #0dd884 100%);
+        background: var(--solid-success);
         color: #000000;
         padding: 12px 24px;
         border: none;
@@ -178,16 +71,16 @@
     }
 
     .btn-save:hover {
-        background: linear-gradient(135deg, #0dd884 0%, #0ac076 100%);
+        background: #0dd884;
         transform: translateY(-2px);
         box-shadow: 0 4px 12px rgba(20, 241, 149, 0.4);
     }
 
     .btn-reset {
-        background: #242b3d;
-        color: #e8eaed;
+        background: var(--bg-secondary);
+        color: var(--text-primary);
         padding: 12px 24px;
-        border: 1px solid #2d3548;
+        border: 1px solid var(--border-color);
         border-radius: 8px;
         font-weight: 600;
         cursor: pointer;
@@ -195,7 +88,7 @@
     }
 
     .btn-reset:hover {
-        background: #2d3548;
+        background: var(--bg-hover);
         border-color: #3d4a5c;
     }
 
@@ -204,7 +97,7 @@
         border: 1px solid rgba(245, 158, 11, 0.4);
         border-radius: 10px;
         padding: 16px;
-        color: #f59e0b;
+        color: var(--accent-warning);
         font-size: 0.875rem;
         display: flex;
         align-items: start;
@@ -217,7 +110,7 @@
         border: 1px solid rgba(20, 241, 149, 0.4);
         border-radius: 10px;
         padding: 16px;
-        color: #14f195;
+        color: var(--accent-success);
         font-size: 0.875rem;
         display: flex;
         align-items: start;
@@ -225,29 +118,20 @@
         margin-bottom: 20px;
     }
 
-    .status-badge {
-        padding: 6px 14px;
-        border-radius: 20px;
-        font-size: 0.75rem;
-        font-weight: 600;
-        text-transform: uppercase;
-        letter-spacing: 0.5px;
-    }
-
     .status-enabled {
         background: rgba(16, 185, 129, 0.2);
-        color: #10b981;
+        color: var(--accent-success);
     }
 
     .status-disabled {
         background: rgba(107, 114, 128, 0.2);
-        color: #9aa0a6;
+        color: var(--text-secondary);
     }
 
     /* Strategy Cards */
     .strategy-card {
-        background: #242b3d;
-        border: 2px solid #2d3548;
+        background: var(--bg-secondary);
+        border: 2px solid var(--border-color);
         border-radius: 12px;
         padding: 20px;
         margin-bottom: 16px;
@@ -259,7 +143,7 @@
     }
 
     .strategy-card.enabled {
-        border-color: #14f195;
+        border-color: var(--accent-success);
     }
 
     .strategy-header {
@@ -268,13 +152,13 @@
         align-items: center;
         margin-bottom: 16px;
         padding-bottom: 12px;
-        border-bottom: 1px solid #2d3548;
+        border-bottom: 1px solid var(--border-color);
     }
 
     .strategy-name {
         font-size: 1.1rem;
         font-weight: 700;
-        color: #e8eaed;
+        color: var(--text-primary);
         display: flex;
         align-items: center;
         gap: 10px;
@@ -285,18 +169,13 @@
         padding: 4px 10px;
         border-radius: 6px;
         background: rgba(20, 241, 149, 0.2);
-        color: #14f195;
+        color: var(--accent-success);
         font-weight: 600;
         text-transform: uppercase;
     }
 
     /* Responsive */
     @media (max-width: 768px) {
-        .settings-header {
-            flex-direction: column;
-            gap: 16px;
-            align-items: flex-start;
-        }
 
         .setting-grid {
             grid-template-columns: 1fr;
@@ -307,8 +186,8 @@
 
 {% block content %}
 <div class="settings-container">
-    <div style="background:#1e293b;border:1px solid #334155;border-radius:8px;padding:10px 14px;margin-bottom:14px;font-size:.85rem;color:#cbd5e1">
-      💡 <strong>All Settings:</strong> this page curates the most-used Solana knobs. The <a href="/config" style="color:#38bdf8;text-decoration:underline">unified settings editor</a> exposes <em>every</em> key across all Solana config groups with inline docs &amp; validation.
+    <div style="background:var(--bg-secondary);border:1px solid var(--border-color);border-radius:8px;padding:10px 14px;margin-bottom:14px;font-size:.85rem;color:var(--text-secondary)">
+      💡 <strong>All Settings:</strong> this page curates the most-used Solana knobs. The <a href="/config" style="color:var(--accent-primary);text-decoration:underline">unified settings editor</a> exposes <em>every</em> key across all Solana config groups with inline docs &amp; validation.
     </div>
     <!-- Header -->
     <div class="settings-header">
@@ -477,7 +356,7 @@
 
             <div class="setting-item">
                 <label class="setting-label">
-                    <i class="fas fa-exclamation-triangle" style="color:#f59e0b"></i>
+                    <i class="fas fa-exclamation-triangle" style="color:var(--accent-warning)"></i>
                     Max Drawdown Kill-Switch (%)
                 </label>
                 <div class="setting-description">Disable new entries if realized daily PnL falls below -this% of starting capital. 0 = disabled. Default: 15. (mig 050)</div>
@@ -486,7 +365,7 @@
 
             <div class="setting-item">
                 <label class="setting-label">
-                    <i class="fas fa-ban" style="color:#ef4444"></i>
+                    <i class="fas fa-ban" style="color:var(--accent-danger)"></i>
                     Max Consecutive Losses Kill-Switch
                 </label>
                 <div class="setting-description">Pause strategy after N consecutive losses. 0 = disabled. Default: 8. (mig 050)</div>
@@ -612,9 +491,9 @@
                 </div>
 
                 <!-- Wave-16 Jupiter partial-take + trail (mig 050) -->
-                <div class="setting-item" style="border-top: 1px solid #2d3548; padding-top: 16px; margin-top: 4px;">
+                <div class="setting-item" style="border-top: 1px solid var(--border-color); padding-top: 16px; margin-top: 4px;">
                     <label class="setting-label">
-                        <i class="fas fa-percentage" style="color:#14f195"></i>
+                        <i class="fas fa-percentage" style="color:var(--accent-success)"></i>
                         Jupiter Partial Take Enabled
                     </label>
                     <div class="setting-description">Sell jupiter_partial_take_pct at TP level then trail the remainder. Raises avg win without touching WR. Default: off. (mig 050)</div>
@@ -635,7 +514,7 @@
 
                 <div class="setting-item">
                     <label class="setting-label">
-                        <i class="fas fa-chart-line" style="color:#14f195"></i>
+                        <i class="fas fa-chart-line" style="color:var(--accent-success)"></i>
                         Trail After Jupiter Partial Take
                     </label>
                     <div class="setting-description">Trail the remaining Jupiter position after partial TP exit. Default: off. (mig 050)</div>
@@ -816,14 +695,14 @@
             </div>
 
             <!-- NEW: Advanced Trailing Stop Settings -->
-            <div style="margin-top: 24px; padding-top: 20px; border-top: 1px solid #2d3548;">
-                <h4 style="color: #f59e0b; margin-bottom: 16px; display: flex; align-items: center; gap: 8px;">
+            <div style="margin-top: 24px; padding-top: 20px; border-top: 1px solid var(--border-color);">
+                <h4 style="color: var(--accent-warning); margin-bottom: 16px; display: flex; align-items: center; gap: 8px;">
                     <i class="fas fa-rocket"></i>
                     Advanced Trailing Stop (Capture 10x-100x Gains)
                 </h4>
                 <div class="info-box" style="background: rgba(245, 158, 11, 0.1); border-color: rgba(245, 158, 11, 0.3);">
-                    <i class="fas fa-lightbulb" style="color: #f59e0b;"></i>
-                    <div style="color: #fcd34d;">
+                    <i class="fas fa-lightbulb" style="color: var(--accent-warning);"></i>
+                    <div style="color: var(--accent-warning);">
                         <strong>Profitability Tip:</strong> The trailing stop system uses multiple tiers to protect profits while letting winners run.
                         Tier 0 protects against big losses, then each tier locks in more profit as price increases.
                     </div>
@@ -861,8 +740,8 @@
                 </div>
 
                 <div class="info-box" style="margin-top: 16px; background: rgba(16, 185, 129, 0.1); border-color: rgba(16, 185, 129, 0.3);">
-                    <i class="fas fa-list-ol" style="color: #10b981;"></i>
-                    <div style="color: #6ee7b7;">
+                    <i class="fas fa-list-ol" style="color: var(--accent-success);"></i>
+                    <div style="color: var(--accent-success);">
                         <strong>Trailing Tier Structure:</strong><br>
                         <small>
                         Tier 0 (0-20% gain): SL at -12% (capital protection)<br>
@@ -878,14 +757,14 @@
             </div>
 
             <!-- NEW: Safety & Scam Detection Settings -->
-            <div style="margin-top: 24px; padding-top: 20px; border-top: 1px solid #2d3548;">
-                <h4 style="color: #ef4444; margin-bottom: 16px; display: flex; align-items: center; gap: 8px;">
+            <div style="margin-top: 24px; padding-top: 20px; border-top: 1px solid var(--border-color);">
+                <h4 style="color: var(--accent-danger); margin-bottom: 16px; display: flex; align-items: center; gap: 8px;">
                     <i class="fas fa-shield-virus"></i>
                     Safety & Scam Detection
                 </h4>
                 <div class="info-box" style="background: rgba(239, 68, 68, 0.1); border-color: rgba(239, 68, 68, 0.3);">
-                    <i class="fas fa-shield-alt" style="color: #ef4444;"></i>
-                    <div style="color: #fca5a5;">
+                    <i class="fas fa-shield-alt" style="color: var(--accent-danger);"></i>
+                    <div style="color: var(--accent-danger);">
                         <strong>Scam Protection:</strong> These settings help filter out scam tokens before buying.
                         Tokens with suspicious names (TRUMP, ELON, etc.), too few holders, or high dev holdings are blocked.
                     </div>
@@ -1040,8 +919,8 @@ async function saveSettings() {
     }
 }
 
-function resetSettings() {
-    if (confirm('Reset all Solana settings to defaults?')) {
+async function resetSettings() {
+    if ((await uiConfirm('Reset all Solana settings to defaults?'))) {
         // Module
         document.getElementById('solana_enabled').checked = false;
 
@@ -1114,26 +993,6 @@ function resetSettings() {
         updateStrategyCards();
         showToast('Settings reset to defaults', 'info');
     }
-}
-
-function showToast(message, type = 'info') {
-    const toast = document.createElement('div');
-    toast.style.cssText = `
-        position: fixed;
-        top: 80px;
-        right: 20px;
-        padding: 16px 24px;
-        background: ${type === 'success' ? '#14f195' : type === 'error' ? '#ef4444' : '#3b82f6'};
-        color: ${type === 'success' ? '#000' : '#fff'};
-        border-radius: 8px;
-        box-shadow: 0 4px 12px rgba(0,0,0,0.15);
-        z-index: 10000;
-        font-weight: 600;
-        animation: slideIn 0.3s ease-out;
-    `;
-    toast.textContent = message;
-    document.body.appendChild(toast);
-    setTimeout(() => toast.remove(), 3000);
 }
 
 // Event listeners

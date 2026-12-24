@@ -4,23 +4,12 @@
 
 {% block extra_head %}
 <style>
-    .dashboard-container { padding: 20px; }
-    .dashboard-header { margin-bottom: 24px; }
-    .dashboard-title { font-size: 2rem; font-weight: 700; color: var(--text-primary); }
-    .dashboard-subtitle { color: var(--text-secondary); font-size: 1rem; margin-top: 4px; }
-    .section-card { background: var(--card-bg); border: 1px solid var(--border-color); border-radius: 12px; padding: 20px; margin-bottom: 24px; }
-    .section-title { font-size: 1.1rem; font-weight: 600; color: var(--text-primary); margin-bottom: 14px; }
-    .data-table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
-    .data-table th, .data-table td { padding: 8px 10px; text-align: left; border-bottom: 1px solid var(--border-color); color: var(--text-primary); }
-    .data-table th { color: var(--text-secondary); font-weight: 600; font-size: 0.78rem; text-transform: uppercase; }
     .shadow-banner { background: rgba(245,158,11,0.12); border: 1px solid rgba(245,158,11,0.4);
                      border-radius: 10px; padding: 14px 18px; color: var(--text-primary); margin-bottom: 24px; }
-    .pnl-pos { color: #10b981; font-weight: 600; }
-    .pnl-neg { color: #dc2626; font-weight: 600; }
     .sim-badge { padding: 2px 8px; border-radius: 10px; font-size: 0.72rem; font-weight: 600;
-                 background: rgba(245,158,11,0.15); color: #f59e0b; }
+                 background: rgba(245,158,11,0.15); color: var(--accent-warning); }
     .live-badge { padding: 2px 8px; border-radius: 10px; font-size: 0.72rem; font-weight: 600;
-                  background: rgba(16,185,129,0.15); color: #10b981; }
+                  background: var(--solid-danger); color: #fff; }
 </style>
 {% endblock %}
 
@@ -66,7 +55,7 @@
 </div>
 
 <script>
-function fmtUsd(v) { return v === null || v === undefined ? '--' : '$' + Number(v).toFixed(2); }
+function fmtUsd(v) { return v === null || v === undefined ? '--' : formatCurrency(Number(v), 2); }
 function fmtP(v) { return (v === null || v === undefined) ? '-' : Number(v).toFixed(3); }
 
 async function loadPositions() {
@@ -92,16 +81,16 @@ async function loadPositions() {
             const cls = u === undefined || u === null ? '' : (u >= 0 ? 'pnl-pos' : 'pnl-neg');
             return `
             <tr>
-                <td title="${p.market_id}">${(p.question || p.market_id).slice(0, 60)}</td>
-                <td>${p.outcome || '-'}</td>
+                <td title="${escHtml(p.market_id)}">${escHtml((p.question || p.market_id).slice(0, 60))}</td>
+                <td>${escHtml(p.outcome || '-')}</td>
                 <td>${fmtUsd(p.net_usd)}</td>
                 <td>${fmtP(p.avg_entry)}</td>
                 <td>${fmtP(p.mark_yes)}</td>
                 <td>${fmtP(p.mark_no)}</td>
                 <td>${fmtUsd(p.value_now_usd)}</td>
                 <td class="${cls}">${fmtUsd(u)}</td>
-                <td>${p.legs}</td>
-                <td>${(p.last_trade_at || '').slice(5, 19).replace('T', ' ')}</td>
+                <td>${escHtml(p.legs)}</td>
+                <td>${escHtml((p.last_trade_at || '').slice(5, 19).replace('T', ' '))}</td>
             </tr>`;
         }).join('');
     } catch (e) { /* fail-soft */ }
@@ -119,16 +108,16 @@ async function loadTrades() {
         }
         tb.innerHTML = rows.map(t => `
             <tr>
-                <td>${(t.created_at || '').slice(5, 19).replace('T', ' ')}</td>
-                <td title="${t.market_id}">${(t.market_question || t.market_id).slice(0, 50)}</td>
-                <td>${t.strategy}</td>
-                <td>${t.side || '-'}</td>
-                <td>${t.outcome || '-'}</td>
+                <td>${escHtml((t.created_at || '').slice(5, 19).replace('T', ' '))}</td>
+                <td title="${escHtml(t.market_id)}">${escHtml((t.market_question || t.market_id).slice(0, 50))}</td>
+                <td>${escHtml(t.strategy)}</td>
+                <td>${escHtml(t.side || '-')}</td>
+                <td>${escHtml(t.outcome || '-')}</td>
                 <td>${fmtP(t.price)}</td>
                 <td>${fmtUsd(t.size_usd)}</td>
-                <td>${t.expected_edge_bps ?? '-'}</td>
-                <td>${t.status || '-'}</td>
-                <td>${t.skip_reason || '-'}</td>
+                <td>${escHtml(t.expected_edge_bps ?? '-')}</td>
+                <td>${escHtml(t.status || '-')}</td>
+                <td>${escHtml(t.skip_reason || '-')}</td>
                 <td>${t.is_simulated ? '<span class="sim-badge">SIM</span>' : '<span class="live-badge">LIVE</span>'}</td>
             </tr>`).join('');
     } catch (e) { /* fail-soft */ }

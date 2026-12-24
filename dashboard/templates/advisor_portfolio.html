@@ -1,29 +1,26 @@
 {% extends "base.html" %}
 {% block title %}Advisor — My Portfolio{% endblock %}
 
-{% block content %}
+{% block extra_css %}
 <style>
   .port-summary-bar {
-    display:grid; grid-template-columns: repeat(auto-fit,minmax(150px,1fr)); gap:.8rem; margin-bottom:1.25rem;
+    display:grid; grid-template-columns: repeat(auto-fit,minmax(min(100%, 150px), 1fr)); gap:.8rem; margin-bottom:1.25rem;
   }
   .port-stat {
     background:rgba(255,255,255,.04); border:1px solid rgba(255,255,255,.08);
     border-radius:10px; padding:.85rem 1rem; text-align:center;
   }
   .port-stat .sv { font-size:1.45rem; font-weight:700; }
-  .port-stat .sl { font-size:.7rem; text-transform:uppercase; letter-spacing:.05em; color:#666; margin-top:.2rem; }
+  .port-stat .sl { font-size:.7rem; text-transform:uppercase; letter-spacing:.05em; color:var(--text-muted); margin-top:.2rem; }
 
   .port-table td, .port-table th { vertical-align:middle; font-size:.82rem; }
-  .port-table th { text-transform:uppercase; font-size:.7rem; color:#888; letter-spacing:.05em; }
-
-  .pnl-pos { color:#00e396; }
-  .pnl-neg { color:#ff4560; }
+  .port-table th { text-transform:uppercase; font-size:.7rem; color:var(--text-muted); letter-spacing:.05em; }
 
   .add-form-card {
     background:rgba(255,255,255,.04); border:1px solid rgba(255,255,255,.08);
     border-radius:12px; padding:1.2rem 1.4rem; margin-bottom:1.5rem;
   }
-  .add-form-card h6 { color:#aaa; font-size:.85rem; margin-bottom:1rem; text-transform:uppercase; letter-spacing:.05em; }
+  .add-form-card h6 { color:var(--text-secondary); font-size:.85rem; margin-bottom:1rem; text-transform:uppercase; letter-spacing:.05em; }
 
   .advice-only-notice {
     background:rgba(119,93,208,.12); border:1px solid rgba(119,93,208,.3);
@@ -32,10 +29,13 @@
   }
 
   @media (max-width:640px) {
-    .port-summary-bar { grid-template-columns: repeat(2,1fr); }
+    .port-summary-bar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .d-sm-none { display:none !important; }
   }
 </style>
+{% endblock %}
+
+{% block content %}
 
 <div class="container-fluid py-3">
   <div class="d-flex justify-content-between align-items-center mb-3">
@@ -145,7 +145,7 @@ async function loadPortfolio() {
       '$' + data.total_value.toLocaleString(undefined,{maximumFractionDigits:0});
     const pnlEl = document.getElementById('psTotalPnl');
     const p = data.total_pnl;
-    pnlEl.textContent = (p >= 0 ? '+' : '') + '$' + Math.abs(p).toLocaleString(undefined,{maximumFractionDigits:0});
+    pnlEl.textContent = fmtUsd(p, 0, true);
     pnlEl.className = 'sv ' + (p > 0 ? 'pnl-pos' : p < 0 ? 'pnl-neg' : 'text-muted');
     document.getElementById('psPositions').textContent = holdings.length;
 
@@ -166,22 +166,22 @@ async function loadPortfolio() {
 
       tr.innerHTML = `
         <td><strong>${escHtml(r.symbol)}</strong></td>
-        <td style="font-size:.75rem">${fmtMarket(r.market)}</td>
+        <td style="font-size:.75rem">${escHtml(fmtMarket(r.market))}</td>
         <td>${fmtQty(r.quantity)}</td>
         <td>$${fmtN(r.avg_cost)}</td>
-        <td>${r.current_price != null ? '$'+fmtN(r.current_price) : '<span style="color:#555">—</span>'}</td>
-        <td>${r.market_value != null ? '$'+r.market_value.toLocaleString(undefined,{maximumFractionDigits:2}) : '<span style="color:#555">—</span>'}</td>
+        <td>${r.current_price != null ? '$'+fmtN(r.current_price) : '<span style="color:var(--text-muted)">—</span>'}</td>
+        <td>${r.market_value != null ? '$'+r.market_value.toLocaleString(undefined,{maximumFractionDigits:2}) : '<span style="color:var(--text-muted)">—</span>'}</td>
         <td class="${pnlCls}">${r.unrealized_pnl != null ? (r.unrealized_pnl>=0?'+$':'-$')+Math.abs(r.unrealized_pnl).toFixed(2) : '—'}</td>
         <td class="${pnlPctCls}">${r.unrealized_pnl_pct != null ? (r.unrealized_pnl_pct>=0?'+':'')+r.unrealized_pnl_pct.toFixed(2)+'%' : '—'}</td>
-        <td class="d-sm-none" style="font-size:.75rem;color:#888">${escHtml(r.notes||'')}</td>
+        <td class="d-sm-none" style="font-size:.75rem;color:var(--text-muted)">${escHtml(r.notes||'')}</td>
         <td style="font-size:.75rem">${ts}</td>
         <td>
           <button class="btn btn-sm btn-outline-secondary" style="font-size:.72rem;padding:.18rem .45rem"
-                  onclick="editHolding(${r.id})">
+                  onclick="editHolding(${escJs(r.id)})">
             <i class="fas fa-edit"></i>
           </button>
           <button class="btn btn-sm btn-outline-danger" style="font-size:.72rem;padding:.18rem .45rem"
-                  onclick="deleteHolding(${r.id},'${escHtml(r.symbol)}')">
+                  onclick="deleteHolding(${escJs(r.id)},'${escJs(r.symbol)}')">
             <i class="fas fa-trash"></i>
           </button>
         </td>
@@ -222,7 +222,7 @@ async function saveHolding() {
     });
     const data = await res.json();
     if (data.success) {
-      msgEl.innerHTML = '<span class="text-success"><i class="fas fa-check me-1"></i>' + data.message + '</span>';
+      msgEl.innerHTML = '<span class="text-success"><i class="fas fa-check me-1"></i>' + escHtml(data.message) + '</span>';
       // Clear form
       ['fSymbol','fQty','fCost','fCurrentPrice','fNotes'].forEach(id => { document.getElementById(id).value = ''; });
       setTimeout(() => { msgEl.innerHTML = ''; }, 3000);
@@ -249,13 +249,13 @@ function editHolding(id) {
 }
 
 async function deleteHolding(id, symbol) {
-  if (!confirm(`Delete holding for ${symbol}?`)) return;
+  if (!(await uiConfirm(`Delete holding for ${symbol}?`))) return;
   try {
     const res = await fetch(`/api/advisor/portfolio/${id}/delete`, { method: 'POST', headers: window.withCsrfHeaders('POST') });
     const data = await res.json();
     if (data.success) { loadPortfolio(); }
-    else { alert('Error: ' + data.error); }
-  } catch(e) { alert('Request failed: ' + e.message); }
+    else { notify('Error: ' + data.error); }
+  } catch(e) { notify('Request failed: ' + e.message); }
 }
 
 const MARKET_ICONS = { crypto:'₿', us_equities:'📈', bist:'🇹🇷', fx:'💱', midas_funds:'🏦' };
@@ -271,7 +271,6 @@ function fmtQty(q) {
   const f = parseFloat(q);
   return f >= 100 ? f.toLocaleString(undefined,{maximumFractionDigits:4}) : f.toFixed(6).replace(/\.?0+$/,'');
 }
-function escHtml(s) { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
 
 loadPortfolio();
 </script>

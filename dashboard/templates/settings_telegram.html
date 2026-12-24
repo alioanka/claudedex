@@ -4,8 +4,8 @@
 
 {% block content %}
 <div class="container-fluid">
-    <div style="background:#1e293b;border:1px solid #334155;border-radius:8px;padding:10px 14px;margin:10px 0 14px;font-size:.85rem;color:#cbd5e1">
-      💡 <strong>All Settings:</strong> the <a href="/config/telegram_config" style="color:#38bdf8;text-decoration:underline">unified settings editor</a> lists <em>every</em> key for this module with inline docs &amp; validation. This page is a curated view.
+    <div style="background:var(--bg-secondary);border:1px solid var(--border-color);border-radius:8px;padding:10px 14px;margin:10px 0 14px;font-size:.85rem;color:var(--text-secondary)">
+      💡 <strong>All Settings:</strong> the <a href="/config/telegram_config" style="color:var(--accent-primary);text-decoration:underline">unified settings editor</a> lists <em>every</em> key for this module with inline docs &amp; validation. This page is a curated view.
     </div>
     <div class="row mb-4">
         <div class="col-12">
@@ -20,7 +20,7 @@
                     <div class="alert alert-info mb-4">
                         <i class="fas fa-info-circle me-2"></i>
                         <strong>Topic-Routed Notifications:</strong> Each trading module posts to its own Telegram topic thread inside a single supergroup. Set up your bot and group first — see
-                        <a href="/docs/TELEGRAM_SETUP.md" class="alert-link" target="_blank">docs/TELEGRAM_SETUP.md</a>
+                        <code>docs/TELEGRAM_SETUP.md</code>
                         for the step-by-step guide. Leave topic IDs blank to fall back to legacy single-DM mode.
                     </div>
 
@@ -160,7 +160,7 @@
                                 </div>
 
                                 <!-- Configured topics summary (read-only) -->
-                                <div class="card mt-3" style="border: 1px solid #334155;">
+                                <div class="card mt-3" style="border: 1px solid var(--border-color);">
                                     <div class="card-header py-2">
                                         <small class="text-muted text-uppercase">Configured Topics Summary</small>
                                     </div>
@@ -268,7 +268,7 @@
   -d message_thread_id=&lt;TOPIC_ID&gt; \
   -d text="ClaudeDex test message"</pre>
                                     A "Send Test Message" button that calls the notification engine directly is tracked as a follow-up in
-                                    <a href="/docs/agents/MASTER_BACKLOG.md" class="alert-link">MASTER_BACKLOG.md</a>
+                                    <code>docs/agents/MASTER_BACKLOG.md</code>
                                     (requires engine agent coordination to avoid coupling).
                                 </div>
                             </div>
@@ -389,7 +389,7 @@
             container.innerHTML = '<small class="text-muted">No topics configured — legacy DM mode active.</small>';
         } else {
             container.innerHTML = configured.map(([name, id]) =>
-                `<div class="d-flex justify-content-between"><small>${name}</small><code class="small">${id}</code></div>`
+                `<div class="d-flex justify-content-between"><small>${escHtml(name)}</small><code class="small">${escHtml(id)}</code></div>`
             ).join('');
         }
     }
@@ -445,11 +445,7 @@
             const data = await response.json();
 
             if (data.success) {
-                if (typeof showNotification === 'function') {
-                    showNotification('Telegram settings saved', 'success');
-                } else {
-                    alert('Settings saved successfully!');
-                }
+                showToast('success', 'Telegram settings saved');
                 renderTopicSummary(settings);
             } else {
                 showError('Error saving settings: ' + (data.error || 'unknown'));
@@ -461,11 +457,7 @@
     }
 
     function showError(msg) {
-        if (typeof showNotification === 'function') {
-            showNotification(msg, 'error');
-        } else {
-            alert(msg);
-        }
+        showToast('error', msg);
     }
 </script>
 {% endblock %}

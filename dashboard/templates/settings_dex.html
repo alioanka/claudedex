@@ -1,14 +1,14 @@
 {% extends "base.html" %}
 
-{% block title %}DEX Settings - DexScreener Trading Bot{% endblock %}
+{% block title %}DEX Settings - ClaudeDex{% endblock %}
 
 {% block content %}
-<div style="background:#1e293b;border:1px solid #334155;border-radius:8px;padding:10px 14px;margin-bottom:14px;font-size:.85rem;color:#cbd5e1">
+<div style="background:var(--bg-secondary);border:1px solid var(--border-color);border-radius:8px;padding:10px 14px;margin-bottom:14px;font-size:.85rem;color:var(--text-secondary)">
   💡 <strong>Module-scoped page.</strong> This page edits the DEX engine's own config groups.
   App-global settings (account, API keys, monitoring, feature flags, secrets) live in the
-  <a href="/config" style="color:#38bdf8;text-decoration:underline">unified settings editor</a>
+  <a href="/config" style="color:var(--accent-primary);text-decoration:underline">unified settings editor</a>
   (every key, typed validation, inline docs, audit trail) and in
-  <a href="/credentials" style="color:#38bdf8;text-decoration:underline">Secure Credentials</a>.
+  <a href="/credentials" style="color:var(--accent-primary);text-decoration:underline">Secure Credentials</a>.
 </div>
 <div class="page-header">
     <h1>DEX Settings</h1>
@@ -131,7 +131,7 @@
                     flag (<code>logs/.pause_dex</code>) are all checked at the broadcast
                     boundary. The exit watchdog auto-closes only in DRY_RUN; LIVE closes go
                     through the on-chain sell path.</li>
-                <li>Emergency stop: the red sidebar button writes the kill-switch that every
+                <li>Kill switch: the red button in the top bar writes the kill-switch that every
                     module polls.</li>
             </ol>
 
@@ -153,7 +153,7 @@
 {% endblock %}
 
 {% block extra_js %}
-<script src="/static/js/settings.js?v=5"></script>
+<script src="/static/js/settings.js?v={{ asset_version or 'dev' }}"></script>
 <script src="/static/js/dry_run_widget.js?v={{ asset_version or 'dev' }}"></script>
 <script>document.addEventListener('DOMContentLoaded', function () {
     DryRunWidget.init('dex');
@@ -169,7 +169,7 @@
                 ? d.data.ml_models.ensemble_version.value : null;
             if (ver) {
                 banner.className = 'alert alert-success mb-3';
-                banner.innerHTML = '<i class="fas fa-check-circle me-1"></i> Ensemble trained — version: <strong>' + ver + '</strong>';
+                banner.innerHTML = '<i class="fas fa-check-circle me-1"></i> Ensemble trained — version: <strong>' + escHtml(ver) + '</strong>';
             } else {
                 banner.className = 'alert alert-warning mb-3';
                 banner.innerHTML = '<i class="fas fa-exclamation-triangle me-1"></i> Ensemble not yet trained. Run <code>python scripts/train_ensemble.py --days 90</code> after 50+ closed trades. Until then, the engine uses <em>heuristic_fallback</em>.';

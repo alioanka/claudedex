@@ -4,22 +4,13 @@
 
 {% block extra_head %}
 <style>
-    .dashboard-container { padding: 20px; }
-    .dashboard-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px; flex-wrap: wrap; gap: 10px; }
-    .dashboard-title { font-size: 2rem; font-weight: 700; color: var(--text-primary); }
-    .dashboard-subtitle { color: var(--text-secondary); font-size: 1rem; margin-top: 4px; }
-    .section-card { background: var(--card-bg); border: 1px solid var(--border-color); border-radius: 12px; padding: 20px; margin-bottom: 24px; }
-    .section-title { font-size: 1.1rem; font-weight: 600; color: var(--text-primary); margin-bottom: 14px; }
     .chart-container { position: relative; height: 300px; }
-    .chart-row { display: grid; grid-template-columns: 2fr 1fr; gap: 20px; }
+    .chart-row { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 20px; }
     @media (max-width: 900px) { .chart-row { grid-template-columns: 1fr; } }
     .honesty-banner { background: rgba(245,158,11,0.12); border: 1px solid rgba(245,158,11,0.4);
                       border-radius: 10px; padding: 14px 18px; color: var(--text-primary); margin-bottom: 24px; }
-    .data-table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
-    .data-table th, .data-table td { padding: 8px 10px; text-align: left; border-bottom: 1px solid var(--border-color); color: var(--text-primary); }
-    .data-table th { color: var(--text-secondary); font-weight: 600; font-size: 0.78rem; text-transform: uppercase; }
-    .ret-pos { color: #10b981; font-weight: 600; }
-    .ret-neg { color: #dc2626; font-weight: 600; }
+    .ret-pos { color: var(--accent-success); font-weight: 600; }
+    .ret-neg { color: var(--accent-danger); font-weight: 600; }
 </style>
 {% endblock %}
 
@@ -110,7 +101,7 @@ async function refreshAll() {
             type: 'line',
             data: { labels, datasets: [{ label: 'Cumulative expected PnL ($, simulated)',
                     data: body.daily_pnl.map(r => r.cumulative),
-                    borderColor: '#8b5cf6', backgroundColor: 'rgba(139,92,246,0.1)', fill: true, tension: 0.3 }] },
+                    borderColor: '#5b9bff', backgroundColor: 'rgba(91, 155, 255, 0.1)', fill: true, tension: 0.3 }] },
             options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { position: 'top' } } }
         });
 
@@ -135,14 +126,13 @@ async function refreshAll() {
         const withHit = ht.filter(r => r.hit_24h !== null && r.n_24h > 0);
         if (winRateChart) winRateChart.destroy();
         if (withHit.length) {
-            const colors = { risk_free_arb: '#10b981', momentum: '#3b82f6', new_market: '#f59e0b' };
             winRateChart = new Chart(document.getElementById('winRateChart'), {
                 type: 'bar',
                 data: {
                     labels: withHit.map(r => r.signal_type),
                     datasets: [{ label: 'hit rate 24h (%)',
                                  data: withHit.map(r => (r.hit_24h * 100).toFixed(1)),
-                                 backgroundColor: withHit.map(r => colors[r.signal_type] || '#8b5cf6') }],
+                                 backgroundColor: withHit.map(r => seriesColor(r.signal_type)) }],
                 },
                 options: { responsive: true, maintainAspectRatio: false, indexAxis: 'y',
                            plugins: { legend: { display: false } },
@@ -157,10 +147,10 @@ async function refreshAll() {
         } else {
             tb.innerHTML = ht.map(r => `
                 <tr>
-                    <td>${r.signal_type}</td>
-                    <td>${r.n_1h}</td><td>${fmtAvg(r.avg_1h)}</td><td>${fmtHit(r.hit_1h)}</td>
-                    <td>${r.n_6h}</td><td>${fmtAvg(r.avg_6h)}</td><td>${fmtHit(r.hit_6h)}</td>
-                    <td>${r.n_24h}</td><td>${fmtAvg(r.avg_24h)}</td><td>${fmtHit(r.hit_24h)}</td>
+                    <td>${escHtml(r.signal_type)}</td>
+                    <td>${escHtml(r.n_1h)}</td><td>${fmtAvg(r.avg_1h)}</td><td>${fmtHit(r.hit_1h)}</td>
+                    <td>${escHtml(r.n_6h)}</td><td>${fmtAvg(r.avg_6h)}</td><td>${fmtHit(r.hit_6h)}</td>
+                    <td>${escHtml(r.n_24h)}</td><td>${fmtAvg(r.avg_24h)}</td><td>${fmtHit(r.hit_24h)}</td>
                 </tr>`).join('');
         }
     } catch (e) { /* fail-soft */ }

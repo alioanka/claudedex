@@ -4,20 +4,8 @@
 
 {% block extra_head %}
 <style>
-    .dashboard-container { padding: 20px; }
-    .dashboard-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px; }
-    .dashboard-title { font-size: 2rem; font-weight: 700; color: var(--text-primary); }
-    .dashboard-subtitle { color: var(--text-secondary); font-size: 1rem; margin-top: 4px; }
-    .section-card { background: var(--card-bg); border: 1px solid var(--border-color); border-radius: 12px; padding: 20px; margin-bottom: 24px; }
-    .section-title { font-size: 1.1rem; font-weight: 600; color: var(--text-primary); margin-bottom: 14px; }
-    .section-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; flex-wrap: wrap; gap: 10px; }
     .chart-container { position: relative; height: 320px; }
-    .data-table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
-    .data-table th, .data-table td { padding: 8px 10px; text-align: left; border-bottom: 1px solid var(--border-color); color: var(--text-primary); }
-    .data-table th { color: var(--text-secondary); font-weight: 600; font-size: 0.78rem; text-transform: uppercase; cursor: pointer; }
-    .data-table tbody tr { cursor: pointer; }
-    .data-table tbody tr:hover { background: rgba(59,130,246,0.08); }
-    .arb-glow { color: #10b981; font-weight: 700; }
+    .arb-glow { color: var(--accent-success); font-weight: 700; }
 </style>
 {% endblock %}
 
@@ -98,17 +86,17 @@ function renderTable() {
         return;
     }
     tb.innerHTML = rows.map(m => `
-        <tr onclick="openDetail('${m.market_id}')">
-            <td title="${m.market_id}">${(m.question || m.market_id).slice(0, 80)}</td>
-            <td>${m.category || '-'}</td>
+        <tr onclick="openDetail('${escJs(m.market_id)}')">
+            <td title="${escHtml(m.market_id)}">${escHtml((m.question || m.market_id).slice(0, 80))}</td>
+            <td>${escHtml(m.category || '-')}</td>
             <td>${fmtP(m.yes_price)}</td>
             <td>${fmtP(m.no_price)}</td>
-            <td class="${m.pair_cost !== null && m.pair_cost < 0.99 ? 'arb-glow' : ''}">${m.pair_cost ?? '-'}</td>
+            <td class="${m.pair_cost !== null && m.pair_cost < 0.99 ? 'arb-glow' : ''}">${escHtml(m.pair_cost ?? '-')}</td>
             <td>${fmtP(m.best_bid)} / ${fmtP(m.best_ask)}</td>
             <td>${fmtUsd(m.liquidity)}</td>
             <td>${fmtUsd(m.volume_24h)}</td>
-            <td>${m.signals_24h}</td>
-            <td>${(m.ts || '').slice(11, 19)}</td>
+            <td>${escHtml(m.signals_24h)}</td>
+            <td>${escHtml((m.ts || '').slice(11, 19))}</td>
         </tr>`).join('');
 }
 

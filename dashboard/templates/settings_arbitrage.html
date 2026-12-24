@@ -11,26 +11,11 @@
         margin-right: 8px;
     }
     .nav-pills .nav-link.active {
-        background: linear-gradient(135deg, #3b82f6, #8b5cf6);
+        background: var(--solid-primary);
         color: white;
     }
     .nav-pills .nav-link:hover:not(.active) {
         background: var(--metric-bg);
-    }
-    .settings-section {
-        background: var(--card-bg);
-        border: 1px solid var(--border-color);
-        border-radius: 12px;
-        padding: 24px;
-        margin-bottom: 24px;
-    }
-    .settings-title {
-        font-size: 1.1rem;
-        font-weight: 600;
-        margin-bottom: 20px;
-        display: flex;
-        align-items: center;
-        gap: 10px;
     }
     .chain-card {
         background: var(--metric-bg);
@@ -54,11 +39,11 @@
         justify-content: center;
         font-size: 1.2rem;
     }
-    .chain-icon.ethereum { background: linear-gradient(135deg, #627eea, #3c3c3d); color: white; }
-    .chain-icon.arbitrum { background: linear-gradient(135deg, #28a0f0, #1b4f72); color: white; }
-    .chain-icon.base { background: linear-gradient(135deg, #0052ff, #1652f0); color: white; }
-    .chain-icon.solana { background: linear-gradient(135deg, #9945FF, #14F195); color: white; }
-    .chain-icon.triangular { background: linear-gradient(135deg, #f59e0b, #ef4444); color: white; }
+    .chain-icon.ethereum { background: #627eea; color: white; }
+    .chain-icon.arbitrum { background: #28a0f0; color: white; }
+    .chain-icon.base { background: #0052ff; color: white; }
+    .chain-icon.solana { background: var(--solid-primary); color: white; }
+    .chain-icon.triangular { background: var(--accent-warning); color: white; }
     .feature-badge {
         display: inline-block;
         padding: 4px 10px;
@@ -66,12 +51,11 @@
         font-size: 0.75rem;
         font-weight: 600;
     }
-    .badge-new { background: rgba(16, 185, 129, 0.2); color: #10b981; }
-    .badge-live { background: rgba(59, 130, 246, 0.2); color: #3b82f6; }
-    .badge-beta { background: rgba(245, 158, 11, 0.2); color: #f59e0b; }
+    .badge-new { background: rgba(16, 185, 129, 0.2); color: var(--accent-success); }
+    .badge-beta { background: rgba(245, 158, 11, 0.2); color: var(--accent-warning); }
     .code-block {
-        background: #1e293b;
-        color: #e2e8f0;
+        background: var(--bg-secondary);
+        color: var(--text-primary);
         padding: 16px;
         border-radius: 8px;
         font-family: 'Fira Code', monospace;
@@ -80,20 +64,12 @@
     }
     .token-grid {
         display: grid;
-        grid-template-columns: repeat(auto-fill, minmax(100px, 1fr));
+        grid-template-columns: repeat(auto-fill, minmax(min(100%, 100px), 1fr));
         gap: 8px;
-    }
-    .token-tag {
-        background: var(--metric-bg);
-        border: 1px solid var(--border-color);
-        border-radius: 6px;
-        padding: 6px 10px;
-        font-size: 0.8rem;
-        text-align: center;
     }
     .step-card {
         background: var(--metric-bg);
-        border-left: 3px solid #3b82f6;
+        border-left: 3px solid var(--accent-primary);
         padding: 16px;
         margin-bottom: 12px;
         border-radius: 0 8px 8px 0;
@@ -104,7 +80,7 @@
         justify-content: center;
         width: 28px;
         height: 28px;
-        background: #3b82f6;
+        background: var(--solid-primary);
         color: white;
         border-radius: 50%;
         font-weight: 600;
@@ -115,8 +91,8 @@
 
 {% block content %}
 <div class="container-fluid" style="padding: 20px;">
-    <div style="background:#1e293b;border:1px solid #334155;border-radius:8px;padding:10px 14px;margin-bottom:14px;font-size:.85rem;color:#cbd5e1">
-      💡 <strong>All Settings:</strong> the <a href="/config/arbitrage_config" style="color:#38bdf8;text-decoration:underline">unified settings editor</a> lists <em>every</em> key for this module with inline docs &amp; validation. This page is a curated view.
+    <div style="background:var(--bg-secondary);border:1px solid var(--border-color);border-radius:8px;padding:10px 14px;margin-bottom:14px;font-size:.85rem;color:var(--text-secondary)">
+      💡 <strong>All Settings:</strong> the <a href="/config/arbitrage_config" style="color:var(--accent-primary);text-decoration:underline">unified settings editor</a> lists <em>every</em> key for this module with inline docs &amp; validation. This page is a curated view.
     </div>
     <!-- Header -->
     <div class="d-flex justify-content-between align-items-center mb-4">
@@ -519,7 +495,7 @@
                  Audit agent 2 #25 — surfaced this so operators know
                  toggling these has no live effect today. -->
             <div class="chain-card" style="opacity:0.7;border:1px dashed rgba(245,158,11,0.4);">
-                <div style="padding:8px 12px;background:rgba(245,158,11,0.1);border-bottom:1px solid rgba(245,158,11,0.3);font-size:0.85rem;color:#f59e0b;">
+                <div style="padding:8px 12px;background:rgba(245,158,11,0.1);border-bottom:1px solid rgba(245,158,11,0.3);font-size:0.85rem;color:var(--accent-warning);">
                     <i class="fas fa-info-circle"></i>
                     <strong>Experimental — currently gated.</strong>
                     Triangular execution is blocked behind the atomic-receiver
@@ -875,8 +851,8 @@
 modules/arbitrage/<br>
 ├── main_arbitrage.py &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;# Multi-chain manager entry point<br>
 ├── arbitrage_engine.py &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;# Ethereum direct arbitrage<br>
-├── solana_engine.py &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;# Solana Jupiter/Raydium arb <span style="color: #10b981;">[NEW]</span><br>
-└── triangular_engine.py &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;# Triangular A→B→C→A arb <span style="color: #10b981;">[NEW]</span>
+├── solana_engine.py &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;# Solana Jupiter/Raydium arb <span style="color: var(--accent-success);">[NEW]</span><br>
+└── triangular_engine.py &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;# Triangular A→B→C→A arb <span style="color: var(--accent-success);">[NEW]</span>
                 </div>
             </div>
 
@@ -885,7 +861,7 @@ modules/arbitrage/<br>
                     <i class="fas fa-chart-bar text-success"></i>
                     Implementation Status
                 </div>
-                <table class="table table-bordered">
+                <div class="table-responsive"><table class="table table-bordered">
                     <thead class="table-light">
                         <tr><th>Feature</th><th>Status</th><th>Notes</th></tr>
                     </thead>
@@ -899,11 +875,11 @@ modules/arbitrage/<br>
                         <tr><td>Dynamic Gas Thresholds</td><td><span class="badge bg-success">Live</span></td><td>Etherscan oracle</td></tr>
                         <tr><td>Multi-Chain Dashboard</td><td><span class="badge bg-success">Live</span></td><td>Per-chain stats</td></tr>
                     </tbody>
-                </table>
+                </table></div>
             </div>
 
             <!-- NEW: Comprehensive Flash Loan / Borrowing Guide -->
-            <div class="settings-section" style="border: 2px solid #f59e0b; border-radius: 12px;">
+            <div class="settings-section" style="border: 2px solid var(--accent-warning); border-radius: 12px;">
                 <div class="settings-title">
                     <i class="fas fa-bolt text-warning"></i>
                     Flash Loan & Borrowing Configuration Guide
@@ -915,8 +891,8 @@ modules/arbitrage/<br>
                 </div>
 
                 <!-- ETH Flash Loans -->
-                <div class="card mb-4" style="background: linear-gradient(135deg, #1a1f35 0%, #0f172a 100%); border: 1px solid #3b82f6;">
-                    <div class="card-header" style="background: rgba(59, 130, 246, 0.2); border-bottom: 1px solid #3b82f6;">
+                <div class="card mb-4" style="background: var(--bg-secondary); border: 1px solid var(--accent-primary);">
+                    <div class="card-header" style="background: rgba(59, 130, 246, 0.2); border-bottom: 1px solid var(--accent-primary);">
                         <h5 class="mb-0"><i class="fab fa-ethereum me-2"></i>Ethereum Flash Loans (Aave V3)</h5>
                     </div>
                     <div class="card-body">
@@ -944,7 +920,7 @@ modules/arbitrage/<br>
 
                         <div class="alert alert-secondary mt-3 mb-0">
                             <strong>Execution Flow:</strong>
-                            <div class="code-block mt-2" style="font-size: 0.8rem; background: #0f172a;">
+                            <div class="code-block mt-2" style="font-size: 0.8rem; background: var(--bg-primary);">
 1. Borrow X ETH from Aave V3 (0.09% fee)<br>
 2. Swap ETH → Token on DEX A (lower price)<br>
 3. Swap Token → ETH on DEX B (higher price)<br>
@@ -956,8 +932,8 @@ modules/arbitrage/<br>
                 </div>
 
                 <!-- SOL Borrowing -->
-                <div class="card mb-4" style="background: linear-gradient(135deg, #1a1f35 0%, #0f172a 100%); border: 1px solid #9945ff;">
-                    <div class="card-header" style="background: rgba(153, 69, 255, 0.2); border-bottom: 1px solid #9945ff;">
+                <div class="card mb-4" style="background: var(--bg-secondary); border: 1px solid var(--accent-primary);">
+                    <div class="card-header" style="background: rgba(153, 69, 255, 0.2); border-bottom: 1px solid var(--accent-primary);">
                         <h5 class="mb-0"><i class="fas fa-sun me-2"></i>Solana Borrowing Options</h5>
                     </div>
                     <div class="card-body">
@@ -1001,12 +977,12 @@ modules/arbitrage/<br>
                 </div>
 
                 <!-- Recommended Settings -->
-                <div class="card" style="background: linear-gradient(135deg, #1a1f35 0%, #0f172a 100%); border: 1px solid #10b981;">
-                    <div class="card-header" style="background: rgba(16, 185, 129, 0.2); border-bottom: 1px solid #10b981;">
+                <div class="card" style="background: var(--bg-secondary); border: 1px solid var(--accent-success);">
+                    <div class="card-header" style="background: rgba(16, 185, 129, 0.2); border-bottom: 1px solid var(--accent-success);">
                         <h5 class="mb-0"><i class="fas fa-sliders-h me-2"></i>Recommended Settings for Profitable Trading</h5>
                     </div>
                     <div class="card-body">
-                        <table class="table table-bordered table-sm" style="color: #e5e7eb;">
+                        <div class="table-responsive"><table class="table table-bordered table-sm" style="color: var(--text-primary);">
                             <thead style="background: rgba(16, 185, 129, 0.1);">
                                 <tr><th>Setting</th><th>Conservative</th><th>Moderate</th><th>Aggressive</th></tr>
                             </thead>
@@ -1054,7 +1030,7 @@ modules/arbitrage/<br>
                                     <td>10+</td>
                                 </tr>
                             </tbody>
-                        </table>
+                        </table></div>
 
                         <div class="alert alert-success mb-0 mt-3">
                             <strong><i class="fas fa-lightbulb me-2"></i>Recommended Starting Point:</strong> Use <strong>Moderate</strong> settings with DRY_RUN=true first. Monitor for 24-48 hours to see opportunity frequency. Then switch to LIVE with conservative settings and gradually increase.
@@ -1088,7 +1064,7 @@ modules/arbitrage/<br>
 ETHEREUM_RPC_URL=https://eth-mainnet.g.alchemy.com/v2/YOUR_KEY<br>
 # or WEB3_PROVIDER_URL=...<br><br>
 
-# ===== SOLANA CONFIGURATION ===== <span style="color: #f59e0b;">[NEW]</span><br>
+# ===== SOLANA CONFIGURATION ===== <span style="color: var(--accent-warning);">[NEW]</span><br>
 SOLANA_RPC_URL=https://api.mainnet-beta.solana.com<br>
 SOLANA_WALLET_ADDRESS=YOUR_SOLANA_PUBKEY<br>
 SOLANA_PRIVATE_KEY=YOUR_BASE58_PRIVATE_KEY &nbsp;&nbsp;# Only for live trading<br><br>
@@ -1356,12 +1332,12 @@ DRY_RUN=true &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&
             const data = await response.json();
 
             if (data.success) {
-                alert('Settings saved successfully!');
+                notify('Settings saved successfully!');
             } else {
-                alert('Error: ' + (data.error || 'Unknown error'));
+                notify('Error: ' + (data.error || 'Unknown error'));
             }
         } catch (error) {
-            alert('Error saving settings: ' + error.message);
+            notify('Error saving settings: ' + error.message);
         }
     }
 </script>

@@ -4,8 +4,8 @@
 
 {% block content %}
 <div class="container-fluid">
-    <div style="background:#1e293b;border:1px solid #334155;border-radius:8px;padding:10px 14px;margin:10px 0 14px;font-size:.85rem;color:#cbd5e1">
-      💡 <strong>All Settings:</strong> the <a href="/config/ai_config" style="color:#38bdf8;text-decoration:underline">unified settings editor</a> lists <em>every</em> key for this module with inline docs &amp; validation. This page is a curated view.
+    <div style="background:var(--bg-secondary);border:1px solid var(--border-color);border-radius:8px;padding:10px 14px;margin:10px 0 14px;font-size:.85rem;color:var(--text-secondary)">
+      💡 <strong>All Settings:</strong> the <a href="/config/ai_config" style="color:var(--accent-primary);text-decoration:underline">unified settings editor</a> lists <em>every</em> key for this module with inline docs &amp; validation. This page is a curated view.
     </div>
     <div class="row mb-4">
         <div class="col-12">
@@ -396,7 +396,7 @@
 
                                 <div class="row">
                                     <div class="col-md-4">
-                                        <div class="card h-100" style="background: linear-gradient(135deg, #1a1f35 0%, #0f172a 100%); border: 1px solid #3b82f6;">
+                                        <div class="card h-100" style="background: var(--bg-secondary); border: 1px solid var(--accent-primary);">
                                             <div class="card-body">
                                                 <h6 class="text-info"><i class="fas fa-search me-2"></i>Market Analysis</h6>
                                                 <p class="small text-muted mb-2">AI continuously monitors:</p>
@@ -410,7 +410,7 @@
                                         </div>
                                     </div>
                                     <div class="col-md-4">
-                                        <div class="card h-100" style="background: linear-gradient(135deg, #1a1f35 0%, #0f172a 100%); border: 1px solid #10b981;">
+                                        <div class="card h-100" style="background: var(--bg-secondary); border: 1px solid var(--accent-success);">
                                             <div class="card-body">
                                                 <h6 class="text-success"><i class="fas fa-chart-bar me-2"></i>Performance Learning</h6>
                                                 <p class="small text-muted mb-2">AI learns from results:</p>
@@ -424,7 +424,7 @@
                                         </div>
                                     </div>
                                     <div class="col-md-4">
-                                        <div class="card h-100" style="background: linear-gradient(135deg, #1a1f35 0%, #0f172a 100%); border: 1px solid #f59e0b;">
+                                        <div class="card h-100" style="background: var(--bg-secondary); border: 1px solid var(--accent-warning);">
                                             <div class="card-body">
                                                 <h6 class="text-warning"><i class="fas fa-cogs me-2"></i>Strategy Evolution</h6>
                                                 <p class="small text-muted mb-2">AI creates strategies:</p>
@@ -674,14 +674,14 @@
                     </div>
 
                     <!-- COMPREHENSIVE RECOMMENDED SETTINGS -->
-                    <div class="mb-4" style="border: 2px solid #10b981; border-radius: 12px; padding: 20px;">
+                    <div class="mb-4" style="border: 2px solid var(--accent-success); border-radius: 12px; padding: 20px;">
                         <h5 class="text-success"><i class="fas fa-check-circle me-2"></i>Recommended Settings for Profitable AI Trading</h5>
                         <p class="text-muted">Apply these values to configure the AI module for optimal performance:</p>
 
                         <div class="row">
                             <div class="col-md-6">
                                 <h6 class="mt-3"><i class="fas fa-sliders-h me-2 text-info"></i>Basic Settings</h6>
-                                <table class="table table-sm table-bordered">
+                                <div class="table-responsive"><table class="table table-sm table-bordered">
                                     <tbody>
                                         <tr><td><strong>Direct Trading</strong></td><td class="text-success">Enabled</td></tr>
                                         <tr><td><strong>DRY RUN Mode</strong></td><td class="text-warning">Enabled (first 2 weeks)</td></tr>
@@ -692,22 +692,22 @@
                                         <tr><td><strong>Sentiment Source</strong></td><td><code>Combined</code></td></tr>
                                         <tr><td><strong>Analysis Interval</strong></td><td><code>15 minutes</code></td></tr>
                                     </tbody>
-                                </table>
+                                </table></div>
 
                                 <h6 class="mt-3"><i class="fas fa-door-open me-2 text-warning"></i>Exit Strategy</h6>
-                                <table class="table table-sm table-bordered">
+                                <div class="table-responsive"><table class="table table-sm table-bordered">
                                     <tbody>
                                         <tr><td><strong>Take Profit (%)</strong></td><td><code>6%</code></td></tr>
                                         <tr><td><strong>Stop Loss (%)</strong></td><td><code>3%</code></td></tr>
                                         <tr><td><strong>Max Hold Time</strong></td><td><code>24 hours</code></td></tr>
                                         <tr><td><strong>Leverage</strong></td><td><code>3x</code> (conservative)</td></tr>
                                     </tbody>
-                                </table>
+                                </table></div>
                             </div>
 
                             <div class="col-md-6">
                                 <h6 class="mt-3"><i class="fas fa-rocket me-2 text-primary"></i>AI Trading Engine</h6>
-                                <table class="table table-sm table-bordered">
+                                <div class="table-responsive"><table class="table table-sm table-bordered">
                                     <tbody>
                                         <tr><td><strong>AI Engine Enabled</strong></td><td class="text-success">Yes</td></tr>
                                         <tr><td><strong>Enabled Chains</strong></td><td><code>ETH, SOL, ARB</code></td></tr>
@@ -717,10 +717,10 @@
                                         <tr><td><strong>Max Active Strategies</strong></td><td><code>5</code></td></tr>
                                         <tr><td><strong>Strategy Confidence</strong></td><td><code>70%</code></td></tr>
                                     </tbody>
-                                </table>
+                                </table></div>
 
                                 <h6 class="mt-3"><i class="fas fa-exchange-alt me-2 text-success"></i>DEX & Futures</h6>
-                                <table class="table table-sm table-bordered">
+                                <div class="table-responsive"><table class="table table-sm table-bordered">
                                     <tbody>
                                         <tr><td><strong>DEX Trading Enabled</strong></td><td class="text-success">Yes</td></tr>
                                         <tr><td><strong>DEX Trade Size</strong></td><td><code>5%</code> of portfolio</td></tr>
@@ -729,12 +729,12 @@
                                         <tr><td><strong>Futures Exchange</strong></td><td><code>Binance</code></td></tr>
                                         <tr><td><strong>Position Sizing Mode</strong></td><td><code>Confidence-Based</code></td></tr>
                                     </tbody>
-                                </table>
+                                </table></div>
                             </div>
                         </div>
 
                         <h6 class="mt-3"><i class="fas fa-shield-alt me-2 text-danger"></i>Risk Management</h6>
-                        <table class="table table-sm table-bordered">
+                        <div class="table-responsive"><table class="table table-sm table-bordered">
                             <tbody>
                                 <tr><td width="30%"><strong>Daily Loss Limit</strong></td><td><code>$100</code></td><td class="text-muted small">Stop all trading if daily losses exceed this</td></tr>
                                 <tr><td><strong>Max Daily Trades</strong></td><td><code>10</code></td><td class="text-muted small">Prevents overtrading</td></tr>
@@ -743,7 +743,7 @@
                                 <tr><td><strong>On Reverse Signal</strong></td><td><code>Close</code></td><td class="text-muted small">Close position if opposite signal received</td></tr>
                                 <tr><td><strong>On Same Signal</strong></td><td><code>Ignore</code></td><td class="text-muted small">Don't add to existing position</td></tr>
                             </tbody>
-                        </table>
+                        </table></div>
 
                         <div class="alert alert-success mt-3 mb-0">
                             <i class="fas fa-check me-2"></i>
@@ -840,9 +840,7 @@
             }
         } catch (error) {
             console.error('Error loading settings:', error);
-            if (typeof showNotification === 'function') {
-                showNotification('Error loading settings', 'error');
-            }
+            showToast('error', 'Could not load settings');
         }
     }
 
@@ -939,13 +937,13 @@
             const data = await response.json();
 
             if (data.success) {
-                alert('Settings saved successfully!');
+                notify('Settings saved successfully!');
             } else {
-                alert('Error saving settings: ' + data.error);
+                notify('Error saving settings: ' + data.error);
             }
         } catch (error) {
             console.error('Error saving settings:', error);
-            alert('Error saving settings');
+            notify('Error saving settings');
         }
     }
 

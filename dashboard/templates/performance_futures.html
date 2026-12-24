@@ -3,81 +3,7 @@
 {% block title %}Futures Performance{% endblock %}
 
 {% block extra_head %}
-<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 <style>
-    .page-container {
-        padding: 20px;
-    }
-
-    .page-header {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        margin-bottom: 30px;
-        flex-wrap: wrap;
-        gap: 16px;
-    }
-
-    .page-title {
-        font-size: 2rem;
-        font-weight: 700;
-        color: var(--text-primary);
-        margin-bottom: 8px;
-    }
-
-    .page-subtitle {
-        color: var(--text-secondary);
-        font-size: 1rem;
-    }
-
-    .stats-grid {
-        display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-        gap: 16px;
-        margin-bottom: 30px;
-    }
-
-    .stat-card {
-        background: var(--card-bg);
-        border: 1px solid var(--border-color);
-        border-radius: 12px;
-        padding: 16px;
-    }
-
-    .stat-label {
-        font-size: 0.875rem;
-        color: var(--text-secondary);
-        margin-bottom: 6px;
-        font-weight: 500;
-    }
-
-    .stat-value {
-        font-size: 1.5rem;
-        font-weight: 700;
-        color: var(--text-primary);
-    }
-
-    .stat-value.positive { color: #10b981; }
-    .stat-value.negative { color: #ef4444; }
-
-    .section-card {
-        background: var(--card-bg);
-        border: 1px solid var(--border-color);
-        border-radius: 12px;
-        padding: 24px;
-        margin-bottom: 24px;
-    }
-
-    .section-title {
-        font-size: 1.25rem;
-        font-weight: 600;
-        color: var(--text-primary);
-        margin-bottom: 20px;
-        display: flex;
-        align-items: center;
-        gap: 10px;
-    }
-
     .chart-container {
         position: relative;
         height: 350px;
@@ -88,40 +14,6 @@
         position: relative;
         height: 280px;
         margin-top: 20px;
-    }
-
-    .grid-2 {
-        display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(400px, 1fr));
-        gap: 24px;
-    }
-
-    .grid-3 {
-        display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(350px, 1fr));
-        gap: 24px;
-    }
-
-    .btn {
-        display: inline-flex;
-        align-items: center;
-        gap: 6px;
-        padding: 8px 16px;
-        border-radius: 6px;
-        font-size: 0.875rem;
-        font-weight: 500;
-        cursor: pointer;
-        border: none;
-        transition: all 0.2s;
-    }
-
-    .btn-secondary { background: #6b7280; color: white; }
-    .btn-secondary:hover { background: #4b5563; }
-
-    .loading-state {
-        text-align: center;
-        padding: 40px;
-        color: var(--text-secondary);
     }
 
     /* Per-Pair Table Styles */
@@ -183,20 +75,16 @@
 
     .win-rate-bar-fill {
         height: 100%;
-        background: linear-gradient(90deg, #ef4444, #f59e0b, #10b981);
+        background: var(--solid-danger);
         transition: width 0.3s;
     }
 
-    .table-responsive {
-        overflow-x: auto;
-    }
-
     [data-theme="dark"] {
-        --card-bg: #1f2937;
-        --border-color: #374151;
-        --text-primary: #f9fafb;
-        --text-secondary: #d1d5db;
-        --metric-bg: #111827;
+        --card-bg: var(--bg-secondary);
+        --border-color: var(--border-color);
+        --text-primary: var(--text-primary);
+        --text-secondary: var(--text-secondary);
+        --metric-bg: var(--bg-primary);
     }
 </style>
 {% endblock %}
@@ -391,28 +279,17 @@ let currentSort = { column: 'pnl', direction: 'desc' };
 
 async function loadPerformance() {
     try {
-        // Fetch trades from the futures module API
         const response = await fetch('/api/futures/trades?limit=1000');
         if (!response.ok) throw new Error('Failed to fetch trades');
         const data = await response.json();
+        const trades = oneBook(data.trades, loadPerformance);
 
-        if (data.success && data.trades && data.trades.length > 0) {
-            allTrades = data.trades;
-            calculateAndDisplayMetrics(data.trades);
-            calculatePairMetrics(data.trades);
+        if (trades.length) {
+            allTrades = trades;
+            calculateAndDisplayMetrics(trades);
+            calculatePairMetrics(trades);
         } else {
-            // Try fallback to simulator data
-            const fallbackResponse = await fetch('/api/simulator/data');
-            if (fallbackResponse.ok) {
-                const fallbackData = await fallbackResponse.json();
-                if (fallbackData.futures && fallbackData.futures.trades && fallbackData.futures.trades.length > 0) {
-                    allTrades = fallbackData.futures.trades;
-                    calculateAndDisplayMetrics(fallbackData.futures.trades);
-                    calculatePairMetrics(fallbackData.futures.trades);
-                } else {
-                    showEmptyState();
-                }
-            }
+            showEmptyState();
         }
     } catch (error) {
         console.error('Error loading performance:', error);
@@ -441,7 +318,7 @@ function calculateAndDisplayMetrics(trades) {
     trades.sort((a, b) => new Date(a.closed_at || a.time || a.exit_time) - new Date(b.closed_at || b.time || b.exit_time));
 
     // Calculate basic stats
-    const pnls = trades.map(t => t.pnl || t.net_pnl || 0);
+    const pnls = trades.map(t => t.net_pnl ?? t.pnl ?? 0);
     const wins = pnls.filter(p => p > 0);
     const losses = pnls.filter(p => p < 0);
 
@@ -458,7 +335,7 @@ function calculateAndDisplayMetrics(trades) {
     const profitFactor = grossLoss > 0 ? grossProfit / grossLoss : grossProfit > 0 ? 999.99 : 0;
 
     // Calculate equity curve and drawdown
-    let equity = 10000; // Starting capital
+    let equity = 0;
     let peak = equity;
     let maxDrawdown = 0;
     const equityCurve = [equity];
@@ -467,7 +344,7 @@ function calculateAndDisplayMetrics(trades) {
         equity += pnl;
         equityCurve.push(equity);
         if (equity > peak) peak = equity;
-        const drawdown = (peak - equity) / peak * 100;
+        const drawdown = peak - equity;
         if (drawdown > maxDrawdown) maxDrawdown = drawdown;
     });
 
@@ -495,18 +372,18 @@ function calculateAndDisplayMetrics(trades) {
 
     // Update UI
     const pnlEl = document.getElementById('stat-pnl');
-    pnlEl.textContent = `$${totalPnl.toFixed(2)}`;
+    pnlEl.textContent = formatCurrency(totalPnl, 2);
     pnlEl.className = 'stat-value ' + (totalPnl >= 0 ? 'positive' : 'negative');
 
     document.getElementById('stat-winrate').textContent = winRate.toFixed(1) + '%';
     document.getElementById('stat-profit-factor').textContent = profitFactor >= 999 ? '∞' : profitFactor.toFixed(2);
     document.getElementById('stat-sharpe').textContent = sharpeRatio.toFixed(2);
-    document.getElementById('stat-drawdown').textContent = maxDrawdown.toFixed(2) + '%';
+    document.getElementById('stat-drawdown').textContent = formatCurrency(maxDrawdown, 2);
     document.getElementById('stat-sortino').textContent = sortinoRatio.toFixed(2);
-    document.getElementById('stat-avg-win').textContent = `$${avgWin.toFixed(2)}`;
-    document.getElementById('stat-avg-loss').textContent = `$${avgLoss.toFixed(2)}`;
-    document.getElementById('stat-best-trade').textContent = `$${bestTrade.toFixed(2)}`;
-    document.getElementById('stat-worst-trade').textContent = `$${worstTrade.toFixed(2)}`;
+    document.getElementById('stat-avg-win').textContent = formatCurrency(avgWin, 2);
+    document.getElementById('stat-avg-loss').textContent = formatCurrency(avgLoss, 2);
+    document.getElementById('stat-best-trade').textContent = formatCurrency(bestTrade, 2);
+    document.getElementById('stat-worst-trade').textContent = formatCurrency(worstTrade, 2);
     document.getElementById('stat-total-trades').textContent = trades.length;
     document.getElementById('stat-streak').textContent = streak > 0 ? `+${streak} wins` : streak < 0 ? `${streak} losses` : '0';
 
@@ -538,7 +415,7 @@ function calculatePairMetrics(trades) {
             };
         }
 
-        const pnl = trade.pnl || trade.net_pnl || 0;
+        const pnl = trade.net_pnl ?? trade.pnl ?? 0;
         pairMap[symbol].trades++;
         pairMap[symbol].totalPnl += pnl;
         pairMap[symbol].pnls.push(pnl);
@@ -626,21 +503,21 @@ function updatePairTable() {
 
     tbody.innerHTML = visible.map(pair => `
         <tr>
-            <td class="pair-symbol">${pair.symbol}</td>
-            <td>${pair.trades}</td>
-            <td class="positive">${pair.wins}</td>
-            <td class="negative">${pair.losses}</td>
+            <td class="pair-symbol">${escHtml(pair.symbol)}</td>
+            <td>${escHtml(pair.trades)}</td>
+            <td class="positive">${escHtml(pair.wins)}</td>
+            <td class="negative">${escHtml(pair.losses)}</td>
             <td>
                 ${pair.winRate.toFixed(1)}%
                 <div class="win-rate-bar">
-                    <div class="win-rate-bar-fill" style="width: ${pair.winRate}%"></div>
+                    <div class="win-rate-bar-fill" style="width: ${escHtml(pair.winRate)}%"></div>
                 </div>
             </td>
-            <td class="${pair.pnl >= 0 ? 'positive' : 'negative'}">$${pair.pnl.toFixed(2)}</td>
-            <td class="${pair.avgPnl >= 0 ? 'positive' : 'negative'}">$${pair.avgPnl.toFixed(2)}</td>
+            <td class="${pair.pnl >= 0 ? 'positive' : 'negative'}">${formatCurrency(pair.pnl, 2)}</td>
+            <td class="${pair.avgPnl >= 0 ? 'positive' : 'negative'}">${formatCurrency(pair.avgPnl, 2)}</td>
             <td>${pair.profitFactor >= 999 ? '∞' : pair.profitFactor.toFixed(2)}</td>
-            <td class="positive">$${pair.bestTrade.toFixed(2)}</td>
-            <td class="negative">$${pair.worstTrade.toFixed(2)}</td>
+            <td class="positive">${formatCurrency(pair.bestTrade, 2)}</td>
+            <td class="negative">${formatCurrency(pair.worstTrade, 2)}</td>
         </tr>
     `).join('');
 }
@@ -677,7 +554,7 @@ function updatePairCharts() {
                 legend: { display: false },
                 tooltip: {
                     callbacks: {
-                        label: ctx => `$${ctx.raw.toFixed(2)}`
+                        label: ctx => formatCurrency(ctx.raw, 2)
                     }
                 }
             },
@@ -686,7 +563,7 @@ function updatePairCharts() {
                     grid: { color: 'rgba(148, 163, 184, 0.1)' },
                     ticks: {
                         color: '#94a3b8',
-                        callback: value => `$${value}`
+                        callback: value => formatCurrency(value)
                     }
                 },
                 y: {
@@ -900,7 +777,7 @@ function updateEquityChart(trades, equityCurve) {
     }
 
     const hasNonZeroPnl = (trades || []).some(t =>
-        Math.abs(parseFloat(t.pnl || t.net_pnl || 0)) > 1e-9
+        Math.abs(parseFloat(t.net_pnl ?? t.pnl ?? 0)) > 1e-9
     );
     if (!hasNonZeroPnl) {
         _renderChartEmptyState(
@@ -922,8 +799,8 @@ function updateEquityChart(trades, equityCurve) {
             datasets: [{
                 label: 'Equity',
                 data: equityCurve,
-                borderColor: '#8b5cf6',
-                backgroundColor: 'rgba(139, 92, 246, 0.1)',
+                borderColor: '#5b9bff',
+                backgroundColor: 'rgba(91, 155, 255, 0.1)',
                 fill: true,
                 tension: 0.4,
                 pointRadius: 0,
@@ -944,7 +821,7 @@ function updateEquityChart(trades, equityCurve) {
                     grid: { color: 'rgba(148, 163, 184, 0.1)' },
                     ticks: {
                         color: '#94a3b8',
-                        callback: value => `$${value.toLocaleString()}`
+                        callback: value => formatCurrency(value)
                     }
                 }
             }
@@ -960,7 +837,7 @@ function updateDailyPnlChart(trades) {
     trades.forEach(t => {
         const date = new Date(t.closed_at || t.time || t.exit_time).toLocaleDateString();
         if (!dailyPnl[date]) dailyPnl[date] = 0;
-        dailyPnl[date] += t.pnl || t.net_pnl || 0;
+        dailyPnl[date] += t.net_pnl ?? t.pnl ?? 0;
     });
 
     const dates = Object.keys(dailyPnl);
@@ -1003,7 +880,7 @@ function updateDailyPnlChart(trades) {
                     grid: { color: 'rgba(148, 163, 184, 0.1)' },
                     ticks: {
                         color: '#94a3b8',
-                        callback: value => `$${value}`
+                        callback: value => formatCurrency(value)
                     }
                 }
             }

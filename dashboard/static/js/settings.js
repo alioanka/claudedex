@@ -102,7 +102,6 @@ class SettingsManager {
                 this.renderAllForms(this.settings);
                 // Activate the first tab by default
                 document.querySelector('.category-tab').click();
-                showToast('success', 'Settings loaded successfully');
             } else {
                 showToast('error', response.error || 'Failed to load settings.');
             }
@@ -216,7 +215,7 @@ class SettingsManager {
         input.dataset.valueType = valueType;
 
         // Add description as help text
-        if (description) {
+        if (description && input.type !== 'checkbox') {
             const helpText = document.createElement('small');
             helpText.className = 'form-text text-muted';
             helpText.textContent = description;
@@ -328,9 +327,9 @@ class SettingsManager {
         }
 
         // Validate password length
-        if (newPassword.length < 8) {
+        if (newPassword.length < 12) {
             console.error('Password too short');
-            showToast('error', 'New password must be at least 8 characters');
+            showToast('error', 'New password must be at least 12 characters');
             return false;
         }
 
@@ -400,15 +399,15 @@ class SettingsManager {
 
             return `
                 <tr>
-                    <td><code>${config.key}</code></td>
-                    <td>${config.description || '-'}</td>
+                    <td><code>${escHtml(config.key)}</code></td>
+                    <td>${escHtml(config.description || '-')}</td>
                     <td>${lastRotated}</td>
-                    <td>${config.rotation_interval_days} days</td>
+                    <td>${escHtml(config.rotation_interval_days)} days</td>
                     <td>
-                        <button class="btn btn-sm btn-primary" onclick="settingsManager.editSensitiveConfig('${config.key}')" style="margin-right: 5px;">
+                        <button class="btn btn-sm btn-primary" onclick="settingsManager.editSensitiveConfig('${escJs(config.key)}')" style="margin-right: 5px;">
                             <i class="fas fa-edit"></i> Edit
                         </button>
-                        <button class="btn btn-sm btn-danger" onclick="settingsManager.deleteSensitiveConfig('${config.key}')">
+                        <button class="btn btn-sm btn-danger" onclick="settingsManager.deleteSensitiveConfig('${escJs(config.key)}')">
                             <i class="fas fa-trash"></i> Delete
                         </button>
                     </td>
@@ -520,7 +519,7 @@ class SettingsManager {
     }
 
     async deleteSensitiveConfig(key) {
-        if (!confirm(`Are you sure you want to delete the sensitive config "${key}"?`)) {
+        if (!(await uiConfirm(`Are you sure you want to delete the sensitive config "${key}"?`))) {
             return;
         }
 
