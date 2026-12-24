@@ -13,9 +13,7 @@ Design / guarantees
   then OVERRIDE the direction to the KAP-implied one and recompute target/stop
   for that direction via the shared levels.horizon_levels() helper (no new model,
   no leakage — same volatility-scaled bands every other sim uses).
-- If BIST data is UNAVAILABLE (analyzer returns no usable entry price), we fall
-  back to a sensible synthetic level band derived from the analyzer's last-known
-  price if present, else we SKIP (no sim opened) — never fabricate a price.
+- Without a usable or recent price no sim is opened; a price is never made up.
 - CHANNEL = 'kap' (independent 15-slot cap). Cap + dedupe enforced before open:
   no duplicate open kap sim for the same ticker.
 - FAIL-SOFT: every error is swallowed and logged at DEBUG/WARNING. This function
@@ -162,43 +160,17 @@ def _rebuild_levels_for_direction(
     )
 
 
-def _synthetic_from_last_price(
-    bist_analyzer, ticker: str, base_result
-) -> Optional[AdviceResult]:
-    """
-    Build a minimal AdviceResult from the BIST analyzer's last-known price for
-    `ticker` (analyzer.last_price[ticker]) so a KAP sim can still open when live
-    BIST data is momentarily unavailable. Returns None if no last_price exists
-    (we never fabricate a price). Pure-ish: reads analyzer.last_price only.
-    """
-    last = None
-    try:
-        lp = getattr(bist_analyzer, "last_price", None)
-        if isinstance(lp, dict):
-            last = lp.get(ticker) or lp.get(str(ticker).upper())
-    except Exception:
-        last = None
-    if last is None:
+async def _reference_price(bist_analyzer, ticker: str) -> Optional[AdviceResult]:
+    """Advice stub around the current price, for when the analysis failed but a
+    recent price is known. None without one: a price is never made up."""
+    price = await bist_analyzer.current_price(ticker)
+    if price is None:
         return None
-    try:
-        last = float(last)
-    except (TypeError, ValueError):
-        return None
-    if last <= 0:
-        return None
-
-    band = round(last * 0.002, 2)
     return AdviceResult(
-        market=Market.BIST,
-        symbol=ticker,
-        horizon=_KAP_HORIZON,
-        direction=Direction.NEUTRAL,
-        entry_low=round(last - band, 2),
-        entry_high=round(last + band, 2),
-        confidence=getattr(base_result, "confidence", 0.5) if base_result else 0.5,
-        data_source_status=DataSourceStatus.DEGRADED,
-        data_source_note="KAP sim using analyzer last-known price (BIST live data unavailable).",
-    )
+        market=Market.BIST, symbol=ticker, horizon=_KAP_HORIZON,
+        direction=Direction.NEUTRAL, entry_low=price, entry_high=price,
+        confidence=0.5, data_source_status=DataSourceStatus.DEGRADED,
+        data_source_note="Current price only, no technical analysis.")
 
 
 async def maybe_open_kap_sim(
@@ -277,21 +249,10 @@ async def maybe_open_kap_sim(
             DataSourceStatus.NOT_CONFIGURED,
             DataSourceStatus.ERROR,
         ):
-            # BIST live data is unavailable. Rather than always skip (which left
-            # the kap channel permanently empty on hosts without BIST data), try
-            # the analyzer's last-known price for this ticker as a synthetic
-            # reference. We NEVER fabricate a price — if no last_price exists, we
-            # still skip.
-            synth = _synthetic_from_last_price(bist_analyzer, ticker, base_result)
-            if synth is None:
-                logger.debug(
-                    "[kap.sim] BIST data unavailable for %s (status=%s) and no "
-                    "last_price; skip.",
-                    ticker,
-                    getattr(base_result, "data_source_status", "n/a"),
-                )
+            base_result = await _reference_price(bist_analyzer, ticker)
+            if base_result is None:
+                logger.info("[kap.sim] no current price for %s; skip.", ticker)
                 return None
-            base_result = synth
 
         sim_result = _rebuild_levels_for_direction(base_result, direction, config)
         if sim_result is None:
@@ -326,14 +287,6 @@ def _selftest() -> None:
     assert kap_polarity_to_direction("POSITIVE", include_moderate=True) == Direction.LONG
     assert kap_polarity_to_direction("NEGATIVE", include_moderate=True) == Direction.SHORT
     assert kap_polarity_to_direction("NEUTRAL", include_moderate=True) is None
-
-    # Synthetic fallback: uses analyzer.last_price when no live BIST result.
-    class _FakeAnalyzer:
-        last_price = {"THYAO": 50.0}
-    synth = _synthetic_from_last_price(_FakeAnalyzer(), "THYAO", None)
-    assert synth is not None and synth.entry_low and synth.entry_high
-    assert _synthetic_from_last_price(_FakeAnalyzer(), "MISSING", None) is None
-    assert _synthetic_from_last_price(object(), "THYAO", None) is None
 
     base = AdviceResult(
         market=Market.BIST, symbol="THYAO", horizon=Horizon.SHORT,

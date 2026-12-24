@@ -12,8 +12,6 @@ from typing import Optional
 
 logger = logging.getLogger("treasury")
 
-_RPC_TIMEOUT_S = 10
-
 # keccak256('balanceOf(address)')[:4]
 _BALANCE_OF_SELECTOR = "0x70a08231"
 
@@ -42,7 +40,7 @@ def hex_to_units(hex_value: Optional[str], decimals: int) -> Optional[float]:
 
 async def _json_rpc(session, url: str, method: str, params: list):
     payload = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
-    async with session.post(url, json=payload, timeout=_RPC_TIMEOUT_S) as resp:
+    async with session.post(url, json=payload) as resp:
         if resp.status == 429:
             raise RateLimited(f"HTTP 429 from {method}")
         resp.raise_for_status()

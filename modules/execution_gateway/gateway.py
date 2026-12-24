@@ -8,11 +8,13 @@ boundary. Library only — it never originates a trade."""
 import inspect
 import logging
 import os
+import re
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional
 
 from core.dry_run import should_skip_live
+from core.evm_compat import hex0x, raw_tx
 from modules.execution_gateway.core.gas_policy import (
     GasQuote, LEGACY_GAS_CHAINS, compute_gas,
 )
@@ -32,9 +34,27 @@ class GatewayError(Exception):
 
 
 class GatewayRPCError(GatewayError):
-    def __init__(self, message: str, *, rate_limited: bool = False):
+    """`rejected` means the node answered and did not take the request. Any
+    other failure of a send is ambiguous: the tx may be in a mempool."""
+
+    def __init__(self, message: str, *, rate_limited: bool = False, rejected: bool = False):
         super().__init__(message)
         self.rate_limited = rate_limited
+        self.rejected = rejected
+
+
+_ALREADY_SENT = ('already known', 'already imported', 'known transaction', 'alreadyknown')
+
+
+def _describe(exc: BaseException) -> str:
+    """Error text without endpoint paths: provider URLs embed API keys."""
+    text = re.sub(r'(https?|wss?)://([^/\s\'"?]+)\S*', r'\2', str(exc))
+    return f'{type(exc).__name__}: {text}'[:500]
+
+
+def _tx_hash(raw: str) -> str:
+    from eth_utils import keccak
+    return hex0x(keccak(hexstr=raw))
 
 
 @dataclass
@@ -55,6 +75,8 @@ class TxIntent:
 class SendResult:
     ok: bool
     simulated: bool = False
+    # Not ok, but the tx may still land: look tx_hash up before sending again.
+    maybe_sent: bool = False
     route: Optional[str] = None
     tx_hash: Optional[str] = None
     fallback_used: bool = False
@@ -82,7 +104,7 @@ class ExecutionGateway:
     # ----- config -----------------------------------------------------------
     async def load_config(self, force: bool = False) -> dict:
         now = time.monotonic()
-        if not force and self._cfg and now - self._cfg_loaded_at < _CONFIG_TTL_SECONDS:
+        if not force and self._cfg_loaded_at and now - self._cfg_loaded_at < _CONFIG_TTL_SECONDS:
             return self._cfg
         cfg: dict = {}
         if self.db_pool is not None:
@@ -93,7 +115,8 @@ class ExecutionGateway:
                 )
                 cfg = {r['key']: r['value'] for r in rows}
             except Exception as exc:
-                logger.warning("execution_gateway config load fail-soft: %s", exc)
+                logger.warning("execution_gateway config load failed, keeping the last one: %s", exc)
+                cfg = self._cfg
         self._cfg, self._cfg_loaded_at = cfg, now
         return cfg
 
@@ -115,19 +138,33 @@ class ExecutionGateway:
         ) as session:
             async with session.post(url, json=payload) as resp:
                 if resp.status == 429:
-                    raise GatewayRPCError(f'{method}: HTTP 429', rate_limited=True)
+                    raise GatewayRPCError(f'{method}: HTTP 429', rate_limited=True, rejected=True)
                 if resp.status >= 400:
                     raise GatewayRPCError(f'{method}: HTTP {resp.status}')
                 body = await resp.json(content_type=None)
         if isinstance(body, dict) and body.get('error'):
-            raise GatewayRPCError(f"{method}: {body['error']}")
+            raise GatewayRPCError(f"{method}: {body['error']}", rejected=True)
         return body.get('result') if isinstance(body, dict) else None
+
+    async def _send_raw(self, url: str, raw: str, timeout: float = 15.0) -> str:
+        """Broadcast. The hash is ours, not the node's: it is known in advance,
+        and a node that already has the tx answers with an error."""
+        tx_hash = _tx_hash(raw)
+        if should_skip_live(False, module=self.module):
+            raise GatewayRPCError('kill switch or pause set before broadcast', rejected=True)
+        try:
+            await self._rpc_call(url, 'eth_sendRawTransaction', [raw], timeout=timeout)
+        except GatewayRPCError as exc:
+            if not any(m in str(exc).lower() for m in _ALREADY_SENT):
+                raise
+        return tx_hash
 
     async def _public_rpc(self, chain: str) -> Optional[str]:
         try:
             from config.pool_engine import get_pool
             pool = await get_pool()
-            return await pool.get_endpoint(f'{chain.upper()}_RPC')
+            return await pool.get_endpoint(
+                f'{chain.upper()}_RPC', module=self.module, priority='execution')
         except Exception as exc:
             logger.error("pool_engine endpoint lookup failed for %s: %s", chain, exc)
             return None
@@ -159,17 +196,22 @@ class ExecutionGateway:
         has_fees = ('gasPrice' in tx) or (
             'maxFeePerGas' in tx and 'maxPriorityFeePerGas' in tx)
         if not has_fees:
-            base_fee = 0
-            try:
-                blk = await self._rpc_call(public_rpc, 'eth_getBlockByNumber',
-                                           ['latest', False])
-                base_fee = int(blk.get('baseFeePerGas', '0x0'), 16) if blk else 0
-            except Exception as exc:
-                logger.warning("baseFee fetch failed (%s); using priority floor only", exc)
-            gas = compute_gas(base_fee, cfg, chain=chain, urgency=intent.urgency)
-            if chain in LEGACY_GAS_CHAINS and gas.legacy_gas_price:
+            # Without the current price the tx would sit unmined and block the
+            # sender's nonce, so a failed lookup fails the send.
+            if chain in LEGACY_GAS_CHAINS:
+                price = int(await self._rpc_call(public_rpc, 'eth_gasPrice', []), 16)
+                gas = compute_gas(0, cfg, chain=chain, urgency=intent.urgency,
+                                  node_gas_price_wei=price)
                 tx['gasPrice'] = gas.legacy_gas_price
             else:
+                blk = await self._rpc_call(public_rpc, 'eth_getBlockByNumber', ['latest', False])
+                try:
+                    hint = int(await self._rpc_call(public_rpc, 'eth_maxPriorityFeePerGas', []), 16)
+                except Exception as exc:
+                    logger.debug("no priority-fee hint on %s: %s", chain, _describe(exc))
+                    hint = None
+                gas = compute_gas(int(blk['baseFeePerGas'], 16), cfg, chain=chain,
+                                  urgency=intent.urgency, node_priority_wei=hint)
                 tx['maxFeePerGas'] = gas.max_fee_per_gas
                 tx['maxPriorityFeePerGas'] = gas.max_priority_fee_per_gas
 
@@ -183,15 +225,15 @@ class ExecutionGateway:
             reserved = await self.nonces.reserve(chain, intent.sender, _fetch)
             tx['nonce'] = reserved
 
-        signed = intent.sign_fn(tx)
-        if inspect.isawaitable(signed):
-            signed = await signed
-        raw = getattr(signed, 'raw_transaction', None) or \
-            getattr(signed, 'rawTransaction', None) or signed
-        if isinstance(raw, (bytes, bytearray)):
-            raw = '0x' + raw.hex()
-        if not isinstance(raw, str) or not raw.startswith('0x'):
-            raise GatewayError('sign_fn did not return raw signed tx hex/bytes')
+        try:
+            signed = intent.sign_fn(tx)
+            if inspect.isawaitable(signed):
+                signed = await signed
+            raw = hex0x(signed if isinstance(signed, (str, bytes, bytearray)) else raw_tx(signed))
+        except BaseException:
+            if reserved is not None:
+                self.nonces.release(chain, intent.sender, reserved)
+            raise
         return raw, gas, reserved
 
     # ----- the choke point --------------------------------------------------
@@ -228,16 +270,15 @@ class ExecutionGateway:
                     intent, cfg, public_rpc)
             res = await self._broadcast(plan, chain, raw, cfg, public_rpc)
         except Exception as exc:
-            if reserved is not None:
-                self.nonces.release(chain, intent.sender, reserved)
-            self.counters['errors'] += 1
-            res = SendResult(ok=False, route=plan.route, error=str(exc)[:500],
+            res = SendResult(ok=False, route=plan.route, error=_describe(exc),
                              reason=plan.reason)
-        else:
-            if not res.ok and reserved is not None:
-                self.nonces.release(chain, intent.sender, reserved)
-            if res.error and 'nonce' in res.error.lower() and intent.sender:
-                self.nonces.resync(chain, intent.sender)
+        if not res.ok:
+            self.counters['errors'] += 1
+            if reserved is not None:
+                if res.maybe_sent or 'nonce' in (res.error or '').lower():
+                    self.nonces.resync(chain, intent.sender)
+                else:
+                    self.nonces.release(chain, intent.sender, reserved)
         res.gas, res.nonce = gas, reserved
         await self._audit(intent, res)
         return res
@@ -250,24 +291,24 @@ class ExecutionGateway:
             timeout = 30.0
 
         if plan.route == ROUTE_PRIVATE:
-            url = self._private_url(chain, cfg)
             try:
-                tx_hash = await self._rpc_call(
-                    url, 'eth_sendRawTransaction', [raw], timeout=timeout)
+                tx_hash = await self._send_raw(self._private_url(chain, cfg), raw, timeout)
                 self.counters['sent_private'] += 1
                 return SendResult(ok=True, route=ROUTE_PRIVATE, tx_hash=tx_hash,
                                   reason=plan.reason)
             except Exception as exc:
+                rejected = isinstance(exc, GatewayRPCError) and exc.rejected
                 logger.warning("private send failed (%s); fallback=%s",
-                               exc, plan.fallback)
+                               _describe(exc), plan.fallback)
                 if plan.fallback != ROUTE_PUBLIC:
-                    self.counters['errors'] += 1
-                    return SendResult(ok=False, route=ROUTE_PRIVATE,
-                                      error=f'private send failed, no fallback: {exc}'[:500],
-                                      reason=plan.reason)
+                    return SendResult(ok=False, route=ROUTE_PRIVATE, tx_hash=_tx_hash(raw),
+                                      maybe_sent=not rejected, reason=plan.reason,
+                                      error=f'private send failed, no fallback: {_describe(exc)}')
                 self.counters['fallbacks'] += 1
                 res = await self._send_public(chain, raw, public_rpc)
                 res.fallback_used = True
+                if not res.ok and not rejected:
+                    res.maybe_sent = True
                 res.reason = f'{plan.reason}; private failed -> public fallback'
                 return res
 
@@ -279,24 +320,21 @@ class ExecutionGateway:
                            public_rpc: Optional[str]) -> SendResult:
         url = public_rpc or await self._public_rpc(chain)
         if not url:
-            self.counters['errors'] += 1
             return SendResult(ok=False, route=ROUTE_PUBLIC,
                               error=f'no public RPC available for {chain}')
         try:
-            tx_hash = await self._rpc_call(url, 'eth_sendRawTransaction', [raw])
+            tx_hash = await self._send_raw(url, raw)
             await self._report_public(chain, url, True)
             self.counters['sent_public'] += 1
             return SendResult(ok=True, route=ROUTE_PUBLIC, tx_hash=tx_hash)
-        except GatewayRPCError as exc:
-            await self._report_public(chain, url, False,
-                                      rate_limited=exc.rate_limited,
-                                      error=str(exc))
-            self.counters['errors'] += 1
-            return SendResult(ok=False, route=ROUTE_PUBLIC, error=str(exc)[:500])
         except Exception as exc:
-            await self._report_public(chain, url, False, error=str(exc))
-            self.counters['errors'] += 1
-            return SendResult(ok=False, route=ROUTE_PUBLIC, error=str(exc)[:500])
+            rejected = isinstance(exc, GatewayRPCError) and exc.rejected
+            limited = isinstance(exc, GatewayRPCError) and exc.rate_limited
+            # A node that answers "insufficient funds" is working fine.
+            await self._report_public(chain, url, rejected and not limited,
+                                      rate_limited=limited, error=_describe(exc))
+            return SendResult(ok=False, route=ROUTE_PUBLIC, tx_hash=_tx_hash(raw),
+                              maybe_sent=not rejected, error=_describe(exc))
 
     # ----- audit (fail-soft, optional) --------------------------------------
     async def _audit(self, intent: TxIntent, res: SendResult) -> None:

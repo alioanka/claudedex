@@ -159,6 +159,9 @@ _DUAL_MODE_OFF       = "off"
 _DUAL_MODE_BOTH      = "both"
 _DUAL_MODE_CONSENSUS = "consensus"
 
+_LLM_TIMEOUT_S = 30.0
+_DEFAULT_MODEL = "claude-opus-4-8"
+
 
 # ---------------------------------------------------------------------------
 # Key resolution helpers
@@ -219,7 +222,9 @@ def build_rule_based_rationale(
     mkt = _MARKET_LABEL.get(market, market.value)
 
     rsi = signals.get("rsi", 50)
-    sma_cross = "above" if signals.get("sma_signal", 0) > 0 else "below"
+    sma_signal = signals.get("sma_signal", 0)
+    sma_cross = ("above" if sma_signal > 0 else "below" if sma_signal < 0
+                 else "level with (or too young to compare to)")
 
     parts = [
         f"{sym} ({mkt}) shows a {d} bias for the {h} horizon.",
@@ -298,132 +303,79 @@ async def _call_anthropic(
     prompt: str,
     model_id: str,
     api_key: str,
-    fallback: str,
     log: logging.Logger,
     symbol: str,
-) -> str:
-    """
-    Call Anthropic API. Returns rationale text or fallback on any failure.
-    Loud WARNING on 404 / not_found (operator must update DB).
-    """
+) -> Optional[str]:
+    """Rationale text from Anthropic, or None on any failure."""
     try:
-        import anthropic  # lazy import
+        import anthropic
 
-        client = anthropic.Anthropic(api_key=api_key)
-        msg = client.messages.create(
-            model=model_id,
-            max_tokens=256,
-            messages=[{"role": "user", "content": prompt}],
-        )
-        text = msg.content[0].text if msg.content else fallback
-        return text[:2000]
-
+        async with anthropic.AsyncAnthropic(
+                api_key=api_key, timeout=_LLM_TIMEOUT_S, max_retries=1) as client:
+            message = await client.messages.create(
+                model=model_id, max_tokens=256,
+                messages=[{"role": "user", "content": prompt}])
+        text = next((b.text for b in message.content if b.type == "text"), "")
+        return text[:2000] or None
     except Exception as exc:
-        exc_str = str(exc)
-        log.warning(
-            "[rationale_helper] Anthropic call failed for %s (model=%s): %s. "
-            "Using rule-based fallback.",
-            symbol, model_id, exc_str[:200],
-        )
-        if "404" in exc_str or "not_found" in exc_str.lower():
+        log.warning("[rationale_helper] Anthropic call failed for %s (model=%s): %s: %s",
+                    symbol, model_id, type(exc).__name__, str(exc)[:200])
+        if getattr(exc, "status_code", None) == 404:
             log.warning(
-                "[rationale_helper] ANTHROPIC MODEL NOT FOUND: %s. "
-                "Update advisor_anthropic_model in advisor_config DB table "
-                "(Settings > Advisor Settings).",
-                model_id,
-            )
-        return fallback
+                "[rationale_helper] ANTHROPIC MODEL NOT FOUND: %s. Update "
+                "advisor_anthropic_model (Settings > Advisor Settings).", model_id)
+        return None
 
 
 async def _call_openai(
     prompt: str,
     model_id: str,
     api_key: str,
-    fallback: str,
     log: logging.Logger,
     symbol: str,
-) -> str:
-    """
-    Call OpenAI chat completions API (aiohttp). Returns rationale text or fallback.
-    Loud WARNING on 404 / model_not_found so operator can update advisor_openai_model.
-    """
+) -> Optional[str]:
+    """Rationale text from OpenAI, or None on any failure."""
+    import aiohttp
+
     try:
-        import aiohttp  # lazy import — optional dependency
-        import json as _json
-
-        url = "https://api.openai.com/v1/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        }
-        payload = {
-            "model": model_id,
-            "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": 256,
-            "temperature": 0.3,
-        }
-
         async with aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=30)
-        ) as session:
-            async with session.post(url, headers=headers, json=payload) as resp:
+                timeout=aiohttp.ClientTimeout(total=_LLM_TIMEOUT_S)) as session:
+            async with session.post(
+                "https://api.openai.com/v1/chat/completions",
+                headers={"Authorization": f"Bearer {api_key}"},
+                json={
+                    "model": model_id,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "max_tokens": 256,
+                    "temperature": 0.3,
+                },
+            ) as resp:
                 if resp.status != 200:
-                    err_text = await resp.text()
-                    log.warning(
-                        "[rationale_helper] OpenAI call failed for %s "
-                        "(model=%s, status=%d): %s. Skipping OpenAI advice.",
-                        symbol, model_id, resp.status, err_text[:200],
-                    )
-                    if resp.status == 404 or (
-                        "model_not_found" in err_text or "invalid_request_error" in err_text
-                    ):
-                        log.warning(
-                            "[rationale_helper] OPENAI MODEL NOT FOUND: %s. "
-                            "Update advisor_openai_model in advisor_config DB table.",
-                            model_id,
-                        )
-                    return fallback
-
+                    error = (await resp.text())[:200]
+                    log.warning("[rationale_helper] OpenAI call failed for %s (model=%s, "
+                                "status=%d): %s", symbol, model_id, resp.status, error)
+                    if resp.status == 404 or "model_not_found" in error:
+                        log.warning("[rationale_helper] OPENAI MODEL NOT FOUND: %s. "
+                                    "Update advisor_openai_model.", model_id)
+                    return None
                 data = await resp.json()
-                choices = data.get("choices", [])
-                if not choices:
-                    return fallback
-                text = choices[0].get("message", {}).get("content", fallback)
-                return str(text)[:2000]
-
-    except ImportError:
-        log.debug("[rationale_helper] aiohttp not installed; OpenAI dual-advice skipped.")
-        return fallback
+        return str(data["choices"][0]["message"]["content"] or "")[:2000] or None
     except Exception as exc:
-        log.warning(
-            "[rationale_helper] OpenAI call error for %s (model=%s): %s. "
-            "Skipping OpenAI advice.",
-            symbol, model_id, str(exc)[:200],
-        )
-        return fallback
+        log.warning("[rationale_helper] OpenAI call error for %s (model=%s): %s: %s",
+                    symbol, model_id, type(exc).__name__, str(exc)[:200])
+        return None
 
 
 # ---------------------------------------------------------------------------
 # Consensus helper
 # ---------------------------------------------------------------------------
 
-def _extract_direction_from_text(text: str) -> Optional[str]:
-    """
-    Attempt to extract directional bias from rationale text.
-    Returns 'long', 'short', or 'neutral' (or None if undetectable).
-    Heuristic: keyword counting. Not perfect — used only for consensus check.
-    """
+def _extract_direction_from_text(text: str) -> str:
+    """'long', 'short' or 'neutral' by counting words. Consensus check only."""
     t = text.lower()
-    bullish_count = t.count("bullish") + t.count(" long ") + t.count("upside") + t.count("buy")
-    bearish_count = t.count("bearish") + t.count(" short ") + t.count("downside") + t.count("sell")
-
-    if bullish_count > bearish_count and bullish_count > 0:
-        return "long"
-    if bearish_count > bullish_count and bearish_count > 0:
-        return "short"
-    if bullish_count == 0 and bearish_count == 0:
-        return "neutral"
-    return "neutral"  # tied
+    bullish = sum(t.count(w) for w in ("bullish", " long ", "upside", "buy"))
+    bearish = sum(t.count(w) for w in ("bearish", " short ", "downside", "sell"))
+    return "long" if bullish > bearish else "short" if bearish > bullish else "neutral"
 
 
 # ---------------------------------------------------------------------------
@@ -450,6 +402,7 @@ async def build_rationale(
       extra["rationale_openai"]    : str (only if OpenAI called)
       extra["providers_disagree"]  : bool (consensus mode only)
       extra["dual_advice_mode"]    : str  (which mode was active)
+      extra["rationale_model"]     : str  (model that wrote the text; "" if rule-based)
 
     Parameters
     ----------
@@ -470,6 +423,8 @@ async def build_rationale(
     The Anthropic text is the primary; OpenAI text is supplementary.
     """
     log = caller_logger or logger
+    extra = {} if extra is None else extra
+    extra["rationale_model"] = ""
     fallback = build_rule_based_rationale(symbol, market, horizon, signals, direction)
 
     # COST SHORT-CIRCUIT (discovery layer): when the caller injects
@@ -478,8 +433,7 @@ async def build_rationale(
     # this so trending candidates default to zero-cost narration; only the
     # explicitly budgeted top-N are LLM-narrated by the engine afterwards.
     if str(config.get("_advisor_force_rule_based", "false")).lower() == "true":
-        if extra is not None:
-            extra["rationale_rule_based_forced"] = True
+        extra["rationale_rule_based_forced"] = True
         return fallback
 
     dual_mode = str(config.get("advisor_dual_advice_mode", _DUAL_MODE_OFF)).lower().strip()
@@ -512,72 +466,44 @@ async def build_rationale(
                 "skipping LLM call.",
                 _sanitize(symbol), market.value, horizon.value, direction.value,
             )
-            if extra is not None:
-                extra["dual_advice_mode"] = dual_mode
-                extra["rationale_cached"] = True
+            extra["dual_advice_mode"] = dual_mode
+            extra["rationale_cached"] = True
+            extra["rationale_model"] = config.get("advisor_anthropic_model", _DEFAULT_MODEL)
             return cached
 
     # --- Anthropic call ---
     # Hard global daily cap on paid LLM calls (shared with KAP classifier). When
     # exhausted, fall back to rule-based prose and make NO API call.
     from modules.advisor.core.llm_budget import try_consume
+    prompt = _build_prompt(
+        _build_signal_summary(symbol, market, horizon, signals, direction),
+        _MARKET_LABEL.get(market, market.value))
+    anthropic_text: Optional[str] = None
     if anthropic_key and try_consume(config, kind="advice_rationale", log=log):
-        model_id      = config.get("advisor_anthropic_model", "claude-opus-4-8")
-        signal_summary = _build_signal_summary(symbol, market, horizon, signals, direction)
-        mkt_label      = _MARKET_LABEL.get(market, market.value)
-        prompt         = _build_prompt(signal_summary, mkt_label)
-        anthropic_text = await _call_anthropic(
-            prompt, model_id, anthropic_key, fallback, log, symbol
-        )
-    else:
-        anthropic_text = fallback
+        model_id = config.get("advisor_anthropic_model", _DEFAULT_MODEL)
+        anthropic_text = await _call_anthropic(prompt, model_id, anthropic_key, log, symbol)
+        if anthropic_text:
+            extra["rationale_model"] = model_id
 
-    primary_rationale = anthropic_text
-
-    # --- Dual-advice: OpenAI call ---
     openai_text: Optional[str] = None
-    if (dual_mode != _DUAL_MODE_OFF and openai_key
-            and try_consume(config, kind="advice_openai", log=log)):
-        openai_model  = config.get("advisor_openai_model", "gpt-4o")
-        signal_summary = _build_signal_summary(symbol, market, horizon, signals, direction)
-        mkt_label      = _MARKET_LABEL.get(market, market.value)
-        prompt         = _build_prompt(signal_summary, mkt_label)
-        openai_text    = await _call_openai(
-            prompt, openai_model, openai_key, fallback, log, symbol
-        )
+    if openai_key and try_consume(config, kind="advice_openai", log=log):
+        openai_text = await _call_openai(
+            prompt, config.get("advisor_openai_model", "gpt-4o"), openai_key, log, symbol)
 
-    # --- Populate extra artefacts ---
-    if extra is not None:
-        extra["dual_advice_mode"] = dual_mode
-        if dual_mode != _DUAL_MODE_OFF:
-            extra["rationale_anthropic"] = anthropic_text
-            if openai_text is not None:
-                extra["rationale_openai"] = openai_text
+    extra["dual_advice_mode"] = dual_mode
+    if dual_mode != _DUAL_MODE_OFF:
+        extra["rationale_anthropic"] = anthropic_text or fallback
+        if openai_text:
+            extra["rationale_openai"] = openai_text
+    if dual_mode == _DUAL_MODE_CONSENSUS and openai_text and anthropic_text:
+        views = [_extract_direction_from_text(t) for t in (anthropic_text, openai_text)]
+        extra["providers_disagree"] = views[0] != views[1]
+        if views[0] != views[1]:
+            log.info("[rationale_helper] Consensus DISAGREE for %s: anthropic=%s openai=%s",
+                     _sanitize(symbol), *views)
 
-        # Consensus mode: compare directional keywords extracted from both rationales.
-        if dual_mode == _DUAL_MODE_CONSENSUS and openai_text is not None:
-            dir_a = _extract_direction_from_text(anthropic_text)
-            dir_o = _extract_direction_from_text(openai_text)
-            disagree = (dir_a is not None and dir_o is not None and dir_a != dir_o)
-            extra["providers_disagree"] = disagree
-            if disagree:
-                log.info(
-                    "[rationale_helper] Consensus DISAGREE for %s: "
-                    "anthropic=%s openai=%s",
-                    _sanitize(symbol), dir_a, dir_o,
-                )
-            else:
-                log.debug(
-                    "[rationale_helper] Consensus AGREE for %s: %s",
-                    _sanitize(symbol), dir_a,
-                )
-
-    # Cache the freshly generated rationale (only when the LLM actually produced
-    # it — never cache the rule-based fallback, so a transient API failure can
-    # retry next cycle instead of being pinned for hours).
-    if cache_key is not None and primary_rationale and primary_rationale != fallback:
-        _cache_put(cache_key, primary_rationale)
-        if extra is not None:
-            extra["rationale_cached"] = False
-
-    return primary_rationale
+    # A failed call is not cached, so the next cycle can retry it.
+    if anthropic_text and cache_key is not None:
+        _cache_put(cache_key, anthropic_text)
+        extra["rationale_cached"] = False
+    return anthropic_text or fallback

@@ -20,12 +20,13 @@ import asyncio
 import json
 import logging
 import os
-from datetime import datetime
+import time
 from pathlib import Path
 from typing import Dict, List, Optional
 
 from modules.yield_treasury.core import yield_math as ym
 from modules.yield_treasury.core import yield_sources as ys
+from security.redaction import redact_secrets
 
 logger = logging.getLogger("yield_treasury")
 
@@ -225,22 +226,24 @@ async def observe_aprs(session, cfg: dict) -> Dict[str, Optional[float]]:
         try:
             rpc_url = await rpc.get_endpoint(ptype)
         except Exception as exc:
-            logger.debug("get_endpoint(%s) fail-soft: %s", ptype, exc)
+            logger.warning("no endpoint for %s: %s", ptype, redact_secrets(str(exc)))
             rpc_url = None
         if not rpc_url:
             continue
-        started = datetime.utcnow()
+        started = time.monotonic()
         try:
             out[key] = await ys.aave_v3_usdc_supply_apr(session, rpc_url, chain)
-            ms = int((datetime.utcnow() - started).total_seconds() * 1000)
+            ms = int((time.monotonic() - started) * 1000)
             await rpc.report_success(ptype, rpc_url, latency_ms=ms)
         except ys.RateLimited:
             await rpc.report_rate_limit(ptype, rpc_url)
             logger.warning("RPC 429 reading Aave APR on %s — skipped", chain)
         except Exception as exc:
+            # Client errors carry the RPC URL, and the URL carries the API key.
+            error = redact_secrets(f"{type(exc).__name__}: {exc}")[:200]
             await rpc.report_failure(ptype, rpc_url, error_type="network_error",
-                                     error_message=str(exc)[:200])
-            logger.warning("Aave APR read failed on %s: %s", chain, exc)
+                                     error_message=error)
+            logger.warning("Aave APR read failed on %s: %s", chain, error)
 
     out["jito_jitosol:solana"] = await ys.fetch_json_rate(
         session, str(cfg.get("jitosol_apy_url", ys.JITOSOL_APY_URL_DEFAULT)))
@@ -284,15 +287,15 @@ async def run_tick(pool, cfg: dict) -> dict:
                      "detail": {}}
     async with pool.acquire() as conn:
         idle = await get_idle_balances(conn)
-        if idle is None:
-            summary["detail"]["note"] = "no_fresh_treasury_snapshots"
-            logger.info("no fresh idle data (treasury module snapshots required) "
-                        "— idle tick")
-            return summary
+    if idle is None:
+        summary["detail"]["note"] = "no_fresh_treasury_snapshots"
+        logger.info("no fresh balances: the treasury module must be running")
+        return summary
 
-        async with aiohttp.ClientSession() as session:
-            aprs = await observe_aprs(session, cfg)
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+        aprs = await observe_aprs(session, cfg)
 
+    async with pool.acquire() as conn:
         horizon = _f(cfg, "horizon_days", 30.0)
         module_dry_run = (os.getenv("YIELD_TREASURY_DRY_RUN", "true")
                           .lower() != "false")
@@ -328,23 +331,20 @@ async def run_tick(pool, cfg: dict) -> dict:
 
 async def run_loop(pool, *, get_config=None) -> None:
     """Forever: load config, advise, sleep poll_interval_seconds."""
+    cfg: dict = {}
     while True:
-        cfg = await get_config() if get_config else {}
-        if _KILLSWITCH.exists():
-            logger.info("killswitch present — yield_treasury tick skipped "
-                        "(advisory module; it never writes the killswitch)")
-        elif _PAUSE_FLAG.exists():
-            logger.info("yield_treasury paused (logs/.pause_yield_treasury) "
-                        "— tick skipped")
-        else:
-            try:
+        try:
+            if get_config:
+                cfg = await get_config()
+            if _KILLSWITCH.exists() or _PAUSE_FLAG.exists():
+                logger.info("kill switch or pause is set: tick skipped")
+            else:
                 s = await run_tick(pool, cfg)
-                logger.info("yield tick: %d/%d venues advised, %d deploy "
-                            "candidates", s["advised"], s["venues"],
-                            s["deploy_candidates"])
-            except Exception as exc:
-                logger.error("yield tick failed (fail-soft): %s", exc)
-        await asyncio.sleep(int(_f(cfg or {}, "poll_interval_seconds", 900)))
+                logger.info("tick: %d/%d venues advised, %d deploy candidates",
+                            s["advised"], s["venues"], s["deploy_candidates"])
+        except Exception as exc:
+            logger.error("tick failed: %s", redact_secrets(str(exc)))
+        await asyncio.sleep(int(_f(cfg, "poll_interval_seconds", 900)))
 
 
 # ───────────────────────────── self-test (pure parts) ─────────────────────────

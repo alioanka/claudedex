@@ -32,9 +32,9 @@ Source-trust honesty:
   fragile). The announcement timestamp is used as event_time because the actual
   listing go-live time inside the title is not reliably parseable.
   Confidence: low.
-- The static macro schedule ships the official published FOMC 2026 decision
-  dates only. It EXPIRES at STATIC_MACRO_EXPIRES; past that it emits nothing
-  (a stale calendar is worse than none). Confidence: high.
+- The static macro schedule holds published FOMC (2026-2027) and BLS CPI (2027)
+  dates. It EXPIRES at STATIC_MACRO_EXPIRES; past that it emits nothing
+  (a stale calendar is worse than none).
 - FMP macro requires a key (gated; degrades to empty without one).
   Confidence: high.
 
@@ -45,8 +45,9 @@ Self-test (offline, fixture-backed — no network):
 from __future__ import annotations
 
 import re
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Dict, List, Optional
+from zoneinfo import ZoneInfo
 
 SOURCE_DEFILLAMA = "defillama_unlocks"
 SOURCE_BINANCE = "binance_announcements"
@@ -55,20 +56,38 @@ SOURCE_FMP = "fmp_macro"
 
 MARKET_WIDE_SYMBOL = "*"
 
-# Official FOMC 2026 meeting schedule — decision day (second day of each
-# meeting), statement at 19:00 UTC (14:00 ET). Operator must refresh this list
-# (or set the `macro_static_override` config key) before the expiry below.
-STATIC_MACRO_2026: List[Dict[str, str]] = [
-    {"date": "2026-01-28T19:00:00", "event_type": "macro_fomc", "title": "FOMC rate decision"},
-    {"date": "2026-03-18T19:00:00", "event_type": "macro_fomc", "title": "FOMC rate decision"},
-    {"date": "2026-04-29T19:00:00", "event_type": "macro_fomc", "title": "FOMC rate decision"},
-    {"date": "2026-06-17T19:00:00", "event_type": "macro_fomc", "title": "FOMC rate decision"},
-    {"date": "2026-07-29T19:00:00", "event_type": "macro_fomc", "title": "FOMC rate decision"},
-    {"date": "2026-09-16T19:00:00", "event_type": "macro_fomc", "title": "FOMC rate decision"},
-    {"date": "2026-10-28T19:00:00", "event_type": "macro_fomc", "title": "FOMC rate decision"},
-    {"date": "2026-12-09T19:00:00", "event_type": "macro_fomc", "title": "FOMC rate decision"},
+# Release times are fixed in US Eastern time, so they are stored that way and
+# converted: 14:00 ET is 19:00 UTC in winter but 18:00 UTC during US DST.
+_ET = ZoneInfo("America/New_York")
+
+
+def _et(day: str, hour: int, minute: int, event_type: str, title: str,
+        confidence: str = "high") -> Dict[str, str]:
+    local = datetime.combine(date.fromisoformat(day), time(hour, minute), _ET)
+    return {"date": local.astimezone(timezone.utc).isoformat(),
+            "event_type": event_type, "title": title, "confidence": confidence}
+
+
+# FOMC: federalreserve.gov/monetarypolicy/fomccalendars.htm, 2027 schedule as
+# revised 2026-11-12 (no December 2027 meeting; October 26-27 is a strategy
+# meeting without a policy statement). The Fed calls dates tentative until the
+# preceding meeting confirms them.
+# CPI: bls.gov/schedule/news_release/cpi.htm.
+STATIC_MACRO: List[Dict[str, str]] = [
+    *(_et(d, 14, 0, "macro_fomc", "FOMC rate decision") for d in (
+        "2026-01-28", "2026-03-18", "2026-04-29", "2026-06-17", "2026-07-29",
+        "2026-09-16", "2026-10-28", "2026-12-09",
+        "2027-01-27", "2027-03-17", "2027-04-28", "2027-06-09", "2027-07-28",
+        "2027-09-15", "2027-11-17", "2028-01-26")),
+    _et("2027-10-27", 14, 0, "macro_other",
+        "FOMC strategy meeting ends (no rate decision scheduled)", "medium"),
+    *(_et(d, 8, 30, "macro_cpi", "US CPI release") for d in (
+        "2027-01-13", "2027-02-11", "2027-03-10", "2027-04-13", "2027-05-12",
+        "2027-06-10", "2027-07-14", "2027-08-11", "2027-09-14", "2027-10-14",
+        "2027-11-10", "2027-12-10")),
 ]
-STATIC_MACRO_EXPIRES = date(2026, 12, 31)
+STATIC_MACRO_EXPIRES = date(2027, 12, 31)
+STATIC_MACRO_WARN_DAYS = 45
 
 _LISTING_RE = re.compile(r"\bwill\s+list\b", re.IGNORECASE)
 _DELISTING_RE = re.compile(r"\bwill\s+delist\b", re.IGNORECASE)
@@ -280,7 +299,7 @@ def parse_static_macro(schedule: Optional[List[Dict[str, str]]] = None, *,
     if using_builtin:
         if now.date() > STATIC_MACRO_EXPIRES:
             return []
-        schedule = STATIC_MACRO_2026
+        schedule = STATIC_MACRO
     if not isinstance(schedule, list):
         return []
     horizon = now + timedelta(days=max(1, int(lookahead_days)))
@@ -298,7 +317,7 @@ def parse_static_macro(schedule: Optional[List[Dict[str, str]]] = None, *,
         event = _finalize(
             SOURCE_STATIC_MACRO, MARKET_WIDE_SYMBOL, event_type, when,
             str(item.get("title") or event_type), None,
-            confidence="high", url=None,
+            confidence=str(item.get("confidence") or "high"), url=None,
             raw={"schedule": "builtin" if using_builtin else "override"},
         )
         k = dedup_key(event)
@@ -308,9 +327,14 @@ def parse_static_macro(schedule: Optional[List[Dict[str, str]]] = None, *,
     return out
 
 
+def static_macro_days_left(now: datetime) -> int:
+    """Days until the built-in macro schedule runs out (negative = expired)."""
+    return (STATIC_MACRO_EXPIRES - now.date()).days
+
+
 def static_macro_is_stale(now: datetime) -> bool:
     """True when the built-in macro schedule has expired (operator must refresh)."""
-    return now.date() > STATIC_MACRO_EXPIRES
+    return static_macro_days_left(now) < 0
 
 
 # ───────────────────────── FMP macro (key-gated) ────────────────────
@@ -391,10 +415,10 @@ def _self_test() -> int:
     macro = parse_static_macro(now=now, lookahead_days=30)
     assert len(macro) == 1 and macro[0]["event_type"] == "macro_fomc"
     assert macro[0]["symbol"] == MARKET_WIDE_SYMBOL
-    assert macro[0]["event_time"] == datetime(2026, 6, 17, 19, 0,
+    assert macro[0]["event_time"] == datetime(2026, 6, 17, 18, 0,
                                               tzinfo=timezone.utc)
     # Expiry honesty: a stale built-in schedule emits NOTHING.
-    stale_now = datetime(2027, 2, 1, tzinfo=timezone.utc)
+    stale_now = datetime(2028, 2, 1, tzinfo=timezone.utc)
     assert parse_static_macro(now=stale_now, lookahead_days=30) == []
     assert static_macro_is_stale(stale_now) and not static_macro_is_stale(now)
 

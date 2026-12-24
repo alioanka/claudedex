@@ -40,7 +40,11 @@ Artifacts
 ---------
   models/advisor_ml_model.pkl   — trained LightGBM classifier
   models/advisor_ml_scaler.pkl  — StandardScaler for feature normalisation
-  models/advisor_ml_features.json — feature names (schema fingerprint)
+  models/advisor_ml_features.json — feature names, version, sample count
+
+A retrained model is only activated when its accuracy on the newest 20% of
+closed sims is significantly (one-sided 95%) better than always guessing the
+more common outcome there.
 
 Retrain entrypoint
 ------------------
@@ -50,11 +54,11 @@ Retrain entrypoint
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
-import os
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Optional
 
@@ -189,17 +193,13 @@ class AdvisorMLModel:
             self._model = joblib.load(str(model_path))
             self._scaler = joblib.load(str(scaler_path))
 
-            if features_path.exists():
-                with open(features_path) as fh:
-                    stored = json.load(fh)
-                if stored != _FEATURE_NAMES:
-                    logger.warning(
-                        "[advisor-ml] Feature schema mismatch — stored=%s expected=%s. "
-                        "Retrain required.",
-                        stored, _FEATURE_NAMES,
-                    )
-                    self._load_error = "Feature schema mismatch — retrain required."
-                    return False
+            meta = json.loads(features_path.read_text()) if features_path.exists() else {}
+            if not isinstance(meta, dict) or meta.get("features") != _FEATURE_NAMES:
+                self._load_error = "Artifact is from an older version, retrain required."
+                logger.warning("[advisor-ml] %s", self._load_error)
+                return False
+            self._n_training_samples = int(meta["n_samples"])
+            self._model_version = str(meta["version"])
 
             self._loaded = True
             self._load_error = None
@@ -377,7 +377,7 @@ class AdvisorMLModel:
             random_state=42,
             verbose=-1,
         )
-        model.fit(X_train_s, y_train)
+        await asyncio.to_thread(model.fit, X_train_s, y_train)
 
         # ----- 5. Out-of-sample metrics -----
         from sklearn.metrics import accuracy_score, precision_score  # type: ignore[import]
@@ -394,30 +394,34 @@ class AdvisorMLModel:
             len(X_test), acc, prec, win_rate_test,
         )
 
-        # ----- 6. Persist artifacts -----
+        version_str = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        baseline = max(win_rate_test, 1.0 - win_rate_test)
+        # One-sided 95%: on a handful of trades plain luck often beats the baseline.
+        needed = baseline + 1.645 * (baseline * (1.0 - baseline) / len(y_test)) ** 0.5
+        accepted = acc > needed
+        # Stored for rejected models too: it dates the attempt, so the next one
+        # waits retrain_every_n_days.
+        await _save_version(
+            db_pool, version=version_str, n_samples=n, test_acc=acc, test_prec=prec,
+            baseline=baseline, accepted=accepted)
+        if not accepted:
+            logger.warning("[advisor-ml] model rejected: out-of-sample accuracy %.3f, needed "
+                           "more than %.3f to beat the majority baseline %.3f",
+                           acc, needed, baseline)
+            return False
+
         self.model_dir.mkdir(parents=True, exist_ok=True)
         joblib.dump(model, str(self.model_dir / _MODEL_FILE))
         joblib.dump(scaler, str(self.model_dir / _SCALER_FILE))
-        with open(self.model_dir / _FEATURES_FILE, "w") as fh:
-            json.dump(_FEATURE_NAMES, fh)
+        (self.model_dir / _FEATURES_FILE).write_text(json.dumps({
+            "features": _FEATURE_NAMES, "version": version_str, "n_samples": n}))
 
-        # ----- 7. Update in-memory state -----
         self._model = model
         self._scaler = scaler
         self._loaded = True
+        self._load_error = None
         self._n_training_samples = n
-        version_str = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
         self._model_version = version_str
-
-        # ----- 8. Persist version to DB -----
-        await _save_version(
-            db_pool,
-            version=version_str,
-            n_samples=n,
-            test_acc=acc,
-            test_prec=prec,
-            feature_names=_FEATURE_NAMES,
-        )
 
         logger.info(
             "[advisor-ml] Retrain complete. version=%s artifacts in %s",
@@ -519,7 +523,8 @@ async def _fetch_training_rows(db_pool) -> List[dict]:
                 a.market,
                 a.horizon,
                 a.direction,
-                a.confidence,
+                -- predict() sees the confidence before the model changed it
+                COALESCE((a.extra->'ml'->>'raw_confidence')::numeric, a.confidence) AS confidence,
                 a.kronos_signal,
                 a.entry_low,
                 a.entry_high,
@@ -543,7 +548,8 @@ async def _save_version(
     n_samples: int,
     test_acc: float,
     test_prec: float,
-    feature_names: List[str],
+    baseline: float,
+    accepted: bool,
 ) -> None:
     """Upsert advisor_ml_version into config_settings."""
     payload = json.dumps({
@@ -552,7 +558,8 @@ async def _save_version(
         "n_samples": n_samples,
         "test_accuracy": round(test_acc, 4),
         "test_precision": round(test_prec, 4),
-        "feature_names": feature_names,
+        "baseline_accuracy": round(baseline, 4),
+        "accepted": accepted,
     })
     try:
         async with db_pool.acquire() as conn:

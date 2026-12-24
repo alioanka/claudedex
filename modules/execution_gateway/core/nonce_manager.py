@@ -1,6 +1,7 @@
 """Per-(chain, sender) async nonce allocator. Network access is injected."""
 
 import asyncio
+import time
 from typing import Awaitable, Callable, Dict, Tuple
 
 
@@ -9,7 +10,12 @@ class NonceManager:
     module never collide. fetch_pending_nonce is injected (the gateway passes
     an RPC eth_getTransactionCount('pending') closure); tests pass a stub."""
 
+    # A dropped tx leaves a gap that would block every later nonce, so the
+    # local count is only trusted for this long after the last reservation.
+    TTL_SECONDS = 60.0
+
     def __init__(self) -> None:
+        self._reserved_at: Dict[Tuple[str, str], float] = {}
         self._locks: Dict[Tuple[str, str], asyncio.Lock] = {}
         self._next: Dict[Tuple[str, str], int] = {}
 
@@ -30,9 +36,10 @@ class NonceManager:
         key = self._key(chain, sender)
         async with self._lock(key):
             cached = self._next.get(key)
-            if cached is None:
+            if cached is None or time.monotonic() - self._reserved_at.get(key, 0) > self.TTL_SECONDS:
                 cached = int(await fetch_pending_nonce())
             self._next[key] = cached + 1
+            self._reserved_at[key] = time.monotonic()
             return cached
 
     def release(self, chain: str, sender: str, nonce: int) -> None:
@@ -72,6 +79,9 @@ if __name__ == '__main__':
         assert await nm.reserve('ethereum', '0xabc', fetch) == 7 and calls['n'] == 2
         # resync drops cache; other chains are independent
         nm.resync('ethereum', '0xabc')
+        assert await nm.reserve('base', '0xabc', fetch) == 7
+        # a stale cache is refetched
+        nm._reserved_at[('base', '0xabc')] -= nm.TTL_SECONDS + 1
         assert await nm.reserve('base', '0xabc', fetch) == 7
         print('nonce_manager self-test OK')
 

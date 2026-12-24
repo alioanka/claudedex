@@ -27,7 +27,9 @@ import json
 import logging
 import os
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional
+
+import aiohttp
 
 from modules.regime_allocator.core.regime_classifier import (
     ALLOC_MODULES,
@@ -75,66 +77,45 @@ def enabled_modules_from_env() -> Dict[str, bool]:
 
 # ───────────────────────────── price fetch (free, fail-soft) ───────────────
 
-async def _fetch_binance_closes(session, symbol: str, interval: str,
-                                limit: int) -> Optional[List[float]]:
+async def _fetch_binance_closes(session, symbol: str, interval: str, limit: int) -> List[float]:
     params = {"symbol": symbol, "interval": interval, "limit": str(limit)}
-    async with session.get(_BINANCE_KLINES, params=params, timeout=15) as resp:
-        if resp.status != 200:
-            raise RuntimeError(f"binance HTTP {resp.status}")
-        data = await resp.json()
-    # Binance returns chronological arrays; close = index 4.
-    closes = [float(k[4]) for k in data if isinstance(k, (list, tuple)) and len(k) > 4]
-    return closes or None
+    async with session.get(_BINANCE_KLINES, params=params) as resp:
+        resp.raise_for_status()
+        return [float(k[4]) for k in await resp.json()]
 
 
-async def _fetch_bybit_closes(session, symbol: str, interval: str,
-                              limit: int) -> Optional[List[float]]:
+async def _fetch_bybit_closes(session, symbol: str, interval: str, limit: int) -> List[float]:
     params = {"category": "linear", "symbol": symbol,
               "interval": interval, "limit": str(limit)}
-    async with session.get(_BYBIT_KLINES, params=params, timeout=15) as resp:
-        if resp.status != 200:
-            raise RuntimeError(f"bybit HTTP {resp.status}")
+    async with session.get(_BYBIT_KLINES, params=params) as resp:
+        resp.raise_for_status()
         data = await resp.json()
-    rows = (((data or {}).get("result") or {}).get("list")) or []
-    # Bybit returns newest-first; close = index 4. Reverse to chronological.
-    closes = [float(r[4]) for r in reversed(rows)
-              if isinstance(r, (list, tuple)) and len(r) > 4]
-    return closes or None
+    # Newest first.
+    return [float(r[4]) for r in reversed((data.get("result") or {}).get("list") or [])]
 
 
 async def fetch_closes(interval_key: str, limit: int) -> Optional[Dict[str, List[float]]]:
-    """{'BTC': closes, 'ETH': closes} chronological, or None if every free
-    source failed (the tick is then skipped — fail-soft, never raises)."""
-    try:
-        import aiohttp
-    except Exception as exc:
-        logger.warning("aiohttp unavailable — regime tick skipped: %s", exc)
-        return None
+    """Closes of the last `limit` complete BTC and ETH bars, oldest first, or
+    None when no free source answered."""
     binance_iv, bybit_iv = _INTERVAL_MAP.get(interval_key, _INTERVAL_MAP["4h"])
     out: Dict[str, List[float]] = {}
-    try:
-        async with aiohttp.ClientSession() as session:
-            for asset, symbol in (("BTC", "BTCUSDT"), ("ETH", "ETHUSDT")):
-                closes = None
-                for name, fn, iv in (
-                    ("binance", _fetch_binance_closes, binance_iv),
-                    ("bybit", _fetch_bybit_closes, bybit_iv),
-                ):
-                    try:
-                        closes = await fn(session, symbol, iv, limit)
-                        if closes:
-                            out[f"{asset}_source"] = name  # type: ignore[assignment]
-                            break
-                    except Exception as exc:
-                        logger.warning("%s klines via %s failed (fail-soft): %s",
-                                       symbol, name, exc)
-                if not closes:
-                    logger.warning("no kline source for %s — regime tick skipped", symbol)
-                    return None
-                out[asset] = closes
-    except Exception as exc:
-        logger.warning("fetch_closes fail-soft: %s", exc)
-        return None
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+        for asset, symbol in (("BTC", "BTCUSDT"), ("ETH", "ETHUSDT")):
+            for name, fetch, iv in (("binance", _fetch_binance_closes, binance_iv),
+                                    ("bybit", _fetch_bybit_closes, bybit_iv)):
+                try:
+                    # The newest bar is still open; its move would understate volatility.
+                    closes = (await fetch(session, symbol, iv, limit + 1))[:-1]
+                except Exception as exc:
+                    logger.warning("%s klines from %s failed: %s: %s", symbol, name,
+                                   type(exc).__name__, exc)
+                    continue
+                if closes:
+                    out[asset], out[f"{asset}_source"] = closes, name  # type: ignore[assignment]
+                    break
+            else:
+                logger.warning("no kline source for %s — tick skipped", symbol)
+                return None
     return out
 
 
@@ -232,63 +213,38 @@ async def _persist_snapshot(conn, result: RegimeResult, source: str) -> Optional
 
 async def _persist_proposals(conn, snapshot_id: Optional[int],
                              result: RegimeResult, proposals) -> int:
-    """Supersede prior pending proposals, insert the new batch. Returns rows
-    inserted. (Same supersede invariant the portfolio allocator learned the
-    hard way: without it every tick stacks duplicate pending rows.)"""
-    try:
+    """Replace the pending batch with the new one, atomically."""
+    async with conn.transaction():
         await conn.execute(
             "UPDATE regime_allocation_proposals SET superseded_at = NOW() "
-            "WHERE approved_at IS NULL AND superseded_at IS NULL"
-        )
-    except Exception as exc:
-        logger.warning("supersede prior pending regime proposals failed: %s", exc)
-    n = 0
-    for p in proposals:
-        try:
-            await conn.execute(
-                "INSERT INTO regime_allocation_proposals "
-                "(snapshot_id, regime, confidence, module, weight_pct, reason, "
-                " components, created_at) "
-                "VALUES ($1,$2,$3,$4,$5,$6,$7, NOW())",
-                snapshot_id, result.regime, float(result.confidence),
-                p.module, float(p.weight_pct), p.reason,
-                json.dumps(p.components, default=str),
-            )
-            n += 1
-        except Exception as exc:
-            logger.warning("regime proposal insert(%s) failed: %s", p.module, exc)
-    return n
+            "WHERE approved_at IS NULL AND superseded_at IS NULL")
+        await conn.executemany(
+            "INSERT INTO regime_allocation_proposals "
+            "(snapshot_id, regime, confidence, module, weight_pct, reason, components) "
+            "VALUES ($1,$2,$3,$4,$5,$6,$7)",
+            [(snapshot_id, result.regime, float(result.confidence), p.module,
+              float(p.weight_pct), p.reason, json.dumps(p.components, default=str))
+             for p in proposals])
+    return len(proposals)
 
 
 async def _mirror_to_portfolio_allocations(conn, proposals,
                                            total_book_usd: float) -> int:
-    """OPTIONAL mirror (knob default false): also write the regime weights as
-    pending portfolio_allocations rows (proposed_by='regime') so the existing
-    allocator dashboard shows both authorities side-by-side. Supersedes only
-    its OWN prior pending rows; never touches allocator/operator rows."""
-    try:
+    """Optional (off by default): show the weights in the allocator inbox as
+    proposed_by='regime'. Replaces only its own pending rows."""
+    async with conn.transaction():
         await conn.execute(
             "UPDATE portfolio_allocations SET effective_until = NOW() "
             "WHERE proposed_by = 'regime' AND approved_at IS NULL "
-            "  AND effective_until IS NULL"
-        )
-    except Exception as exc:
-        logger.warning("supersede prior regime rows in portfolio_allocations failed: %s", exc)
-    n = 0
-    for p in proposals:
-        try:
-            await conn.execute(
-                "INSERT INTO portfolio_allocations "
-                "(module, pct_of_book, usd_amount, proposed_by, reason, metrics) "
-                "VALUES ($1,$2,$3,'regime',$4,$5::jsonb)",
-                p.module, float(p.weight_pct),
-                round(p.weight_pct / 100.0 * total_book_usd, 2),
-                p.reason, json.dumps(p.components, default=str),
-            )
-            n += 1
-        except Exception as exc:
-            logger.warning("portfolio_allocations mirror(%s) failed: %s", p.module, exc)
-    return n
+            "  AND effective_until IS NULL")
+        await conn.executemany(
+            "INSERT INTO portfolio_allocations "
+            "(module, pct_of_book, usd_amount, proposed_by, reason, metrics) "
+            "VALUES ($1,$2,$3,'regime',$4,$5::jsonb)",
+            [(p.module, float(p.weight_pct),
+              round(p.weight_pct / 100.0 * total_book_usd, 2),
+              p.reason, json.dumps(p.components, default=str)) for p in proposals])
+    return len(proposals)
 
 
 # ───────────────────────────── tick + loop ─────────────────────────────────
@@ -337,18 +293,18 @@ async def run_loop(pool, *, get_config=None) -> None:
     """Forever: load config, run a tick, sleep tick_interval_seconds.
     Skips the tick (but keeps looping) while the killswitch or this module's
     pause flag is present. Never writes either flag itself."""
+    cfg: dict = {}
     while True:
-        cfg = await get_config() if get_config else {}
-        if _KILLSWITCH.exists():
-            logger.info("killswitch present — regime tick skipped")
-        elif _PAUSE_FLAG.exists():
-            logger.info("regime_allocator paused — tick skipped")
-        else:
-            try:
+        try:
+            if get_config:
+                cfg = await get_config()
+            if _KILLSWITCH.exists() or _PAUSE_FLAG.exists():
+                logger.info("kill switch or pause is set: tick skipped")
+            else:
                 s = await run_tick(pool, cfg)
-                logger.info("regime tick: regime=%s conf=%s proposals=%d mirrored=%d skipped=%s",
+                logger.info("tick: regime=%s conf=%s proposals=%d mirrored=%d skipped=%s",
                             s["regime"], s["confidence"], s["proposals_written"],
                             s["mirrored"], s["skipped"])
-            except Exception as exc:
-                logger.error("regime tick failed (fail-soft): %s", exc)
-        await asyncio.sleep(int((cfg or {}).get("tick_interval_seconds", 3600)))
+        except Exception as exc:
+            logger.error("tick failed: %s", exc)
+        await asyncio.sleep(int(cfg.get("tick_interval_seconds", 3600)))

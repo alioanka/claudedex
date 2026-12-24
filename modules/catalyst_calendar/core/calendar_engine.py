@@ -20,7 +20,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -90,6 +90,25 @@ def _macro_override_from_config(cfg: dict) -> Optional[List[Dict[str, str]]]:
     return parsed if isinstance(parsed, list) and parsed else None
 
 
+_macro_warned_on: Optional[date] = None
+
+
+def _warn_macro_expiry(days_left: Optional[int], now: datetime) -> None:
+    """Once per day: ERROR when the built-in schedule has run out, WARNING ahead
+    of that. Silence here would read as "no macro events" to consumers."""
+    global _macro_warned_on
+    if (days_left is None or days_left > normalizer.STATIC_MACRO_WARN_DAYS
+            or _macro_warned_on == now.date()):
+        return
+    _macro_warned_on = now.date()
+    logger.log(
+        logging.ERROR if days_left < 0 else logging.WARNING,
+        "static macro schedule %s (%s): refresh STATIC_MACRO in normalizer.py "
+        "or set macro_static_override",
+        "EXPIRED, no FOMC/CPI events are emitted" if days_left < 0
+        else f"runs out in {days_left} days", normalizer.STATIC_MACRO_EXPIRES)
+
+
 async def _collect_events(cfg: dict, fetcher: HttpFetcher,
                           summary: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Fetch + normalize every enabled source. Per-source fail-soft."""
@@ -123,18 +142,15 @@ async def _collect_events(cfg: dict, fetcher: HttpFetcher,
         override = _macro_override_from_config(cfg)
         parsed = normalizer.parse_static_macro(
             override, now=now, lookahead_days=lookahead)
-        stale = override is None and normalizer.static_macro_is_stale(now)
-        if stale:
-            logger.warning(
-                "static macro schedule EXPIRED (%s) — emitting nothing; "
-                "refresh STATIC_MACRO_2026 or set macro_static_override",
-                normalizer.STATIC_MACRO_EXPIRES)
+        days_left = None if override else normalizer.static_macro_days_left(now)
+        _warn_macro_expiry(days_left, now)
         src["static_macro"] = {"fetched": True, "events": len(parsed),
-                               "stale": stale, "error": None}
+                               "stale": days_left is not None and days_left < 0,
+                               "expires_in_days": days_left, "error": None}
         events.extend(parsed)
 
     if bool(cfg.get("source_fmp_macro_enabled", False)):
-        api_key = resolve_fmp_api_key()
+        api_key = await resolve_fmp_api_key()
         payload = await fetch_fmp_macro(fetcher, api_key=api_key,
                                         lookahead_days=lookahead)
         parsed = normalizer.parse_fmp_macro(payload, now=now,
@@ -183,10 +199,21 @@ async def _purge_old(pool, purge_after_days: int) -> int:
         return 0
 
 
+async def _drop_superseded_macro(pool, seen_at: datetime) -> None:
+    """A rescheduled macro date is a new key, so the old future row must go."""
+    try:
+        await pool.execute(
+            "DELETE FROM catalysts WHERE source = $1 AND event_time > NOW() "
+            "AND last_seen_at < $2", normalizer.SOURCE_STATIC_MACRO, seen_at)
+    except Exception as exc:
+        logger.warning("superseded macro cleanup failed: %s", exc)
+
+
 async def run_tick(pool, cfg: dict, fetcher: HttpFetcher) -> dict:
     """One full refresh cycle. Returns a summary dict (for /status)."""
+    started = datetime.now(timezone.utc)
     summary: Dict[str, Any] = {
-        "tick_at": datetime.now(timezone.utc).isoformat(),
+        "tick_at": started.isoformat(),
         "sources": {}, "events_collected": 0, "rows_upserted": 0, "purged": 0,
     }
     events = await _collect_events(cfg, fetcher, summary)
@@ -198,8 +225,17 @@ async def run_tick(pool, cfg: dict, fetcher: HttpFetcher) -> dict:
     summary["events_collected"] = len(unique)
 
     summary["rows_upserted"] = await _persist_events(pool, list(unique.values()))
+    if summary["sources"].get("static_macro", {}).get("events"):
+        await _drop_superseded_macro(pool, started - timedelta(hours=1))
     summary["purged"] = await _purge_old(pool, int(cfg.get("purge_after_days", 90)))
     return summary
+
+
+def _int(cfg: dict, key: str, default: int, floor: int) -> int:
+    try:
+        return max(floor, int(cfg.get(key, default)))
+    except (TypeError, ValueError):
+        return default
 
 
 async def run_loop(pool, *, get_config, fetcher: Optional[HttpFetcher] = None,
@@ -207,10 +243,10 @@ async def run_loop(pool, *, get_config, fetcher: Optional[HttpFetcher] = None,
     """Forever: load config, run a tick (unless killswitch/paused), sleep."""
     while True:
         cfg = await get_config() if get_config else {}
-        if fetcher is None or (fetcher.max_requests_per_minute
-                               != int(cfg.get("max_requests_per_minute", 10))):
-            fetcher = HttpFetcher(
-                max_requests_per_minute=int(cfg.get("max_requests_per_minute", 10)))
+        rpm = _int(cfg, "max_requests_per_minute", 10, 1)
+        if fetcher is None:
+            fetcher = HttpFetcher(max_requests_per_minute=rpm)
+        fetcher.max_requests_per_minute = rpm
         if _KILLSWITCH.exists():
             logger.info("killswitch present — calendar tick skipped")
         elif _PAUSE_FLAG.exists():
@@ -229,4 +265,4 @@ async def run_loop(pool, *, get_config, fetcher: Optional[HttpFetcher] = None,
                             {k: v.get("events") for k, v in s["sources"].items()})
             except Exception as exc:
                 logger.error("calendar tick failed (fail-soft): %s", exc)
-        await asyncio.sleep(int((cfg or {}).get("refresh_interval_seconds", 3600)))
+        await asyncio.sleep(_int(cfg, "refresh_interval_seconds", 3600, 60))

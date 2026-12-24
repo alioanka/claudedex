@@ -50,6 +50,12 @@ table's recorded `slippage` column is used as a clearly-flagged fallback
 Unit assumptions (e.g. legacy `trades.gas_fee` treated as USD) are written to
 the `components` JSON instead of being hidden.
 
+Rows with `metadata.excluded` are skipped. The scorecard judges the LIVE track
+once it has enough trades, else the paper track (`/status` says which). Sniper
+fees come from `exit_fee_sol` on every row plus `entry_fees_sol` on the final row,
+each at its own SOL price. A paper fill at the quoted price shows zero
+slippage by construction: only LIVE rows say anything about execution.
+
 ## Quote capture (coverage grows over time)
 The engine looks for these metadata keys on each trade row (first hit wins):
 entry quote — `quoted_entry_price`, `expected_entry_price`, `expected_price`,

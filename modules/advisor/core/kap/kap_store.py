@@ -25,7 +25,6 @@ logs a WARNING and returns False.
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger("advisor.kap.store")
@@ -54,7 +53,7 @@ async def upsert_disclosure(pool, row: Dict[str, Any]) -> Optional[int]:
         ON CONFLICT (disclosure_id) DO UPDATE SET
             company_name    = EXCLUDED.company_name,
             summary         = EXCLUDED.summary,
-            full_text       = EXCLUDED.full_text,
+            full_text       = COALESCE(NULLIF(EXCLUDED.full_text, ''), kap_disclosures.full_text),
             raw_payload     = EXCLUDED.raw_payload,
             updated_at      = NOW()
         RETURNING id
@@ -182,41 +181,6 @@ def _f(v) -> Optional[float]:
 # ---------------------------------------------------------------------------
 # Read helpers (used by classifier sibling + dashboard)
 # ---------------------------------------------------------------------------
-
-async def get_recent_disclosures(pool, limit: int = 50,
-                                  ticker: Optional[str] = None,
-                                  disclosure_type: Optional[str] = None) -> List[dict]:
-    """
-    Return the most recent KAP disclosures.
-    Optionally filter by ticker or disclosure_type.
-    Returns [] on DB error.
-    """
-    where_clauses = []
-    params: list = []
-    if ticker:
-        params.append(ticker)
-        where_clauses.append(f"ticker = ${len(params)}")
-    if disclosure_type:
-        params.append(disclosure_type)
-        where_clauses.append(f"disclosure_type = ${len(params)}")
-
-    where = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
-    params.append(limit)
-    sql = f"""
-        SELECT id, disclosure_id, ticker, tickers, company_name, subject,
-               disclosure_type, summary, url, disclosed_at, source, fetched_at
-        FROM kap_disclosures
-        {where}
-        ORDER BY disclosed_at DESC
-        LIMIT ${len(params)}
-    """
-    try:
-        rows = await pool.fetch(sql, *params)
-        return [dict(r) for r in rows]
-    except Exception as exc:
-        logger.warning("[kap.store] get_recent_disclosures failed: %s", exc)
-        return []
-
 
 async def get_recent_classified_for_ticker(pool, ticker: str,
                                             lookback_days: int = 7,
@@ -431,14 +395,14 @@ async def get_disclosures_needing_returns(pool, max_age_days: int = 45) -> List[
         SELECT d.disclosure_id, d.ticker, d.tickers, d.disclosed_at
         FROM kap_disclosures d
         LEFT JOIN kap_returns r ON r.disclosure_id = d.disclosure_id
-            AND r.ticker = COALESCE(d.ticker, d.ticker)
+            AND r.ticker = d.ticker
         WHERE
             d.ticker IS NOT NULL
             AND d.disclosed_at > NOW() - ($1 || ' days')::INTERVAL
             AND d.disclosed_at < NOW() - INTERVAL '1 day'
             AND (r.windows_complete IS NULL OR r.windows_complete = FALSE)
-        ORDER BY d.disclosed_at ASC
-        LIMIT 500
+        ORDER BY r.last_computed ASC NULLS FIRST, d.disclosed_at ASC
+        LIMIT 2000
     """
     try:
         rows = await pool.fetch(sql, str(max_age_days))

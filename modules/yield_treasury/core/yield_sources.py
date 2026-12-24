@@ -18,7 +18,6 @@ from typing import Optional
 
 logger = logging.getLogger("yield_treasury")
 
-_HTTP_TIMEOUT_S = 10
 _RAY = 10 ** 27
 
 # keccak256('getReserveData(address)')[:4] — Aave v3 Pool
@@ -126,7 +125,7 @@ async def aave_v3_usdc_supply_apr(session, rpc_url: str, chain: str) -> Optional
     payload = {"jsonrpc": "2.0", "id": 1, "method": "eth_call",
                "params": [{"to": pool_addr,
                            "data": encode_get_reserve_data(asset)}, "latest"]}
-    async with session.post(rpc_url, json=payload, timeout=_HTTP_TIMEOUT_S) as resp:
+    async with session.post(rpc_url, json=payload) as resp:
         if resp.status == 429:
             raise RateLimited("HTTP 429 from eth_call getReserveData")
         resp.raise_for_status()
@@ -138,7 +137,7 @@ async def aave_v3_usdc_supply_apr(session, rpc_url: str, chain: str) -> Optional
 async def fetch_json_rate(session, url: str) -> Optional[float]:
     """GET a free public APY/APR endpoint -> fraction. Fail-soft -> None."""
     try:
-        async with session.get(url, timeout=_HTTP_TIMEOUT_S) as resp:
+        async with session.get(url) as resp:
             if resp.status != 200:
                 logger.warning("rate endpoint %s -> HTTP %d", url, resp.status)
                 return None

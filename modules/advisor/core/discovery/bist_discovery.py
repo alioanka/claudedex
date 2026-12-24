@@ -1,33 +1,23 @@
 """
 bist_discovery — Borsa Istanbul gainers / most-active (degraded, fail-soft).
 
-This is the FRAGILE discoverer, by design. Borsa Istanbul has no clean free
-movers API. We try, in order, the cheapest free options and FAIL SOFT to an
-empty list at every step:
-
-  1. borsapy listing methods, IF the installed version exposes any (the API
-     surface varies by version — we probe a few likely names defensively and
-     accept whatever shape we get). borsapy is already an advisor dependency
-     (used by bist.py via get_history).
-  2. A configurable light public scrape (advisor_discovery_bist_scrape_url) —
-     OFF by default (empty url). Operators can point this at a free movers JSON
-     if they have one; we never ship a hard-coded scrape target because BIST
-     endpoints are unstable and region-gated.
-
-If neither yields data, discovery for BIST is simply empty for that cycle —
-the watchlist BIST advice is completely unaffected.
+Borsa Istanbul has no free movers API. Sources, in order:
+  1. Fonoloji movers + screener (needs a key).
+  2. advisor_discovery_bist_scrape_url, an operator-supplied JSON (off).
+  3. The BIST-50 list itself, without movement data.
 
 Returns ".IS"-suffixed tickers (e.g. "THYAO.IS") for the existing BISTAnalyzer.
 
-CAVEAT: expect this to return [] in most environments. That is acceptable and
-intended — BIST discovery is best-effort. Trending != good.
+Trending != good.
 """
 
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 from typing import List, Optional, Set
+from urllib.parse import urlsplit
 
 from modules.advisor.core.discovery.base import (
     DiscoveryCandidate,
@@ -37,12 +27,6 @@ from modules.advisor.core.discovery.base import (
 )
 
 logger = logging.getLogger("advisor.discovery.bist")
-
-# borsapy listing methods we will probe (version-dependent; all optional).
-_PROBE_LIST_METHODS = (
-    "get_gainers", "gainers", "get_most_active", "most_active",
-    "get_index_constituents", "get_all_symbols", "list_symbols",
-)
 
 
 async def discover(
@@ -55,31 +39,9 @@ async def discover(
         min_abs_chg = cfg_float(config, "advisor_discovery_bist_min_abs_change_pct", 2.0)
         universe_cap = cfg_int(config, "advisor_discovery_bist_universe_cap", 100)
 
-        loop = asyncio.get_event_loop()
 
-        # Fonoloji movers FIRST when activation auto-prefer is on (key present
-        # + advisor_fonoloji_auto_prefer, default true) — same doctrine as the
-        # BIST analyzer/universe (migration 083). The shared client TTL-caches
-        # /market/stock-movers, so this is one real call per refresh. Fail-soft:
-        # empty/no key => the borsapy probe below, behaviour unchanged.
-        candidates: List[DiscoveryCandidate] = []
-        _fono_first = False
-        try:
-            from modules.advisor.core.data.activation import fonoloji_active
-            _fono_first = fonoloji_active(config)
-        except Exception:
-            _fono_first = False
-        if _fono_first:
-            candidates = await _fetch_fonoloji_movers(config, universe_cap)
-
-        if not candidates:
-            candidates = await loop.run_in_executor(
-                None, _fetch_borsapy_movers, universe_cap
-            )
-
-        # Fonoloji movers fallback (key present but auto-prefer OFF).
-        if not candidates and not _fono_first:
-            candidates = await _fetch_fonoloji_movers(config, universe_cap)
+        # No-op without a Fonoloji key.
+        candidates = await _fetch_fonoloji_movers(config, universe_cap)
 
         # Operator-configured JSON movers source.
         if not candidates:
@@ -124,53 +86,8 @@ async def discover(
         return []
 
 
-def _fetch_borsapy_movers(universe_cap: int) -> List[DiscoveryCandidate]:
-    """
-    Probe the installed borsapy for any movers/listing method. Defensive: the
-    API surface differs across versions, so we try several names and parse
-    whatever list-of-dicts / DataFrame we get. Fail-soft -> [].
-    """
-    try:
-        import borsapy  # noqa: F401
-    except ImportError:
-        logger.debug("[discovery.bist] borsapy not installed.")
-        return []
-
-    client = None
-    try:
-        from borsapy import Client as BorsapyClient
-        client = BorsapyClient()
-    except Exception:
-        client = None
-
-    for owner in (client, _safe_import_borsapy()):
-        if owner is None:
-            continue
-        for name in _PROBE_LIST_METHODS:
-            fn = getattr(owner, name, None)
-            if not callable(fn):
-                continue
-            try:
-                raw = fn()
-            except Exception:
-                continue
-            cands = _coerce_listing(raw, universe_cap)
-            if cands:
-                logger.info("[discovery.bist] borsapy.%s -> %d rows.", name, len(cands))
-                return cands
-    return []
-
-
-def _safe_import_borsapy():
-    try:
-        import borsapy
-        return borsapy
-    except Exception:
-        return None
-
-
-def _coerce_listing(raw, universe_cap: int) -> List[DiscoveryCandidate]:
-    """Turn a borsapy listing result (DataFrame or list-of-dict) into candidates."""
+def _coerce_listing(raw, universe_cap: int, source: str = "fonoloji") -> List[DiscoveryCandidate]:
+    """Turn a movers listing (DataFrame or list-of-dict) into candidates."""
     rows: List[dict] = []
     try:
         # pandas DataFrame
@@ -200,7 +117,7 @@ def _coerce_listing(raw, universe_cap: int) -> List[DiscoveryCandidate]:
         out.append(DiscoveryCandidate(
             symbol=_is_suffix(str(sym)),
             market="bist",
-            source="borsapy",
+            source=source,
             price=price,
             change_pct_24h=pct,
             quote_volume=vol,
@@ -335,11 +252,29 @@ def _screener_filters(config: dict) -> dict:
     }
 
 
+async def _is_public_https(url: str) -> bool:
+    parts = urlsplit(url)
+    if parts.scheme != "https" or not parts.hostname:
+        return False
+    try:
+        infos = await asyncio.get_running_loop().getaddrinfo(parts.hostname, 443)
+    except (OSError, UnicodeError):
+        return False
+    return bool(infos) and all(ipaddress.ip_address(info[4][0]).is_global for info in infos)
+
+
 async def _fetch_scrape(url: str, universe_cap: int) -> List[DiscoveryCandidate]:
     """
     Optional operator-configured JSON movers source. Expects a JSON array of
     objects with symbol/change/price/volume-ish keys. Fail-soft -> [].
+
+    The URL is set from the dashboard, so it must not reach internal services:
+    https only, public addresses only, no redirects.
     """
+    if not await _is_public_https(url):
+        logger.warning("[discovery.bist] advisor_discovery_bist_scrape_url must be a public "
+                       "https address; ignored.")
+        return []
     try:
         import aiohttp
     except ImportError:
@@ -347,13 +282,13 @@ async def _fetch_scrape(url: str, universe_cap: int) -> List[DiscoveryCandidate]
     try:
         timeout = aiohttp.ClientTimeout(total=10.0)
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(url) as resp:
+            async with session.get(url, allow_redirects=False) as resp:
                 if resp.status != 200:
                     return []
                 data = await resp.json(content_type=None)
         if isinstance(data, dict):
             data = data.get("data") or data.get("rows") or []
-        return _coerce_listing(data, universe_cap)
+        return _coerce_listing(data, universe_cap, source="custom_url")
     except Exception as exc:
         logger.debug("[discovery.bist] scrape failed (soft): %s", exc)
         return []

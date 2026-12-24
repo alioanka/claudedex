@@ -1,12 +1,11 @@
-"""Rebalance engine: reads per-module Sharpe from the orchestrator's
-recent metrics, calls allocate(), writes proposals to
-portfolio_allocations.
+"""Rebalance engine: reads each module's daily P&L, calls allocate(), writes
+proposals to portfolio_allocations.
 
 Runs on a tick (default hourly). Operator approves proposals via
 dashboard. We never auto-apply — the operator decides when to act
 on a proposal.
 
-Authority hierarchy (wave-15)
+Authority hierarchy
 ------------------------------
 There are now TWO allocation authorities in the system:
 
@@ -35,7 +34,7 @@ When both produce a number for the same module:
 
 Why this split:
   - The orchestrator scores on 24h windows (reactive to current
-    performance); the allocator uses 7-day Sharpe (smoothed).
+    performance); the allocator uses 30 days of daily P&L.
   - They serve different latency regimes: the guard needs a sub-minute
     budget to gate entries; the allocator is for human review.
   - Keeping them separate avoids a single mis-calibration cascading
@@ -52,17 +51,25 @@ import asyncio
 import json
 import logging
 import os
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Dict, List, Optional
 
+from core.dry_run import is_module_paused
+from modules.orchestrator_ai.core.orchestrator_engine import _MODULE_QUERIES, trade_filter
+
 from .allocator import (
-    AllocationInput, AllocationProposal, AllocationReport, allocate,
+    MIN_EVIDENCE_DAYS, AllocationInput, AllocationReport, allocate, conservative_sharpe,
 )
 
 logger = logging.getLogger("portfolio_allocator")
 
+LOG_DIR = Path("logs")
+# A shorter window cannot separate edge from luck, so callers cannot ask for one.
+MIN_WINDOW_DAYS = 30
+STATUS: dict = {"module": "portfolio_allocator"}  # last tick, served on /status
 
-# Modules to consider for allocation. Same set as orchestrator.
-_MODULES = ["sniper", "arbitrage", "copy_trading", "futures", "solana", "dex", "ai"]
+
 # Module → env flag mapping. Used to determine enabled state.
 _ENABLED_ENV = {
     "sniper": "SNIPER_MODULE_ENABLED",
@@ -137,39 +144,46 @@ async def _read_latest_regime(conn, ttl_minutes: int = 180) -> Optional[dict]:
         return None
 
 
-async def _read_module_sharpe(conn, module: str, lookback_hours: int) -> Optional[float]:
-    """Most recent Sharpe from orchestrator_recommendations.metrics.
-    Falls back to None when no rec has fired for this module in the
-    lookback window."""
-    row = await conn.fetchrow(
-        "SELECT metrics FROM orchestrator_recommendations "
-        "WHERE module = $1 AND created_at > NOW() - INTERVAL '%s hours' "
-        "ORDER BY created_at DESC LIMIT 1" % int(lookback_hours),
-        module,
-    )
-    if not row or not row["metrics"]:
-        return None
-    metrics = row["metrics"]
-    if isinstance(metrics, str):
-        try:
-            metrics = json.loads(metrics)
-        except Exception:
-            return None
-    components = metrics.get("components", {})
-    sharpe = components.get("sharpe")
-    return float(sharpe) if sharpe is not None else None
+async def _module_input(conn, module: str, enabled: bool, days: int) -> AllocationInput:
+    """Evidence from the module's own trades: live when there is enough, else paper."""
+    schema = _MODULE_QUERIES[module]
+    for simulated in (False, True):
+        rows = await conn.fetch(
+            f"SELECT date_trunc('day', {schema['time_col']})::date AS day, "
+            f"  SUM({schema['pnl_col']}) AS pnl FROM {schema['table']} "
+            f"WHERE {trade_filter(schema, simulated)} "
+            f"  AND {schema['time_col']} > NOW() - make_interval(days => $1) "
+            f"GROUP BY 1 ORDER BY 1", days)
+        if not rows:
+            continue
+        # Idle days since the first trade count as zero, else rare traders look steady.
+        today = datetime.now(timezone.utc).date()
+        by_day = {r["day"]: float(r["pnl"]) for r in rows}
+        span = (today - rows[0]["day"]).days + 1
+        series = [by_day.get(rows[0]["day"] + timedelta(days=i), 0.0) for i in range(span)]
+        if len(series) < MIN_EVIDENCE_DAYS and not simulated:
+            continue
+        total = sum(series)
+        return AllocationInput(
+            module=module, enabled=enabled, sharpe=conservative_sharpe(series),
+            losing=total < 0 and len(series) >= MIN_EVIDENCE_DAYS,
+            evidence=(f"{'Paper' if simulated else 'Live'} P&L ${total:.2f} over "
+                      f"{len(series)} days, {len(rows)} active."))
+    return AllocationInput(module=module, enabled=enabled, sharpe=None,
+                           evidence="No closed trades in the window.")
 
 
-async def collect_inputs(
-    conn, lookback_hours: int = 168,
-) -> List[AllocationInput]:
+async def collect_inputs(conn, lookback_hours: int = 720) -> List[AllocationInput]:
+    days = max(MIN_WINDOW_DAYS, round(lookback_hours / 24))
     inputs: List[AllocationInput] = []
-    for module in _MODULES:
-        enabled = _env_flag(_ENABLED_ENV[module])
-        sharpe = await _read_module_sharpe(conn, module, lookback_hours)
-        inputs.append(AllocationInput(
-            module=module, enabled=enabled, sharpe=sharpe,
-        ))
+    for module, flag in _ENABLED_ENV.items():
+        enabled = _env_flag(flag)
+        try:
+            inputs.append(await _module_input(conn, module, enabled, days))
+        except Exception as e:
+            logger.warning("cannot read %s trades: %s", module, e)
+            inputs.append(AllocationInput(module=module, enabled=enabled, sharpe=None,
+                                          evidence="Trades could not be read."))
     return inputs
 
 
@@ -191,7 +205,7 @@ async def write_proposals(
     interpret as 'no longer the active proposal'. Approved rows are
     untouched.
 
-    Wave-15: if orchestrator_budgets is provided, annotates each
+    If orchestrator_budgets is provided, annotates each
     proposal's metrics with the orchestrator's current live budget for
     that module so the dashboard can surface both numbers side-by-side
     and the operator understands which authority is actively enforcing.
@@ -242,7 +256,7 @@ async def run_tick(
 ) -> dict:
     """One tick = one proposal cycle. Returns a summary dict.
 
-    Wave-15: also reads the orchestrator's current live budgets and
+    Also reads the orchestrator's current live budgets and
     annotates each allocator proposal with them so the dashboard can
     surface both numbers. The orchestrator budget is the ENFORCEMENT
     authority; this allocator is the advisory / longer-horizon authority.
@@ -261,7 +275,7 @@ async def run_tick(
             report = allocate(inputs, total_book_usd)
             summary["reserve_pct"] = report.reserve_pct
 
-            # Read orchestrator live budgets (wave-15) to annotate proposals.
+            # Read orchestrator live budgets to annotate proposals.
             # Fail-soft: empty dict if migration 046 not yet applied.
             orch_budgets = await _read_orchestrator_budgets(conn)
             summary["orchestrator_budgets_found"] = sum(
@@ -290,7 +304,7 @@ async def run_tick(
 async def run_loop(
     db_pool,
     tick_interval_seconds: int = 3600,
-    lookback_hours: int = 168,
+    lookback_hours: int = 720,
     total_book_usd: float = 1000.0,
 ) -> None:
     """Forever loop. Caller cancels the task to stop."""
@@ -299,9 +313,15 @@ async def run_loop(
         tick_interval_seconds, lookback_hours, total_book_usd,
     )
     while True:
-        try:
-            summary = await run_tick(db_pool, lookback_hours, total_book_usd)
-            logger.info("tick summary: %s", summary)
-        except Exception as e:
-            logger.error("loop iteration error: %s", e, exc_info=True)
+        if (LOG_DIR / ".killswitch").exists() or is_module_paused("portfolio_allocator"):
+            logger.info("kill switch or pause is set: tick skipped")
+            STATUS["state"] = "paused"
+        else:
+            try:
+                STATUS.update(await run_tick(db_pool, lookback_hours, total_book_usd),
+                              state="active",
+                              last_tick_at=datetime.now(timezone.utc).isoformat())
+            except Exception as e:
+                logger.error("tick failed: %s", e, exc_info=True)
+                STATUS["errors"] = [str(e)]
         await asyncio.sleep(tick_interval_seconds)

@@ -6,7 +6,11 @@ Range [pa, pb], pa < P < pb at entry. All APRs are fractions/year (0.2 = 20%).
 The honest model (every term is auditable):
   M(P,pa,pb)   = 2*sqrt(P) / (2*sqrt(P) - P/sqrt(pb) - sqrt(pa))
                  capital-efficiency (concentration) multiplier vs full range.
-  fee_apr_pos  = M * (volume_24h * fee_rate / tvl * 365) * fee_decay
+  fee_apr_pos  = (L_position / L_active) * volume_24h * fee_rate * 365 / size * fee_decay
+                 Fees go to IN-RANGE liquidity only. TVL says nothing about that:
+                 the other LPs are concentrated too, so M * fees/TVL overstates
+                 the share several-fold. Without L_active the position is assumed
+                 to be as concentrated as its peers: pool fees / TVL.
   il_apr_pos   = M * sigma^2 / 8
                  LVR (loss-versus-rebalancing) run-rate: an in-range CLMM
                  position is short gamma; its adverse-selection loss scales
@@ -78,6 +82,25 @@ def pool_fee_apr(volume_24h_usd: float, fee_rate: float, tvl_usd: float) -> floa
     return max(0.0, volume_24h_usd) * fee_rate / tvl_usd * 365.0
 
 
+def position_fee_apr(price: float, price_lower: float, price_upper: float,
+                     volume_24h_usd: float, fee_rate: float, tvl_usd: float,
+                     active_liquidity: Optional[float]) -> float:
+    """Fee APR per dollar put into the range at `price`."""
+    if not active_liquidity:
+        return pool_fee_apr(volume_24h_usd, fee_rate, tvl_usd)
+    per_dollar = liquidity_for_value(1.0, price, price_lower, price_upper)
+    return per_dollar / active_liquidity * max(0.0, volume_24h_usd) * fee_rate * 365.0
+
+
+def fee_usd_per_year(liquidity: float, size_usd: float, volume_24h_usd: float, fee_rate: float,
+                     tvl_usd: float, active_liquidity: Optional[float]) -> float:
+    """Fee run-rate of an existing in-range position. Its liquidity is fixed at
+    entry, so its share of the fees does not move with the price."""
+    if not active_liquidity:
+        return size_usd * pool_fee_apr(volume_24h_usd, fee_rate, tvl_usd)
+    return liquidity / active_liquidity * max(0.0, volume_24h_usd) * fee_rate * 365.0
+
+
 def lvr_apr(annual_vol: float) -> float:
     """Full-range LVR run-rate sigma^2/8 (Milionis et al.)."""
     return annual_vol * annual_vol / 8.0
@@ -103,10 +126,12 @@ def expected_net_apr(
     annual_vol: float,
     fee_decay_factor: float = 0.7,
     rebalance_cost_frac: float = 0.003,
+    active_liquidity: Optional[float] = None,
 ) -> Dict[str, float]:
     """Transparent net-of-IL expected APR breakdown for a proposed position."""
     m = concentration_factor(price, price_lower, price_upper)
-    fee_pos = m * pool_fee_apr(volume_24h_usd, fee_rate, tvl_usd) * fee_decay_factor
+    fee_pos = fee_decay_factor * position_fee_apr(
+        price, price_lower, price_upper, volume_24h_usd, fee_rate, tvl_usd, active_liquidity)
     il_pos = m * lvr_apr(annual_vol)
     rebal = rebalances_per_year(annual_vol, price, price_lower, price_upper) * rebalance_cost_frac
     return {
@@ -170,7 +195,7 @@ def _self_test() -> None:
     a = math.log(pb / p)
     assert abs(rebalances_per_year(0.8, p, pa, pb) - 0.64 / (a * a)) < 1e-9
 
-    # Net APR: decreasing in vol; fee and IL both scale with M (no free lunch).
+    # Net APR: decreasing in vol; IL scales with M.
     kw = dict(price=p, volume_24h_usd=5_000_000, fee_rate=0.0005,
               tvl_usd=10_000_000, fee_decay_factor=0.7, rebalance_cost_frac=0.003)
     lo_vol = expected_net_apr(price_lower=pa, price_upper=pb, annual_vol=0.4, **kw)
@@ -180,7 +205,12 @@ def _self_test() -> None:
     # Known numeric case: M=3.4142, pool fee apr = 9.125%, vol=0.8.
     res = expected_net_apr(price_lower=pa, price_upper=pb, annual_vol=0.8, **kw)
     assert abs(res['concentration_factor'] - 3.41421356) < 1e-6
-    assert abs(res['fee_apr'] - 3.41421356 * 0.09125 * 0.7) < 1e-6
+    assert abs(res['fee_apr'] - 0.09125 * 0.7) < 1e-9
+    # A pool whose whole TVL is full-range has L = tvl / (2 sqrt(P)); then the
+    # position earns exactly M times the pool rate.
+    full = expected_net_apr(price_lower=pa, price_upper=pb, annual_vol=0.8,
+                            active_liquidity=10_000_000 / (2 * math.sqrt(p)), **kw)
+    assert abs(full['fee_apr'] - 3.41421356 * 0.09125 * 0.7) < 1e-6
     assert abs(res['il_apr'] - 3.41421356 * 0.08) < 1e-6
 
     # Realized vol estimator: constant prices -> 0; too few samples -> None.

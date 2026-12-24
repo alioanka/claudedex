@@ -129,16 +129,15 @@ def compute_composite_signal(
 
 def _compute(df, market: str, config: dict, kronos_signal: Optional[float]) -> dict:
     """Inner computation. May raise — caller wraps in try/except."""
-    # Lazy import — pandas is not required at module load time.
-    import pandas as pd  # noqa: F401
-
     if df is None or len(df) < 20:
         return _neutral_defaults(kronos_signal)
 
     df = df.copy()
-    for col in ("open", "high", "low", "close", "volume"):
+    for col in ("open", "high", "low"):  # funds have a single daily price
         if col not in df.columns:
-            df[col] = 0.0
+            df[col] = df["close"]
+    if "volume" not in df.columns:
+        df["volume"] = 0.0
     df = df.dropna(subset=["close"])
     if len(df) < 20:
         return _neutral_defaults(kronos_signal)
@@ -196,14 +195,17 @@ def _compute(df, market: str, config: dict, kronos_signal: Optional[float]) -> d
         w_sum = 1.0
     wn = {k: v / w_sum for k, v in weights.items()}
 
-    composite = (
+    directional = (
         wn["signal_weight_trend"]      * trend_signed
         + wn["signal_weight_momentum"] * momentum_signed
         + wn["signal_weight_volume"]   * volume_signed
-        + wn["signal_weight_volatility"] * volatility_adj
-        + wn["signal_weight_regime"]   * regime_adj
     )
-    composite = max(-100.0, min(100.0, composite))
+    # Volatility and regime have no direction: they strengthen or weaken the
+    # signal but never turn it around.
+    strength = (abs(directional)
+                + wn["signal_weight_volatility"] * volatility_adj
+                + wn["signal_weight_regime"] * regime_adj)
+    composite = math.copysign(min(100.0, max(0.0, strength)), directional) if directional else 0.0
 
     confidence = _compute_confidence(
         composite, trend_dir, mom_dir, vol_layer_dir,
@@ -356,8 +358,6 @@ def _volatility_layer(close, high, low):
 
     Returns: (vol_score, volatility_regime, atr14_abs)
     """
-    import pandas as pd
-
     atr_abs = _atr(high, low, close, 14)
     last_close = close.iloc[-1]
     atr_pct = (atr_abs / max(last_close, 1e-10)) * 100.0
@@ -397,35 +397,35 @@ def _volume_layer(close, volume):
     Relative volume: last bar vs 20-day average.
     Volume delta: mean(last 3 bars) vs mean(prior 3 bars).
 
-    Majority of three sub-votes -> vol_layer_dir.
+    OBV gives the direction. Volume has none of its own: rising volume confirms
+    the OBV direction, falling volume cancels it.
     Relative volume magnitude -> volume_score [0-100].
 
     Returns: (vol_layer_dir, volume_score)
     """
+    avg_vol = volume.rolling(20).mean().iloc[-1]
+    if not avg_vol > 0:  # FX and funds report no volume
+        return 0, 0.0
     sign_series = close.diff().apply(lambda x: 1 if x > 0 else (-1 if x < 0 else 0))
     obv = (volume * sign_series).cumsum()
     obv_ema5  = obv.ewm(span=5,  adjust=False).mean()
     obv_ema20 = obv.ewm(span=20, adjust=False).mean()
-    obv_dir = 1 if obv_ema5.iloc[-1] > obv_ema20.iloc[-1] else -1
+    obv_dir = int(obv_ema5.iloc[-1] > obv_ema20.iloc[-1]) - int(obv_ema5.iloc[-1] < obv_ema20.iloc[-1])
 
-    avg_vol = volume.rolling(20).mean().iloc[-1]
-    rel_vol = volume.iloc[-1] / max(avg_vol, 1.0)
+    rel_vol = volume.iloc[-1] / avg_vol
     rel_vol_score = min(rel_vol / 2.0 * 100.0, 100.0)  # 2x avg = 100
 
     if len(volume) >= 6:
         recent = volume.iloc[-3:].mean()
         prior  = volume.iloc[-6:-3].mean()
-        delta_ratio = recent / max(prior, 1.0)
-        accel_dir = 1 if delta_ratio > 1.1 else (-1 if delta_ratio < 0.9 else 0)
+        delta_ratio = recent / prior if prior > 0 else 1.0
+        accel = 1 if delta_ratio > 1.1 else (-1 if delta_ratio < 0.9 else 0)
     else:
-        accel_dir = 0
+        accel = 0
 
-    rel_vol_dir = 1 if rel_vol > 1.2 else (-1 if rel_vol < 0.8 else 0)
-    votes = obv_dir + rel_vol_dir + accel_dir
-    vol_layer_dir = 1 if votes > 0 else (-1 if votes < 0 else 0)
-    volume_score = (abs(votes) / 3.0) * rel_vol_score
-
-    return vol_layer_dir, volume_score
+    rel = 1 if rel_vol > 1.2 else (-1 if rel_vol < 0.8 else 0)
+    conviction = max(0, 1 + rel + accel)
+    return (obv_dir if conviction else 0), conviction / 3.0 * rel_vol_score * abs(obv_dir)
 
 
 def _regime_layer(close, high, low, atr14: float) -> str:
@@ -595,10 +595,8 @@ def _rsi(series, period: int = 14) -> float:
     delta = series.diff()
     gain  = delta.where(delta > 0, 0.0).rolling(period).mean()
     loss  = (-delta.where(delta < 0, 0.0)).rolling(period).mean()
-    rs    = gain / (loss + 1e-10)
-    rsi_s = 100.0 - (100.0 / (1.0 + rs))
-    val   = rsi_s.iloc[-1]
-    return val if not math.isnan(val) else 50.0
+    val   = (100.0 * gain / (gain + loss)).iloc[-1]
+    return val if not math.isnan(val) else 50.0  # also when the price did not move
 
 
 def _mfi(high, low, close, volume, period: int = 14) -> float:
@@ -608,9 +606,8 @@ def _mfi(high, low, close, volume, period: int = 14) -> float:
     diff    = typical.diff()
     pos_mf  = raw_mf.where(diff > 0, 0.0).rolling(period).sum()
     neg_mf  = raw_mf.where(diff < 0, 0.0).rolling(period).sum()
-    mfi_s   = 100.0 - (100.0 / (1.0 + pos_mf / (neg_mf + 1e-10)))
-    val     = mfi_s.iloc[-1]
-    return val if not math.isnan(val) else 50.0
+    val     = (100.0 * pos_mf / (pos_mf + neg_mf)).iloc[-1]
+    return val if not math.isnan(val) else 50.0  # also when there is no volume
 
 
 def _atr(high, low, close, period: int = 14) -> float:

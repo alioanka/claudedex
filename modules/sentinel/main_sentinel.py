@@ -90,10 +90,9 @@ async def main() -> None:
 
     # Never trades — but honor the killswitch poll so the dashboard can stop it.
     from core.dry_run import start_killswitch_poller
-    try:
-        start_killswitch_poller()
-    except Exception:
-        pass
+    from core.heartbeat import start_heartbeat
+    start_killswitch_poller()
+    start_heartbeat()
 
     import asyncpg
     db_host = os.getenv('DB_HOST', 'postgres')
@@ -118,20 +117,11 @@ async def main() -> None:
     health_port = int(os.getenv('SENTINEL_HEALTH_PORT', '8094'))
     await _start_health_server(health_port)
 
-    from modules.sentinel.core.sentinel_engine import (
-        DEFAULT_CONFIG, load_sentinel_config, run_loop,
-    )
+    from modules.sentinel.core.sentinel_engine import load_sentinel_config, run_loop
     import modules.sentinel.core.sentinel_engine as _eng
 
     async def get_config():
-        cfg = await load_sentinel_config(pool)
-        # env fallbacks so the subprocess starts before the config_type exists
-        if 'tick_interval_seconds' not in cfg or cfg['tick_interval_seconds'] == \
-                DEFAULT_CONFIG['tick_interval_seconds']:
-            cfg['tick_interval_seconds'] = int(
-                os.getenv('SENTINEL_TICK_INTERVAL',
-                          str(DEFAULT_CONFIG['tick_interval_seconds'])))
-        return cfg
+        return await load_sentinel_config(pool)
 
     # Capture the latest tick summary for /status (wrap, fail-soft).
     _orig_run_tick = _eng.run_tick
@@ -151,4 +141,7 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:  # how main.py stops a module; main() has cleaned up
+        pass

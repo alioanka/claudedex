@@ -35,11 +35,22 @@ class ArmState:
     value: float
     pulls: int = 0
     reward_sum: float = 0.0
-    reward_sq_sum: float = 0.0   # kept for variance diagnostics
+    reward_sq_sum: float = 0.0
 
     @property
     def mean(self) -> Optional[float]:
         return None if self.pulls <= 0 else self.reward_sum / self.pulls
+
+    @property
+    def mean_error_sq(self) -> float:
+        """Squared standard error of the mean; infinite below two pulls."""
+        if self.pulls < 2:
+            return math.inf
+        var = (self.reward_sq_sum - self.reward_sum ** 2 / self.pulls) / (self.pulls - 1)
+        return max(0.0, var) / self.pulls
+
+
+MIN_T = 2.0   # exploit needs a gain of at least two standard errors
 
 
 @dataclass
@@ -159,9 +170,11 @@ def propose(state: BanditState, current_value: float, *,
 
     Rules, in order:
       1. UCB-select the best arm. If it IS the current arm -> no proposal.
-      2. If the best arm has >= min_pulls_exploit observations AND its
-         mean reward beats the current arm's mean by improvement_margin
-         (absolute, rewards live in [0,1]) -> kind='exploit'.
+         Nor while the current arm has < min_pulls_exploit observations:
+         there is no baseline to compare a change with.
+      2. If the best arm has as many AND its mean beats the current arm's by
+         improvement_margin (absolute, rewards live in [0,1]) and by MIN_T
+         standard errors -> 'exploit'.
       3. Else if the best arm is under-sampled -> kind='explore' (the
          honest label: this is UCB optimism, not evidence). Explore
          proposals are NEVER auto-applied by the engine.
@@ -175,36 +188,40 @@ def propose(state: BanditState, current_value: float, *,
     if best_i == cur_i:
         return None
 
+    need = max(2, min_pulls_exploit)
     cur = state.arms[cur_i]
+    if cur.pulls < need:
+        return None
     best = state.arms[best_i]
     proposed_value = clamp(best.value, lo, hi)
     if state.value_type == "int":
         proposed_value = float(round(clamp(proposed_value, lo, hi)))
-    if proposed_value == cur.value:
+    if proposed_value in (cur.value, current_value):
         return None
     score = ucb_score(best, state.total_pulls, c)
 
-    if best.pulls >= max(1, min_pulls_exploit) and best.mean is not None:
-        cur_mean = cur.mean if cur.mean is not None else 0.0
-        gain = best.mean - cur_mean
-        if gain >= improvement_margin:
-            return Proposal(
-                kind=KIND_EXPLOIT,
-                current_value=cur.value, proposed_value=proposed_value,
-                current_mean=cur.mean, proposed_mean=best.mean,
-                proposed_pulls=best.pulls, ucb_score=score,
-                reason=(
-                    f"EXPLOIT: value {proposed_value:g} averaged reward "
-                    f"{best.mean:.3f} over {best.pulls} windows vs "
-                    f"{cur_mean:.3f} at current {cur.value:g} "
-                    f"(gain {gain:.3f} >= margin {improvement_margin:.3f})."
-                ),
-            )
-        return None  # evidence exists but the edge is inside the margin
+    if best.pulls >= need:
+        gain = best.mean - cur.mean
+        error = math.sqrt(best.mean_error_sq + cur.mean_error_sq)
+        if gain < improvement_margin or gain < MIN_T * error:
+            return None
+        return Proposal(
+            kind=KIND_EXPLOIT,
+            current_value=current_value, proposed_value=proposed_value,
+            current_mean=cur.mean, proposed_mean=best.mean,
+            proposed_pulls=best.pulls, ucb_score=score,
+            reason=(
+                f"EXPLOIT: value {proposed_value:g} averaged reward {best.mean:.3f} "
+                f"over {best.pulls} windows vs {cur.mean:.3f} over {cur.pulls} near "
+                f"the current {current_value:g} (gain {gain:.3f}, margin "
+                f"{improvement_margin:.3f}, standard error {error:.3f}). Windows "
+                f"differ in market conditions too."
+            ),
+        )
 
     return Proposal(
         kind=KIND_EXPLORE,
-        current_value=cur.value, proposed_value=proposed_value,
+        current_value=current_value, proposed_value=proposed_value,
         current_mean=cur.mean, proposed_mean=best.mean,
         proposed_pulls=best.pulls, ucb_score=score,
         reason=(
@@ -280,13 +297,18 @@ def _selftest() -> None:
     # 2. Clamp is inviolable.
     assert clamp(99.0, 0.0, 1.0) == 1.0 and clamp(-1.0, 0.0, 1.0) == 0.0
 
-    # 3. Fresh state proposes EXPLORE (unpulled arm, never exploit).
+    # 3. No baseline -> nothing; then EXPLORE an unpulled arm, never exploit.
     st = new_state("t/x", 0.0, 1.0, 5)
+    assert propose(st, 0.5, c=0.5, min_pulls_exploit=3,
+                   improvement_margin=0.05, lo=0.0, hi=1.0) is None
+    for _ in range(3):
+        update(st, 0.5, 0.5)
     p = propose(st, 0.5, c=0.5, min_pulls_exploit=3,
                 improvement_margin=0.05, lo=0.0, hi=1.0)
     assert p is not None and p.kind == KIND_EXPLORE, p
 
     # 4. Reward updates land on the nearest arm and clamp to [0,1].
+    st = new_state("t/x", 0.0, 1.0, 5)
     i = update(st, 0.49, 0.6)
     assert st.arms[i].value == 0.5 and st.arms[i].pulls == 1
     update(st, 0.5, 5.0)   # clamped to 1.0
@@ -348,6 +370,15 @@ def _selftest() -> None:
                 improvement_margin=0.05, lo=10, hi=60)
     assert p is not None and p.proposed_value == 60.0 and \
         p.proposed_value == round(p.proposed_value), p
+
+    # 12. A gain inside the noise is not evidence.
+    noisy = new_state("t/n", 0.0, 1.0, 3)
+    for cur_r, alt_r in ((0.2, 0.9), (0.8, 0.1), (0.5, 0.8)):
+        update(noisy, 0.5, cur_r)
+        update(noisy, 1.0, alt_r)
+        update(noisy, 0.0, 0.1)
+    assert propose(noisy, 0.5, c=0.0, min_pulls_exploit=3,
+                   improvement_margin=0.05, lo=0.0, hi=1.0) is None
 
     print("bandit self-test OK")
 

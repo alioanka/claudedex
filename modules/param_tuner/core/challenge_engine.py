@@ -25,6 +25,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
+from modules.orchestrator_ai.core.orchestrator_engine import EXCLUDED_ROW_FILTER
 from modules.param_tuner.core import challenge
 
 logger = logging.getLogger("param_tuner")
@@ -50,7 +51,7 @@ async def failed_recently(conn, ctype: str, key: str, variant_value: str,
     n = await conn.fetchval(
         "SELECT COUNT(*) FROM param_variant_challenges "
         "WHERE config_type=$1 AND key=$2 AND variant_value=$3 "
-        " AND verdict=$4 AND resolved_at > NOW() - make_interval(hours => $5)",
+        " AND verdict=$4 AND resolved_at > NOW() - make_interval(secs => $5 * 3600.0)",
         ctype, key, variant_value, challenge.VERDICT_FAILED,
         float(cooldown_hours),
     )
@@ -88,7 +89,7 @@ async def _fetch_slice(conn, scorer: challenge.GateScorer,
         f"       {scorer.pnl_pct_col} AS pnl_pct, "
         f"       {scorer.exit_col}    AS exited_at "
         f"FROM {scorer.table} "
-        f"WHERE {status_filter}{scorer.feature_col} IS NOT NULL "
+        f"WHERE {EXCLUDED_ROW_FILTER}{status_filter}{scorer.feature_col} IS NOT NULL "
         f"  AND {scorer.pnl_pct_col} IS NOT NULL "
         f"  AND {scorer.exit_col} IS NOT NULL "
         f"  AND {scorer.entry_col} > $1 AND {scorer.exit_col} > $2 "
@@ -140,7 +141,7 @@ async def process_challenges(conn, cfg: dict) -> dict:
     rows = await conn.fetch(
         "SELECT id, proposal_id, config_type, key, module, baseline_value, "
         "       variant_value, n_samples, baseline_reward_sum, "
-        "       variant_reward_sum, last_scored_at, started_at, window_hours "
+        "       variant_reward_sum, diff_sq_sum, last_scored_at, started_at, window_hours "
         "FROM param_variant_challenges WHERE resolved_at IS NULL "
         "ORDER BY id",
     )
@@ -150,6 +151,7 @@ async def process_challenges(conn, cfg: dict) -> dict:
             out["open"] += 1
             n0 = int(row["n_samples"])
             b0, v0 = float(row["baseline_reward_sum"]), float(row["variant_reward_sum"])
+            d0 = float(row["diff_sq_sum"])
 
             # Proposal dismissed/superseded by the operator mid-challenge?
             status = await conn.fetchval(
@@ -175,7 +177,7 @@ async def process_challenges(conn, cfg: dict) -> dict:
             cursor = row["last_scored_at"] or started
             trades = await _fetch_slice(conn, scorer, started, cursor)
             if trades:
-                dn, db, dv = challenge.accumulate(
+                dn, db, dv, dd = challenge.accumulate(
                     [(t["feature"], t["pnl_pct"]) for t in trades],
                     float(row["baseline_value"]), float(row["variant_value"]),
                     cap_pct, scorer.direction)
@@ -185,12 +187,12 @@ async def process_challenges(conn, cfg: dict) -> dict:
                     " n_samples = n_samples + $2, "
                     " baseline_reward_sum = baseline_reward_sum + $3, "
                     " variant_reward_sum = variant_reward_sum + $4, "
-                    " last_scored_at = $5 WHERE id=$1",
+                    " last_scored_at = $5, diff_sq_sum = diff_sq_sum + $6 WHERE id=$1",
                     row["id"], dn, db, dv,
                     new_cursor.replace(tzinfo=timezone.utc)
-                    if new_cursor.tzinfo is None else new_cursor,
+                    if new_cursor.tzinfo is None else new_cursor, dd,
                 )
-                n0, b0, v0 = n0 + dn, b0 + db, v0 + dv
+                n0, b0, v0, d0 = n0 + dn, b0 + db, v0 + dv, d0 + dd
                 out["scored_trades"] += dn
 
             started_aware = started if started.tzinfo is not None \
@@ -198,7 +200,7 @@ async def process_challenges(conn, cfg: dict) -> dict:
             elapsed = now >= started_aware + timedelta(
                 hours=float(row["window_hours"]))
             verdict = challenge.resolve(
-                n0, b0, v0, min_samples=min_samples,
+                n0, b0, v0, d0, min_samples=min_samples,
                 min_edge_pct=min_edge_pct, window_elapsed=elapsed)
             if verdict is not None:
                 await _resolve(conn, row, verdict[0], verdict[1], n0, b0, v0)
@@ -238,7 +240,7 @@ class _FakeConn:
                 "key": a[2], "module": a[3], "baseline_value": a[4],
                 "variant_value": a[5], "window_hours": float(a[6]),
                 "n_samples": 0, "baseline_reward_sum": 0.0,
-                "variant_reward_sum": 0.0, "last_scored_at": None,
+                "variant_reward_sum": 0.0, "diff_sq_sum": 0.0, "last_scored_at": None,
                 "started_at": datetime.now(timezone.utc).replace(tzinfo=None),
                 "resolved_at": None, "verdict": None})
             return self._cid
@@ -279,6 +281,7 @@ class _FakeConn:
             c["baseline_reward_sum"] += a[2]
             c["variant_reward_sum"] += a[3]
             c["last_scored_at"] = a[4]
+            c["diff_sq_sum"] += a[5]
             return
         if "UPDATE param_proposals SET status" in s:
             p = next((p for p in self.proposals if p["id"] == a[0]), None)
@@ -379,8 +382,8 @@ def _selftest() -> None:
             proposed_pulls, ucb_score, kind = 5, 1.2, "exploit"
             reason = "test"
         conn5 = _FakeConn()
-        exempt_entry = {"config_type": "futures_risk", "key": "atr_tp_rr_ratio",
-                        "module": "futures", "min": 0.8, "max": 2.0,
+        exempt_entry = {"config_type": "trading", "key": "min_vol_liq_ratio",
+                        "module": "dex", "min": 0.8, "max": 2.0,
                         "value_type": "float"}
         summary = {"proposed": 0, "applied": 0}
         # auto_apply defaults false -> exempt knob queues pending, no apply.

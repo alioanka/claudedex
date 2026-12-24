@@ -47,11 +47,6 @@ logger.addHandler(err_h)
 console = logging.StreamHandler()
 console.setFormatter(_fmt)
 logger.addHandler(console)
-for _sub in ("IntentSolverModule.Clients",):
-    _sl = logging.getLogger(_sub)
-    _sl.setLevel(logging.INFO)
-    for _h in (main_h, err_h, console):
-        _sl.addHandler(_h)
 
 from modules.intent_solver.clients import (  # noqa: E402
     CowClient, UniswapXClient, DexScreenerPriceClient,
@@ -190,7 +185,9 @@ class IntentSolverEngine:
         if native_addr:
             native_usd = await self.prices.price_usd(native_addr)
         if not native_usd:
-            native_usd = float(self.config.get('native_usd_fallback', 3000))
+            # The configured fallback is an ETH price; xdai's native coin is a dollar.
+            native_usd = (1.0 if chain == 'xdai'
+                          else float(self.config.get('native_usd_fallback', 3000)))
         gas_cost_usd = (float(self.config.get('settlement_gas_units', 350000))
                         * float(self.config.get('gas_price_gwei', 5))
                         * 1e-9 * native_usd)
@@ -358,6 +355,8 @@ async def main():
     try:
         from core.dry_run import start_killswitch_poller
         start_killswitch_poller()
+        from core.heartbeat import start_heartbeat
+        start_heartbeat()
     except Exception as e:
         logger.warning(f"   Could not start killswitch poller: {e}")
 
@@ -400,4 +399,7 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:  # how main.py stops a module; main() has cleaned up
+        pass

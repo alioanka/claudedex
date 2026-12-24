@@ -24,13 +24,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, Optional
 
 from modules.meta_controller.core.health_scorer import (
     DECISION_ACTIVATE,
-    DECISION_KEEP,
     DECISION_PAUSE,
     MetaThresholds,
     ModulePerf,
@@ -38,14 +37,7 @@ from modules.meta_controller.core.health_scorer import (
     decide,
 )
 
-# Single-source the per-module trade-table schema from orchestrator_ai so the
-# two meta layers never drift on column names. EXCLUDED_ROW_FILTER drops
-# metadata.excluded=true rows (poisoned/phantom history back-tagged by migs
-# 140A/150A) so meta decisions never score fabricated PnL (Wave-F7).
-from modules.orchestrator_ai.core.orchestrator_engine import (
-    EXCLUDED_ROW_FILTER,
-    _MODULE_QUERIES,
-)
+from modules.orchestrator_ai.core.orchestrator_engine import _MODULE_QUERIES, trade_filter
 
 logger = logging.getLogger("meta_controller")
 
@@ -53,6 +45,7 @@ logger = logging.getLogger("meta_controller")
 # reads logs/.pause_<module>). Autopilot only ever writes/clears these.
 _PAUSE_DIR = Path("logs")
 _KILLSWITCH = _PAUSE_DIR / ".killswitch"
+_PAUSE_MARKER = "meta_controller autopilot PAUSE"
 
 # Modules the meta layer reasons about. Keys MUST match _MODULE_QUERIES (the
 # pause-flag short key) so actuation hits the file the engine actually polls.
@@ -62,38 +55,24 @@ META_MODULES = list(_MODULE_QUERIES.keys())  # sniper arbitrage copy_trading fut
 # ───────────────────────────── data collection ─────────────────────────────
 
 async def _collect_track(conn, schema: dict, lookback_hours: int,
-                         simulated: Optional[bool]) -> TrackStats:
-    """Aggregate one track. simulated=True -> dry, False -> live, None -> all
-    (used when the table has no is_simulated column; everything counts as dry).
-    Two reads: aggregates + a capped per-trade pnl series for Sharpe/drawdown."""
-    closed_filter = "status='closed' AND " if schema.get("has_status") else ""
-    pnl = schema["pnl_col"]
-    tcol = schema["time_col"]
-    table = schema["table"]
-    window = f"{tcol} > NOW() - INTERVAL '{int(lookback_hours)} hours'"
-    sim_filter = ""
-    if simulated is True:
-        sim_filter = "is_simulated AND "
-    elif simulated is False:
-        sim_filter = "NOT is_simulated AND "
-    where = f"WHERE {EXCLUDED_ROW_FILTER}{sim_filter}{closed_filter}{window}"
+                         simulated: bool) -> TrackStats:
+    """Aggregates of one track plus its latest 500 P&L values."""
+    pnl, table, when = schema["pnl_col"], schema["table"], schema["time_col"]
+    where = (f"WHERE {trade_filter(schema, simulated)} "
+             f"AND {when} > NOW() - make_interval(hours => $1)")
     row = await conn.fetchrow(
-        f"SELECT COUNT(*) AS closed, "
-        f"COUNT(*) FILTER (WHERE {pnl} > 0) AS wins, "
-        f"COALESCE(SUM({pnl}), 0) AS pnl "
-        f"FROM {table} {where}"
-    )
-    if row is None or int(row["closed"] or 0) == 0:
+        f"SELECT COUNT(*) AS closed, COUNT(*) FILTER (WHERE {pnl} > 0) AS wins, "
+        f"COALESCE(SUM({pnl}), 0) AS pnl FROM {table} {where}", int(lookback_hours))
+    if not row["closed"]:
         return TrackStats()
     pnl_rows = await conn.fetch(
-        f"SELECT {pnl} AS pnl FROM {table} {where} "
-        f"ORDER BY {tcol} DESC LIMIT 500"
-    )
+        f"SELECT {pnl} AS pnl FROM {table} {where} ORDER BY {when} DESC LIMIT 500",
+        int(lookback_hours))
     return TrackStats(
-        closed_trades=int(row["closed"] or 0),
-        winning_trades=int(row["wins"] or 0),
-        total_pnl_usd=float(row["pnl"] or 0),
-        trade_pnls=[float(r["pnl"] or 0) for r in pnl_rows],
+        closed_trades=int(row["closed"]),
+        winning_trades=int(row["wins"]),
+        total_pnl_usd=float(row["pnl"]),
+        trade_pnls=[float(r["pnl"]) for r in pnl_rows],
     )
 
 
@@ -103,13 +82,8 @@ async def collect_module_perf(conn, module: str, lookback_hours: int) -> Optiona
     if schema is None:
         return None
     try:
-        if schema["has_is_simulated"]:
-            dry = await _collect_track(conn, schema, lookback_hours, True)
-            live = await _collect_track(conn, schema, lookback_hours, False)
-        else:
-            # No is_simulated column: treat the whole window as the dry track.
-            dry = await _collect_track(conn, schema, lookback_hours, None)
-            live = TrackStats()
+        dry = await _collect_track(conn, schema, lookback_hours, True)
+        live = await _collect_track(conn, schema, lookback_hours, False)
         return ModulePerf(module=module, dry=dry, live=live)
     except Exception as exc:
         logger.warning("collect_module_perf(%s) fail-soft: %s", module, exc)
@@ -133,14 +107,8 @@ async def _persist_decision(conn, d, actuated: bool) -> None:
 
 
 async def _last_actuation_at(conn, module: str) -> Optional[datetime]:
-    try:
-        return await conn.fetchval(
-            "SELECT MAX(created_at) FROM meta_decisions "
-            "WHERE module=$1 AND actuated=TRUE",
-            module,
-        )
-    except Exception:
-        return None
+    return await conn.fetchval(
+        "SELECT MAX(created_at) FROM meta_decisions WHERE module=$1 AND actuated=TRUE", module)
 
 
 # ───────────────────────────── actuation ───────────────────────────────────
@@ -153,16 +121,25 @@ def _is_paused(module: str) -> bool:
     return _pause_path(module).exists()
 
 
+def _wrote_pause(module: str) -> bool:
+    try:
+        return _pause_path(module).read_text().startswith(_PAUSE_MARKER)
+    except OSError:
+        return False
+
+
 def _actuate(module: str, decision: str) -> bool:
     """Write/clear the pause flag. Returns True if a change was made.
     NEVER touches the killswitch. Fail-soft."""
     try:
         p = _pause_path(module)
         if decision == DECISION_PAUSE and not p.exists():
-            p.write_text(f"meta_controller autopilot PAUSE {datetime.utcnow().isoformat()}Z\n")
+            p.write_text(f"{_PAUSE_MARKER} {datetime.now(timezone.utc).isoformat()}\n")
             logger.warning("AUTOPILOT: paused %s (wrote %s)", module, p)
             return True
-        if decision == DECISION_ACTIVATE and p.exists():
+        # Only our own pause: the operator, sentinel and the circuit breaker
+        # write the same file.
+        if decision == DECISION_ACTIVATE and _wrote_pause(module):
             p.unlink()
             logger.warning("AUTOPILOT: activated %s (removed %s)", module, p)
             return True
@@ -174,66 +151,50 @@ def _actuate(module: str, decision: str) -> bool:
 # ───────────────────────────── self-improvement ────────────────────────────
 
 async def _record_calibration(conn, lookback_hours: int, th: MetaThresholds) -> None:
-    """Score how well PAST decisions matched the forward realized PnL.
+    """Compare past decisions with the P&L of the window that followed them.
 
-    For each module's most recent decision that is at least one lookback window
-    old, compare its verdict to the realized PnL of the window that FOLLOWED it:
-      - PAUSE was 'correct' if the following window's live (else dry) PnL <= 0
-      - ACTIVATE/KEEP was 'correct' if it was >= 0
-    Records a simple hit-rate + per-module detail to meta_calibration. Pure
-    bookkeeping — it actuates nothing; the operator reads it to judge the
-    controller and tune thresholds. Fail-soft.
+    PAUSE was right if that window did not make money, KEEP/ACTIVATE if it did
+    not lose. Runs once per window: overlapping windows would count the same
+    trades many times. Decisions made without enough data are not scored.
     """
     try:
-        cutoff = datetime.utcnow() - timedelta(hours=lookback_hours)
+        if await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM meta_calibration "
+                "WHERE created_at > NOW() - make_interval(hours => $1))", int(lookback_hours)):
+            return
         rows = await conn.fetch(
-            "SELECT DISTINCT ON (module) module, decision, created_at "
-            "FROM meta_decisions WHERE created_at < $1 "
-            "ORDER BY module, created_at DESC",
-            cutoff,
-        )
-        hits = 0
-        scored = 0
+            "SELECT DISTINCT ON (module) module, decision FROM meta_decisions "
+            "WHERE created_at BETWEEN NOW() - make_interval(hours => $1 * 2) "
+            "                     AND NOW() - make_interval(hours => $1) "
+            "  AND confidence >= $2 ORDER BY module, created_at DESC",
+            int(lookback_hours), float(th.min_confidence))
         detail: Dict[str, dict] = {}
         for r in rows:
-            module = r["module"]
-            schema = _MODULE_QUERIES.get(module)
-            if schema is None:
-                continue
-            perf = await collect_module_perf(conn, module, lookback_hours)
+            perf = await collect_module_perf(conn, r["module"], lookback_hours)
             if perf is None:
                 continue
-            fwd = perf.live.total_pnl_usd if perf.live.closed_trades > 0 else perf.dry.total_pnl_usd
-            n = perf.live.closed_trades + perf.dry.closed_trades
-            if n == 0:
+            track = perf.live if perf.live.closed_trades else perf.dry
+            if track.closed_trades < th.min_trades:
                 continue
-            decision = r["decision"]
-            if decision == DECISION_PAUSE:
-                correct = fwd <= 0
-            else:  # keep / activate
-                correct = fwd >= 0
-            scored += 1
-            hits += 1 if correct else 0
-            detail[module] = {
-                "prior_decision": decision,
-                "forward_pnl_usd": round(fwd, 4),
-                "forward_trades": n,
-                "correct": correct,
+            pnl = track.total_pnl_usd
+            detail[r["module"]] = {
+                "prior_decision": r["decision"],
+                "forward_pnl_usd": round(pnl, 4),
+                "forward_trades": track.closed_trades,
+                "correct": pnl <= 0 if r["decision"] == DECISION_PAUSE else pnl >= 0,
             }
-        if scored == 0:
+        if not detail:
             return
-        hit_rate = hits / scored
+        hits = sum(d["correct"] for d in detail.values())
         await conn.execute(
             "INSERT INTO meta_calibration "
             "(window_hours, decisions_scored, hit_rate, detail, created_at) "
             "VALUES ($1,$2,$3,$4, NOW())",
-            int(lookback_hours), scored, float(hit_rate),
-            json.dumps(detail, default=str),
-        )
-        logger.info("calibration: %d/%d prior decisions matched forward PnL (%.0f%%)",
-                    hits, scored, hit_rate * 100)
+            int(lookback_hours), len(detail), hits / len(detail), json.dumps(detail))
+        logger.info("calibration: %d of %d past decisions matched the next window",
+                    hits, len(detail))
     except Exception as exc:
-        logger.debug("_record_calibration fail-soft: %s", exc)
+        logger.error("calibration failed: %s", exc)
 
 
 # ───────────────────────────── config ──────────────────────────────────────
@@ -311,8 +272,7 @@ async def run_tick(pool, cfg: dict) -> dict:
                     and d.decision in (DECISION_PAUSE, DECISION_ACTIVATE)):
                 last = await _last_actuation_at(conn, module)
                 dwell_ok = (last is None or
-                            (datetime.utcnow() - last.replace(tzinfo=None)
-                             >= timedelta(minutes=dwell_minutes)))
+                            datetime.now(timezone.utc) - last >= timedelta(minutes=dwell_minutes))
                 if dwell_ok:
                     actuated = _actuate(module, d.decision)
                     if actuated:
@@ -326,17 +286,17 @@ async def run_tick(pool, cfg: dict) -> dict:
 
 async def run_loop(pool, *, get_config=None) -> None:
     """Forever: load config, run a tick, sleep tick_interval_seconds."""
+    cfg: dict = {}
     while True:
-        cfg = await get_config() if get_config else {}
-        if _KILLSWITCH.exists():
-            logger.info("killswitch present — meta tick skipped")
-        elif _pause_path("meta_controller").exists():
-            logger.info("meta_controller paused — tick skipped")
-        else:
-            try:
+        try:
+            if get_config:
+                cfg = await get_config()
+            if _KILLSWITCH.exists() or _pause_path("meta_controller").exists():
+                logger.info("kill switch or pause is set: tick skipped")
+            else:
                 s = await run_tick(pool, cfg)
-                logger.info("meta tick: scored=%d actuated=%d autopilot=%s",
+                logger.info("tick: scored=%d actuated=%d autopilot=%s",
                             s["scored"], s["actuated"], s["autopilot"])
-            except Exception as exc:
-                logger.error("meta tick failed (fail-soft): %s", exc)
-        await asyncio.sleep(int((cfg or {}).get("tick_interval_seconds", 900)))
+        except Exception as exc:
+            logger.error("tick failed: %s", exc)
+        await asyncio.sleep(int(cfg.get("tick_interval_seconds", 900)))

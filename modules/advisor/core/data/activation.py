@@ -93,16 +93,6 @@ def prefer_fonoloji_midas(config: dict) -> bool:
     return fonoloji_active(config)
 
 
-def prefer_fonoloji_prices(config: dict) -> bool:
-    """Should the KAP price lookups / forward-return accumulator try the
-    Fonoloji /stocks endpoints FIRST? These are the same /stocks/*/price
-    endpoints covered by the HTTP-451 circuit breaker, so the preference is
-    suspended while the breaker is tripped (Wave-F5 fix 5)."""
-    if bist_price_451_active():
-        return False
-    return fonoloji_active(config)
-
-
 def effective_universe_mode(config: dict) -> str:
     """
     Resolve advisor_bist_universe to the EFFECTIVE mode the scan will use:
@@ -159,20 +149,12 @@ def resolve_sources(config: dict) -> Dict[str, str]:
     elif _importable("tefasfon") and midas_source in ("tefasfon", ""):
         midas = "tefasfon"
     else:
-        midas = "tefas_scrape(fragile)"
-
-    if prefer_fonoloji_prices(config):
-        kap = "fonoloji"
-    elif _importable("borsapy"):
-        kap = "borsapy"
-    else:
-        kap = "yfinance(degraded)"
+        midas = "not_configured"
 
     return {
         "bist": bist,
         "midas": midas,
         "universe": effective_universe_mode(config),
-        "kap_prices": kap,
     }
 
 
@@ -186,7 +168,8 @@ class _YFinanceNoiseFilter(logging.Filter):
     that is not an error condition for the advisor."""
 
     _NOISE = ("possibly delisted", "no price data found",
-              "no timezone found", "symbol may be delisted")
+              "no timezone found", "symbol may be delisted",
+              "failed to get ticker", "failed download")
 
     def filter(self, record: logging.LogRecord) -> bool:
         try:
@@ -259,7 +242,6 @@ def _self_test() -> int:
     _fc.clear_cache()
     _fc._trip_451("/stocks/THYAO/chart")
     check(not prefer_fonoloji_bist(KEY), "451 breaker suspends bist preference")
-    check(not prefer_fonoloji_prices(KEY), "451 breaker suspends KAP prices")
     check(prefer_fonoloji_midas(KEY), "451 breaker must NOT touch Midas NAV")
     check(effective_universe_mode(KEY) == "fonoloji",
           "451 breaker must NOT touch the universe mode")
@@ -268,7 +250,7 @@ def _self_test() -> int:
 
     # resolve_sources returns the four diagnostic keys.
     src = resolve_sources(KEY)
-    check(set(src) == {"bist", "midas", "universe", "kap_prices"},
+    check(set(src) == {"bist", "midas", "universe"},
           f"resolve_sources keys {src}")
     check(src["bist"] == "fonoloji" and src["midas"] == "fonoloji",
           f"resolve_sources prefers fonoloji with key: {src}")

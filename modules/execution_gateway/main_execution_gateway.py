@@ -11,13 +11,20 @@ Health server: port EXECUTION_GATEWAY_HEALTH_PORT (default 8099).
 import asyncio
 import logging
 import os
+import signal
 import sys
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
+import asyncpg
+from aiohttp import web
 from dotenv import load_dotenv
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
+
+from core.db_maintenance import db_connect_kwargs  # noqa: E402
+from core.dry_run import start_killswitch_poller  # noqa: E402
+from core.heartbeat import start_heartbeat  # noqa: E402
 
 load_dotenv()
 
@@ -38,13 +45,7 @@ for h in (
 _LAST_SUMMARY: dict = {"config_keys": 0, "sends_last_hour": {}, "db": False}
 
 
-async def _start_health_server(port: int) -> None:
-    try:
-        from aiohttp import web
-    except Exception as exc:
-        logger.warning("health server unavailable (aiohttp import failed): %s", exc)
-        return
-
+async def _start_health_server(port: int):
     async def health(_req):
         return web.json_response({"status": "ok", "module": "execution_gateway"})
 
@@ -56,11 +57,11 @@ async def _start_health_server(port: int) -> None:
     runner = web.AppRunner(app)
     await runner.setup()
     try:
-        site = web.TCPSite(runner, '0.0.0.0', port)
-        await site.start()
+        await web.TCPSite(runner, '127.0.0.1', port).start()
         logger.info("   Health server on :%d", port)
     except Exception as exc:
         logger.warning("health server bind failed on :%d (fail-soft): %s", port, exc)
+    return runner
 
 
 async def _refresh_summary(pool) -> None:
@@ -85,55 +86,35 @@ async def _refresh_summary(pool) -> None:
 async def main() -> None:
     logger.info("Execution Gateway diagnostics starting (library lives in "
                 "modules/execution_gateway/gateway.py; this process never sends)")
+    start_killswitch_poller()
+    start_heartbeat()
 
-    from core.dry_run import start_killswitch_poller
-    try:
-        start_killswitch_poller()
-    except Exception:
-        pass
+    stop = asyncio.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        asyncio.get_running_loop().add_signal_handler(sig, stop.set)
 
+    runner = await _start_health_server(int(os.getenv('EXECUTION_GATEWAY_HEALTH_PORT', '8099')))
+    tick = int(os.getenv('EXECUTION_GATEWAY_TICK_SECONDS', '60'))
     pool = None
     try:
-        import asyncpg  # optional — diagnostics degrade to liveness-only
-        db_user = (Path('/run/secrets/db_user').read_text().strip()
-                   if Path('/run/secrets/db_user').exists()
-                   else os.getenv('DB_USER', 'tradingbot'))
-        db_pass = (Path('/run/secrets/db_password').read_text().strip()
-                   if Path('/run/secrets/db_password').exists()
-                   else os.getenv('DB_PASSWORD', ''))
-        pool = await asyncpg.create_pool(
-            host=os.getenv('DB_HOST', 'postgres'),
-            port=int(os.getenv('DB_PORT', '5432')),
-            database=os.getenv('DB_NAME', 'tradingbot'),
-            user=db_user, password=db_pass, min_size=1, max_size=2,
-        )
-        logger.info("   DB pool connected")
-        # Initialize the shared PoolEngine with this DB pool so the public-RPC
-        # fallback resolves from the DB rpc_api_pool table (dashboard
-        # /settings/rpc-api), not .env. In caller processes the gateway reuses
-        # the caller's already-initialized singleton; this covers direct use.
-        try:
-            from config.pool_engine import PoolEngine
-            rpc = await PoolEngine.get_instance()
-            if not rpc.initialized:
-                await rpc.initialize(pool)
-            logger.info("   PoolEngine connected (DB-sourced RPC)")
-        except Exception as pe:
-            logger.warning("PoolEngine init failed (fail-soft to .env RPC): %s", pe)
-    except Exception as exc:
-        logger.warning("asyncpg unavailable — liveness-only mode: %s", exc)
-
-    health_port = int(os.getenv('EXECUTION_GATEWAY_HEALTH_PORT', '8099'))
-    await _start_health_server(health_port)
-
-    tick = int(os.getenv('EXECUTION_GATEWAY_TICK_SECONDS', '60'))
-    try:
-        while True:
+        while not stop.is_set():
+            if pool is None:
+                try:
+                    pool = await asyncpg.create_pool(**db_connect_kwargs(), min_size=1, max_size=2, timeout=10)
+                    logger.info("   DB pool connected")
+                except Exception as exc:
+                    logger.warning("database unavailable, retrying: %s", type(exc).__name__)
             await _refresh_summary(pool)
-            await asyncio.sleep(tick)
+            try:
+                await asyncio.wait_for(stop.wait(), tick)
+            except asyncio.TimeoutError:
+                pass
     finally:
         if pool is not None:
             await pool.close()
+        if runner is not None:
+            await runner.cleanup()
+        logger.info("Execution Gateway diagnostics stopped")
 
 
 if __name__ == "__main__":

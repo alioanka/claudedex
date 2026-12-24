@@ -66,7 +66,7 @@ explicitly-reviewed change.
 | `poll_interval_s` | 300 | Cycle cadence |
 | `symbols` | BTC,ETH,SOL,XRP,DOGE,BNB (USDT) | Symbol universe |
 | `venues` | bybit,binance | Venue allowlist |
-| `funding_interval_hours` | 8 | Funding interval assumption |
+| `funding_interval_hours` | 8 | Reference interval. `horizon_intervals` and `max_breakeven_intervals` are in these units and are rescaled to each symbol's real interval (Bybit `fundingIntervalHour`, Binance `/fapi/v1/fundingInfo`) |
 | `min_net_carry_bps` | 10 | Net-carry-at-horizon suggestion floor |
 | `horizon_intervals` | 6 | Holding horizon for the net gate (2 days) |
 | `max_breakeven_intervals` | 3 | Max intervals to cover round-trip costs |
@@ -106,14 +106,10 @@ explicitly-reviewed change.
 
 ## Logs
 `logs/basis_desk/` — `basis_desk.log` (all), `basis_desk_errors.log` (ERROR+).
-Wave-F5 observability fix: 20 days of `basis_carry_suggestions` 0-rows were
-unverifiable because venue-fetch exceptions swallowed by
-`asyncio.gather(return_exceptions=True)` were never logged and non-actionable
-plans logged only at DEBUG. Every cycle now emits one INFO summary —
+Every cycle logs one summary:
 `basis tick: venues={bybit: ok:6, binance: error:TimeoutError} quotes=N
-actionable=N rejects={no_funding_edge: 8, ...} best=...` — and swallowed
-venue exceptions log at WARNING rate-limited to 1/venue/hour. Re-verdict
-rule: `venues=..ok..` with 0 actionable = working-by-design (funding does
+actionable=N rejects={no_funding_edge: 8, ...} best=...` —
+and a failed venue logs a WARNING once per hour. Reading it: `venues=..ok..` with 0 actionable = working-by-design (funding does
 not clear the ~44bps cost model); persistent `error:` = broken fetch.
 
 ## DB tables (migration 131)

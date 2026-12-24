@@ -86,6 +86,7 @@ _TTL_CEILINGS: Dict[str, float] = {
 # (api_key, base_url, method, path, frozenset(params/body)).
 _CACHE: Dict[Tuple, Tuple[float, Any]] = {}
 _CACHE_LOCK = threading.Lock()
+_CACHE_MAX_ENTRIES = 1000
 _MONTHLY_WARNED = False
 _MONTHLY_WARN_LOCK = threading.Lock()
 
@@ -186,6 +187,14 @@ def _cache_ttl_s(config: dict) -> float:
         return max(0.0, ttl)
     except (TypeError, ValueError):
         return float(_DEFAULT_CACHE_TTL_S)
+
+
+def _remember(key: Tuple, now: float, payload: Any) -> None:
+    with _CACHE_LOCK:
+        _CACHE.pop(key, None)
+        _CACHE[key] = (now, payload)
+        while len(_CACHE) > _CACHE_MAX_ENTRIES:
+            del _CACHE[next(iter(_CACHE))]
 
 
 class FonolojiClient:
@@ -448,8 +457,7 @@ class FonolojiClient:
 
         fresh = self._fetch_remote(path, params)
         if fresh is not None:
-            with _CACHE_LOCK:
-                _CACHE[cache_key] = (now, fresh)
+            _remember(cache_key, now, fresh)
             return fresh
 
         # Fetch failed — serve STALE cache if we have any (fail-soft + quota-safe).
@@ -479,8 +487,7 @@ class FonolojiClient:
             return cached[1] if cached is not None else None
         fresh = self._fetch_remote(path, {}, json_body=body or {})
         if fresh is not None:
-            with _CACHE_LOCK:
-                _CACHE[cache_key] = (now, fresh)
+            _remember(cache_key, now, fresh)
             return fresh
         if cached is not None:
             logger.debug("[fonoloji] %s POST failed; serving stale cache.", path)
@@ -495,10 +502,8 @@ class FonolojiClient:
             "Accept": "application/json",
             "User-Agent": "claudedex-advisor/1.0",
         }
-        # Also pass api_key as a query param per the documented alternative auth
-        # (harmless for header-auth; covers gateways that only read the param).
+        # Header only: a key in the query string ends up in access and error logs.
         req_params = dict(params or {})
-        req_params.setdefault("api_key", self.api_key)
 
         attempt = 0
         while attempt <= _MAX_RETRIES:

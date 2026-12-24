@@ -19,11 +19,7 @@ DEFAULT_UNISWAPX_BASE_URL = "https://api.uniswap.org"
 DEFAULT_DEXSCREENER_BASE_URL = "https://api.dexscreener.com"
 COW_CHAINS = ("mainnet", "xdai", "arbitrum_one", "base")
 
-# Browser-class UA: CoW's Cloudflare front 403-blocks the default aiohttp
-# User-Agent (28,589 rejects, one per minute, Jun 15 - Jul 5 — blocked, not
-# rate-limited). Same idea as catalyst_calendar's explicit UA.
-_USER_AGENT = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-               "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+_USER_AGENT = "claudedex-intent-solver/1.0"
 
 # After this many CONSECUTIVE 403s on one path the source is treated as dead
 # and only re-probed hourly (catalyst_calendar's dead-source pattern, but

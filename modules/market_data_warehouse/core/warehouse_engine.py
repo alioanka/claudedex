@@ -21,9 +21,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
+
+import aiohttp
 
 from modules.market_data_warehouse.core.normalizer import (
     Candle,
@@ -199,13 +202,6 @@ class _Budget:
 
 async def run_tick(pool, cfg: dict) -> dict:
     """One ingest cycle. Returns a summary dict (surfaced on /status)."""
-    try:
-        import aiohttp
-    except Exception as exc:  # pure-data module: no aiohttp -> no-op tick
-        logger.warning("aiohttp unavailable, tick skipped: %s", exc)
-        return {"candles_upserted": 0, "series_inserted": 0, "errors": 1,
-                "skipped": "aiohttp-missing"}
-
     symbols = [s for s in (normalize_symbol(x) for x in
                            _csv(cfg.get("symbols"), _DEFAULTS["symbols"]))
                if s is not None]
@@ -229,84 +225,67 @@ async def run_tick(pool, cfg: dict) -> dict:
                      "candle_sources": candle_sources,
                      "funding_sources": funding_sources}
 
+    jobs = [("candles", source, symbol, tf) for source in candle_sources
+            for symbol in symbols for tf in timeframes]
+    if bool(cfg.get("funding_enabled", True)):
+        jobs += [("funding", source, symbol, "") for source in funding_sources
+                 for symbol in symbols]
+    failures: Counter = Counter()
+    first_error: Dict[str, str] = {}
     async with aiohttp.ClientSession() as session:
-        async with pool.acquire() as conn:
-            # 1) candles
-            for source in candle_sources:
-                fetch = CANDLE_FETCHERS[source]
-                for symbol in symbols:
-                    for tf in timeframes:
-                        if not await budget.take():
-                            summary["budget_exhausted"] = True
-                            break
-                        try:
-                            hw = await _candle_high_water(conn, source, symbol, tf)
-                            start_ms = None
-                            if hw is not None:
-                                # re-fetch from one bar back so the previously
-                                # open candle gets its final OHLCV
-                                secs = timeframe_seconds(tf) or 60
-                                start_ms = int((hw.timestamp() - secs) * 1000)
-                            candles = await fetch(session, symbol, tf,
-                                                  limit=limit, start_ms=start_ms)
-                            summary["candles_upserted"] += await _upsert_candles(conn, candles)
-                        except Exception as exc:
-                            summary["errors"] += 1
-                            logger.warning("candles %s %s %s fail-soft: %s",
-                                           source, symbol, tf, exc)
-                    if summary["budget_exhausted"]:
-                        break
-                if summary["budget_exhausted"]:
-                    break
+        for kind, source, symbol, tf in jobs:
+            if not await budget.take():
+                summary["budget_exhausted"] = True
+                break
+            try:
+                if kind == "candles":
+                    summary["candles_upserted"] += await _ingest_candles(
+                        pool, session, source, symbol, tf, limit)
+                else:
+                    summary["series_inserted"] += await _ingest_funding(
+                        pool, session, source, symbol)
+            except Exception as exc:
+                failures[f"{source} {kind}"] += 1
+                first_error.setdefault(f"{source} {kind}", f"{type(exc).__name__}: {exc}")
+    summary["errors"] = sum(failures.values())
+    for name, count in failures.items():
+        logger.warning("%s: %d request(s) failed, first: %s", name, count, first_error[name])
 
-            # 2) funding-rate series
-            if bool(cfg.get("funding_enabled", True)):
-                for source in funding_sources:
-                    fetch = FUNDING_FETCHERS[source]
-                    for symbol in symbols:
-                        if not await budget.take():
-                            summary["budget_exhausted"] = True
-                            break
-                        try:
-                            hw = await _series_high_water(conn, source, symbol,
-                                                          "funding_rate")
-                            start_ms = (int(hw.timestamp() * 1000) + 1
-                                        if hw is not None else None)
-                            points = await fetch(session, symbol,
-                                                 limit=200, start_ms=start_ms)
-                            summary["series_inserted"] += await _insert_series(conn, points)
-                        except Exception as exc:
-                            summary["errors"] += 1
-                            logger.warning("funding %s %s fail-soft: %s",
-                                           source, symbol, exc)
-                    if summary["budget_exhausted"]:
-                        break
-
-            # 3) retention
-            if bool(cfg.get("purge_enabled", True)):
-                summary["purged"] = await _purge(conn, cfg)
-
+    if bool(cfg.get("purge_enabled", True)):
+        summary["purged"] = await _purge(pool, cfg)
     return summary
+
+
+async def _ingest_candles(pool, session, source: str, symbol: str, tf: str, limit: int) -> int:
+    last = await _candle_high_water(pool, source, symbol, tf)
+    # One bar back, so the bar that was still open gets its final values.
+    start_ms = int((last.timestamp() - timeframe_seconds(tf)) * 1000) if last else None
+    return await _upsert_candles(pool, await CANDLE_FETCHERS[source](
+        session, symbol, tf, limit=limit, start_ms=start_ms))
+
+
+async def _ingest_funding(pool, session, source: str, symbol: str) -> int:
+    last = await _series_high_water(pool, source, symbol, "funding_rate")
+    start_ms = int(last.timestamp() * 1000) + 1 if last else None
+    return await _insert_series(pool, await FUNDING_FETCHERS[source](
+        session, symbol, limit=200, start_ms=start_ms))
 
 
 async def run_loop(pool, *, get_config=None) -> None:
     """Forever: load config, run a tick (unless killswitch/paused), sleep."""
+    cfg = dict(_DEFAULTS)
     while True:
-        cfg = await get_config() if get_config else dict(_DEFAULTS)
-        if _KILLSWITCH.exists():
-            logger.info("killswitch present — ingest tick skipped")
-        elif _PAUSE_FLAG.exists():
-            logger.info("module paused (%s) — ingest tick skipped", _PAUSE_FLAG)
-        else:
-            try:
+        try:
+            if get_config:
+                cfg = await get_config()
+            if _KILLSWITCH.exists() or _PAUSE_FLAG.exists():
+                logger.info("kill switch or pause is set: tick skipped")
+            else:
                 s = await run_tick(pool, cfg)
-                logger.info(
-                    "ingest tick: candles=%d series=%d purged=%d errors=%d%s",
-                    s.get("candles_upserted", 0), s.get("series_inserted", 0),
-                    s.get("purged", 0), s.get("errors", 0),
-                    " (budget exhausted)" if s.get("budget_exhausted") else "")
-            except Exception as exc:
-                logger.error("ingest tick failed (fail-soft): %s", exc)
-        await asyncio.sleep(int((cfg or {}).get(
-            "ingest_interval_seconds",
-            _DEFAULTS["ingest_interval_seconds"])))
+                logger.info("tick: candles=%d series=%d purged=%d errors=%d%s",
+                            s["candles_upserted"], s["series_inserted"], s["purged"], s["errors"],
+                            " (budget exhausted)" if s["budget_exhausted"] else "")
+        except Exception as exc:
+            logger.error("tick failed: %s", exc)
+        await asyncio.sleep(int(cfg.get("ingest_interval_seconds",
+                                        _DEFAULTS["ingest_interval_seconds"])))

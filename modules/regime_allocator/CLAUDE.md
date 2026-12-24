@@ -52,6 +52,9 @@ Below `min_confidence` the tilt is fully suppressed (equal/base weights).
 The tilt matrix is in `regime_classifier.DEFAULT_TILTS`, overridable via the
 `regime_tilts` JSON knob (partial overrides merge over defaults).
 
+The tilt matrix is a **heuristic that has never been backtested**: read it as a
+prior, not as evidence. The still-open candle is dropped before classification.
+
 ## Key config (DB-backed, config_type='regime_allocator'; migration 119)
 | Key | Default | What it does |
 |---|---|---|

@@ -15,14 +15,11 @@ the dashboard's `POST /api/backtest/replay` handler, which calls
 - `strategy` — `approve_all` / `approve_on_confidence` / `never_approve`
 - `confidence_threshold` — only used when strategy=approve_on_confidence
 - `modules` — optional filter (default: all enabled modules)
-- `strategy_params.live_haircut_usd_per_trade` — Wave-F7 live-window cost
-  model (default **0.5** USD/trade): trades falling inside the simulated
-  "would have been live" window subtract this flat per-trade estimate of the
-  extra live costs DRY_RUN never pays. 0 restores the old cost-free
-  counterfactual; the report surfaces `n_live_window_trades` +
-  `live_haircut_usd` so zero-haircut runs are visibly optimistic. Flat-USD
-  because `TradeRow` carries no notional; a bps-of-notional model is the
-  documented follow-up.
+- `strategy_params.live_haircut_usd_per_trade` — flat live-cost estimate (default
+  0.5 USD) taken off PAPER trades that fall inside a simulated live interval.
+  Trades that were really live already paid their costs. Set 0 for no haircut.
+
+An unknown module name raises `ValueError`.
 
 ## Key outputs
 Per module:
@@ -30,20 +27,11 @@ Per module:
 - `actual_pnl_usd` — what actually happened (DRY_RUN sim or live, whichever)
 - `n_recs_triggered` — how many recommendations the orchestrator emitted
 - `n_recs_approved` — how many the strategy would have approved
-- `max_drawdown_pct` — worst drawdown over the window
+- `max_drawdown_usd` / `max_drawdown_pct` — worst peak-to-trough fall
 - `sharpe` — per-trade Sharpe over the window
 
-## Wave-F7 honesty fixes (2026-07-10)
-External-audit row "Backtest/replay: dry-run PnL understates fees" closed as
-far as the data allows, plus a latent defect: `flip_ts` (the simulated
-live-flip timestamp) was computed but **never used**, so the counterfactual
-always equaled actual (`pnl_delta_usd` ≡ 0 for every strategy). Now the live
-window applies the per-trade haircut above. `trade_loader.load_trades` also
-drops `metadata.excluded=true` rows (poisoned Solana history mig 140A,
-arbitrage triangular phantom fills mig 150A) — a counterfactual built on
-fabricated PnL is worthless. Remaining build-out (roadmap, per the audit):
-deterministic event replay, bps-of-notional fee/gas/funding model, latency,
-partial fills, walk-forward splits.
+Not modelled: latency, partial fills, market impact, walk-forward splits. The
+replay shows what the recorded trades would have done, not what a strategy will earn.
 
 ## Kill switch
 N/A — this module never writes anything destructive. The endpoint is

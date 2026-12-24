@@ -8,23 +8,25 @@ Never trades.
 
 ## Entry point
 `modules/portfolio_allocator/main_portfolio_allocator.py` — subprocess
-launched by `main.py` when `PORTFOLIO_ALLOCATOR_MODULE_ENABLED=true`.
+launched by `main.py` when `PORTFOLIO_ALLOCATOR_MODULE_ENABLED=true`. Health server on port 8107
+(`PORTFOLIO_ALLOCATOR_HEALTH_PORT`).
 
 ## Key config (env, will move to DB in follow-up)
 - `PORTFOLIO_ALLOCATOR_TICK_INTERVAL` — proposal cadence in seconds
   (default 3600 = hourly)
 - `PORTFOLIO_ALLOCATOR_LOOKBACK_HOURS` — performance window for the
-  Sharpe input (default 168 = 7 days)
+  Sharpe input (default 720 = 30 days; under 14 days nothing can be proven)
 - `PORTFOLIO_TOTAL_BOOK_USD` — total capital under management
   (default 1000 — operator should set this in .env)
 
-## Allocation method
-Modified fractional Kelly:
-1. For each ENABLED module, compute Sharpe over the lookback.
-2. raw_f = max(0, sharpe / max_sharpe_clip)  where max_sharpe_clip=2
-3. Clip per-module floor = 5% / ceiling = 40%
-4. Reserve = 10% of book always uninvested (gas + emergencies)
-5. Normalize so sum of allocations + reserve = 100%
+## Allocation method (`core/allocator.py`, pure)
+1. Daily P&L per module, idle days counted as zero, annualised with sqrt(365).
+2. `sharpe` = the estimate minus one standard error (Lo 2002).
+3. `pct = clamp(sharpe / 2, 0, 1) * 90`, clipped to 5-40%.
+4. A module without 14 days of evidence gets the 5% floor; one with a proven
+   loss gets 0%.
+5. Weights are absolute. Unearned capital stays in reserve (10% or more), so with
+   no data at all the proposal is 7 x 5% and 65% reserve.
 
 ## Regime annotation (advisory cross-link)
 Each proposal's `metrics` is annotated with `market_regime` — the latest

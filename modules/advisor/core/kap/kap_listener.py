@@ -39,11 +39,10 @@ Legal note: see package __init__ for ToS discussion.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import time
 from datetime import datetime, timezone, timedelta
-from typing import Any, Dict, List, Optional, Set
+from typing import Dict, List, Optional
 
 from modules.advisor.core.kap.kap_store import upsert_disclosure, upsert_company_profile
 
@@ -51,6 +50,7 @@ logger = logging.getLogger("advisor.kap.listener")
 
 _USER_AGENT = "ClaudeDex-AdvisorResearch/1.0 (financial research, non-commercial)"
 _KAP_BASE   = "https://www.kap.org.tr"
+_ISTANBUL   = timezone(timedelta(hours=3))
 
 # Disclosure types to poll (subset -- most market-relevant)
 _DISCLOSURE_TYPES_PYKAP = ("FAR", "KYUR", "SUR", "KDP", "DEG")
@@ -105,8 +105,8 @@ def _fetch_via_pykap_sync(ticker: str, since: datetime,
     # Also try date-ranged historical for fresh disclosures
     try:
         hist = comp.get_historical_disclosure_list(
-            fromdate=since.date(),
-            todate=datetime.now(timezone.utc).date(),
+            fromdate=since.astimezone(_ISTANBUL).date(),
+            todate=datetime.now(_ISTANBUL).date(),
             disclosure_type="FR",
         )
         for item in (hist or []):
@@ -191,12 +191,14 @@ def _fetch_via_kap_api_sync(since: datetime, member_oid_list: Optional[List[str]
     if rate_state is None:
         rate_state = {}
 
+    if time.monotonic() < rate_state.get("blocked_until", 0.0):
+        return []
     _rate_limit(rate_state)
 
     url = f"{_KAP_BASE}/tr/api/disclosure/members/byCriteria"
     payload = {
-        "fromDate":             since.strftime("%Y-%m-%d"),
-        "toDate":               datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+        "fromDate":             since.astimezone(_ISTANBUL).strftime("%Y-%m-%d"),
+        "toDate":               datetime.now(_ISTANBUL).strftime("%Y-%m-%d"),
         "disclosureClass":      "ODA",
         "subjectList":          [],
         "mkkMemberOidList":     member_oid_list or [],
@@ -211,32 +213,20 @@ def _fetch_via_kap_api_sync(since: datetime, member_oid_list: Optional[List[str]
         "Content-Type": "application/json",
     }
 
-    for attempt in range(3):
-        try:
-            resp = req.post(url, json=payload, headers=headers, timeout=30)
-            if resp.status_code == 429 or resp.status_code == 503:
-                backoff = 300  # 5 minute back-off on rate limit
-                logger.warning(
-                    "[kap.listener] KAP API returned %d -- backing off %ds",
-                    resp.status_code, backoff
-                )
-                time.sleep(backoff)
-                rate_state["backoff"] = min(rate_state.get("backoff", 5) * 2, 300)
-                continue
-            resp.raise_for_status()
-            rate_state["backoff"] = 0
-            rate_state["last_request_ts"] = time.monotonic()
-            data = resp.json()
-            break
-        except Exception as exc:
-            backoff = rate_state.get("backoff", 5) * (2 ** attempt)
-            logger.warning(
-                "[kap.listener] KAP REST attempt %d failed: %s. Backoff %ds",
-                attempt + 1, exc, backoff
-            )
-            time.sleep(min(backoff, 60))
-    else:
+    # One attempt per poll: the poll loop is the retry, and a thread asleep in a
+    # back-off would hold up shutdown.
+    try:
+        resp = req.post(url, json=payload, headers=headers, timeout=30)
+        if resp.status_code in (429, 503):
+            _back_off(rate_state, 300, f"HTTP {resp.status_code}")
+            return []
+        resp.raise_for_status()
+        data = resp.json()
+    except Exception as exc:
+        rate_state["failures"] = rate_state.get("failures", 0) + 1
+        _back_off(rate_state, min(300, 15 * 2 ** rate_state["failures"]), str(exc))
         return []
+    rate_state["failures"] = 0
 
     results = []
     for item in (data if isinstance(data, list) else []):
@@ -360,6 +350,12 @@ def _rate_limit(state: dict) -> None:
     state["last_request_ts"] = time.monotonic()
 
 
+def _back_off(state: dict, seconds: float, why: str) -> None:
+    state["blocked_until"] = time.monotonic() + seconds
+    logger.warning("[kap.listener] KAP request failed (%s); next try in %.0fs",
+                   why[:200], seconds)
+
+
 # ---------------------------------------------------------------------------
 # Date parsing
 # ---------------------------------------------------------------------------
@@ -373,17 +369,17 @@ def _parse_kap_date(raw: str) -> Optional[datetime]:
     if not raw:
         return None
     raw = str(raw).strip()
-    tz_istanbul = timezone(timedelta(hours=3))
     fmts = [
         "%Y-%m-%d %H:%M:%S",
         "%Y-%m-%d",
         "%d.%m.%Y %H:%M:%S",
+        "%d.%m.%Y %H:%M",
         "%d.%m.%Y",
     ]
     for fmt in fmts:
         try:
             naive = datetime.strptime(raw, fmt)
-            return naive.replace(tzinfo=tz_istanbul).astimezone(timezone.utc)
+            return naive.replace(tzinfo=_ISTANBUL).astimezone(timezone.utc)
         except ValueError:
             continue
     logger.debug("[kap.listener] Could not parse date %r", raw)
@@ -409,7 +405,7 @@ class KapListener:
     def __init__(self, config: dict, db_pool=None):
         self.config = config
         self.db_pool = db_pool
-        self._seen_ids: Set[str] = set()   # in-memory dedup (DB is authoritative)
+        self._seen_ids: Dict[str, None] = {}   # insertion-ordered; the DB is authoritative
         self._rate_state: dict = {}        # shared across REST calls
         self._running = False
 
@@ -420,7 +416,7 @@ class KapListener:
     @property
     def poll_interval(self) -> int:
         try:
-            return int(self.config.get("advisor_kap_poll_interval_s", 60))
+            return max(15, int(self.config.get("advisor_kap_poll_interval_s", 60)))
         except (ValueError, TypeError):
             return 60
 
@@ -459,7 +455,7 @@ class KapListener:
         tickers = self._get_watchlist_tickers()
         new_count = 0
 
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
 
         if _pykap_available() and tickers:
             # PyKap path: per-ticker
@@ -469,10 +465,7 @@ class KapListener:
                         None, _fetch_via_pykap_sync, ticker, since
                     )
                     for d in disclosures:
-                        if d["disclosure_id"] not in self._seen_ids:
-                            await self._persist(d)
-                            self._seen_ids.add(d["disclosure_id"])
-                            new_count += 1
+                        new_count += await self._store_new(d)
                     # Polite inter-ticker gap
                     await asyncio.sleep(1.0)
                 except Exception as exc:
@@ -485,10 +478,7 @@ class KapListener:
                     None, _fetch_via_kap_api_sync, since, None, self._rate_state
                 )
                 for d in disclosures:
-                    if d["disclosure_id"] not in self._seen_ids:
-                        await self._persist(d)
-                        self._seen_ids.add(d["disclosure_id"])
-                        new_count += 1
+                    new_count += await self._store_new(d)
             except Exception as exc:
                 logger.warning("[kap.listener] REST fallback poll failed: %s", exc)
 
@@ -496,14 +486,20 @@ class KapListener:
             logger.info("[kap.listener] Poll cycle complete: %d new disclosures stored.",
                         new_count)
 
-        # Prune in-memory seen set (cap at 10k to avoid memory growth)
-        if len(self._seen_ids) > 10_000:
-            self._seen_ids = set(list(self._seen_ids)[-5_000:])
+        while len(self._seen_ids) > 10_000:
+            del self._seen_ids[next(iter(self._seen_ids))]
 
-    async def _persist(self, d: dict) -> None:
-        """Persist one disclosure dict to DB."""
+    async def _store_new(self, d: dict) -> int:
+        """1 when a disclosure not seen before was stored. One that could not
+        be stored is not marked seen, so the next poll retries it."""
+        if d["disclosure_id"] in self._seen_ids or not await self._persist(d):
+            return 0
+        self._seen_ids[d["disclosure_id"]] = None
+        return 1
+
+    async def _persist(self, d: dict) -> bool:
         if self.db_pool is None:
-            return
+            return False
         try:
             row_id = await upsert_disclosure(self.db_pool, d)
             if row_id and d.get("ticker"):
@@ -512,9 +508,11 @@ class KapListener:
                     ticker=d["ticker"],
                     company_name=d.get("company_name", d["ticker"]),
                 )
+            return bool(row_id)
         except Exception as exc:
             logger.warning("[kap.listener] _persist failed for %s: %s",
                            d.get("disclosure_id"), exc)
+            return False
 
     def _get_watchlist_tickers(self) -> List[str]:
         """Parse watchlist_bist config into a list of bare tickers."""

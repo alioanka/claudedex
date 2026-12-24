@@ -6,7 +6,7 @@ These are plain dataclasses; no ORM, no trading module imports.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Optional
 
@@ -139,7 +139,7 @@ class AdviceResult:
     data_source_status: DataSourceStatus = DataSourceStatus.AVAILABLE
     data_source_note: str = ""
 
-    created_at: datetime = field(default_factory=datetime.utcnow)
+    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
     sim_enabled: bool = False
     sim_amount_usd: float = 1000.0
@@ -189,17 +189,13 @@ class SimPosition:
     stop_price: Optional[float]
     notional_usd: float
 
-    # DB primary key (advisor_sim_positions.id). None until persisted. Having
-    # the PK ON the object lets mark-to-market address the exact row instead of
-    # guessing by (symbol, entry_price) — which mis-bucketed same-price sims
-    # across horizons/channels and left DB-loaded sims unmarked after restart.
     id: Optional[int] = None
     advice_id: Optional[int] = None   # FK to advisor_advice.id
     # Sim channel (independent capped bucket). For watchlist sims this equals
     # the market value; for discovered sims it is 'gems'; for KAP-driven sims
     # it is 'kap'. Defaults to the market value if not explicitly set at open.
     channel: Optional[str] = None
-    opened_at: datetime = field(default_factory=datetime.utcnow)
+    opened_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     closed_at: Optional[datetime] = None
     # Last marked-to-market price for an OPEN sim (mirrors DB current_price).
     # exit_price is reserved for the FINAL close price only.
@@ -208,38 +204,10 @@ class SimPosition:
     exit_price: Optional[float] = None
     pnl_pct: Optional[float] = None
     pnl_usd: Optional[float] = None
-    status: str = "open"              # open | closed | expired
-
-
-# ---------------------------------------------------------------------------
-# Portfolio holding (operator-reported)
-# ---------------------------------------------------------------------------
-
-@dataclass
-class PortfolioHolding:
-    """
-    An asset the operator holds (self-reported via dashboard).
-    Used to contextualise advice and compute overall exposure.
-    """
-    symbol: str
-    market: Market
-    quantity: float
-    avg_cost: float              # cost basis per unit in USD
-    current_price: Optional[float] = None
-    updated_at: datetime = field(default_factory=datetime.utcnow)
-
-    @property
-    def market_value(self) -> Optional[float]:
-        if self.current_price is None:
-            return None
-        return self.quantity * self.current_price
-
-    @property
-    def unrealized_pnl(self) -> Optional[float]:
-        mv = self.market_value
-        if mv is None:
-            return None
-        return mv - (self.quantity * self.avg_cost)
+    status: str = "open"              # open | closed
+    updated_at: Optional[datetime] = None  # time of the last mark
+    cost_bps: Optional[float] = None       # round-trip trading cost
+    entry_fx: Optional[float] = None       # USDTRY at entry, TRY-priced markets only
 
 
 # ---------------------------------------------------------------------------

@@ -24,7 +24,8 @@ DEFAULT_DEFILLAMA_EMISSIONS_URL = "https://api.llama.fi/emissions"
 DEFAULT_BINANCE_CMS_URL = (
     "https://www.binance.com/bapi/apex/v1/public/apex/cms/article/list/query"
 )
-DEFAULT_FMP_CALENDAR_URL = "https://financialmodelingprep.com/api/v3/economic_calendar"
+DEFAULT_FMP_CALENDAR_URL = "https://financialmodelingprep.com/stable/economic-calendar"
+DEAD_URL_RETRY_S = 24 * 3600.0
 
 
 class HttpFetcher:
@@ -38,10 +39,10 @@ class HttpFetcher:
         self._request_times: List[float] = []
         self.last_error: Optional[str] = None
         self.last_fetch_at: Optional[float] = None
-        # URLs that returned a HARD-unavailable status (payment/forbidden/gone):
-        # warn ONCE, then skip + log at DEBUG so a dead free source (e.g.
-        # DefiLlama emissions now 402) can't spam the log every cycle.
-        self._dead_urls: set = set()
+        # url -> monotonic time before which it is not tried again (after a
+        # payment/forbidden/gone status). Re-probed daily so a source that
+        # comes back is picked up without a restart.
+        self._dead_until: Dict[str, float] = {}
 
     async def _throttle(self) -> None:
         now = time.monotonic()
@@ -59,12 +60,8 @@ class HttpFetcher:
         except ImportError:
             self.last_error = "aiohttp not installed"
             return None
-        # Skip URLs already known to be hard-unavailable (don't spend the request
-        # or re-warn every cycle). Operator can re-enable by restarting once the
-        # source is back, or disable the source via its config flag.
-        if url in self._dead_urls:
-            self.last_error = f"skipped (previously hard-unavailable): {url}"
-            logger.debug("skip dead source %s", url)
+        if time.monotonic() < self._dead_until.get(url, 0.0):
+            self.last_error = f"skipped (hard-unavailable, re-probed daily): {url}"
             return None
         await self._throttle()
         try:
@@ -75,17 +72,12 @@ class HttpFetcher:
                 async with session.get(url, params=params or {}) as resp:
                     if resp.status != 200:
                         self.last_error = f"HTTP {resp.status} on {url}"
-                        # 402/403/404/410 = the source won't recover on retry
-                        # (payment/forbidden/gone) — warn ONCE then go quiet.
                         if resp.status in (401, 402, 403, 404, 410):
-                            if url not in self._dead_urls:
-                                self._dead_urls.add(url)
-                                logger.warning(
-                                    "fetch %s -> HTTP %s (hard-unavailable; "
-                                    "suppressing further attempts this run)",
-                                    url, resp.status)
-                            else:
-                                logger.debug("fetch %s -> HTTP %s", url, resp.status)
+                            self._dead_until[url] = (
+                                time.monotonic() + DEAD_URL_RETRY_S)
+                            logger.warning(
+                                "fetch %s -> HTTP %s (hard-unavailable; next "
+                                "attempt in 24h)", url, resp.status)
                         else:
                             logger.warning("fetch %s -> HTTP %s", url, resp.status)
                         return None
@@ -124,12 +116,12 @@ async def fetch_binance_announcements(fetcher: HttpFetcher,
     return await fetcher.get_json(url, params)
 
 
-def resolve_fmp_api_key() -> Optional[str]:
+async def resolve_fmp_api_key() -> Optional[str]:
     """FMP key: secrets_manager first, env fallback. None = source disabled."""
     key = None
     try:
         from security.secrets_manager import secrets
-        key = secrets.get("FMP_API_KEY")
+        key = await secrets.get_async("FMP_API_KEY")
     except Exception:
         key = None
     if not key:

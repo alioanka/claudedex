@@ -3,8 +3,8 @@
 Polymarket Module — prediction-market entry point (shadow-first).
 
 Data source: Gamma REST API (read-only, free, no key, no on-chain risk).
-Strategies: risk-free YES+NO arbitrage detector + event-momentum advice,
-both shadow-recorded to polymarket_signals / polymarket_trades
+Strategies: YES+NO and multi-outcome arbitrage on live CLOB asks, plus
+event-momentum advice, all shadow-recorded to polymarket_signals / polymarket_trades
 (is_simulated=true). LIVE CLOB execution is OFF by default and gated:
 shadow_mode=false AND live_execution_enabled=true AND not should_skip_live
 AND the built-in Polymarket risk gate (per-market/total exposure caps,
@@ -19,6 +19,7 @@ import asyncio
 import json
 import logging
 import os
+import signal
 import sys
 import time
 from datetime import datetime, timezone
@@ -56,14 +57,20 @@ logger.addHandler(console)
 for sub in ("PolymarketModule.Gamma", "PolymarketModule.Executor"):
     logging.getLogger(sub).setLevel(logging.INFO)
 
-from modules.polymarket.gamma_client import GammaClient, DEFAULT_GAMMA_BASE_URL  # noqa: E402
-from modules.polymarket.strategies import detect_risk_free_arb, score_momentum  # noqa: E402
+from modules.polymarket.gamma_client import (  # noqa: E402
+    DEFAULT_CLOB_BASE_URL, DEFAULT_GAMMA_BASE_URL, GammaClient, final_yes_price)
+from modules.polymarket.pricing import Fee, net_direction_return, settle_legs  # noqa: E402
+from modules.polymarket.strategies import (  # noqa: E402
+    arb_candidates, detect_neg_risk_baskets, detect_risk_free_arb, parse_iso_ts,
+    score_momentum)
 from modules.polymarket.executor import PolymarketExecutor  # noqa: E402
 
-# Forward-outcome horizons (label -> seconds). Marked LATE like smart_money:
-# a horizon is written only after it has FULLY elapsed, from the price
-# observed at mark time — never an early estimate.
+# Forward-outcome horizons (label -> seconds). A horizon is marked from a price
+# observed inside [horizon, horizon + tolerance], or from the market's payout if
+# it resolved by then. Otherwise it stays NULL: a later price is not its price.
 OUTCOME_HORIZONS = (("1h", 3600), ("6h", 21600), ("24h", 86400))
+OUTCOME_TOLERANCE_S = 900
+SETTLE_INTERVAL_S = 3600
 
 
 async def load_config(db_pool) -> dict:
@@ -88,7 +95,6 @@ async def load_config(db_pool) -> dict:
                     except ValueError:
                         pass
             settings[row['key']] = val
-        logger.info(f"Loaded {len(settings)} polymarket settings from database")
     except Exception as e:
         logger.error(f"Failed to load polymarket settings from DB: {e}")
     return settings
@@ -103,6 +109,7 @@ class PolymarketEngine:
         self.module_dry_run = module_dry_run
         self.gamma = GammaClient(
             str(config.get('gamma_base_url', DEFAULT_GAMMA_BASE_URL)),
+            clob_base_url=str(config.get('clob_base_url', DEFAULT_CLOB_BASE_URL)),
             max_requests_per_minute=int(config.get('gamma_max_requests_per_minute', 30)),
         )
         self.executor = PolymarketExecutor(db_pool, config)
@@ -115,10 +122,13 @@ class PolymarketEngine:
         # (wave-F5: in-play books flip YES/NO within minutes — that is noise).
         self._last_momentum_dir: dict = {}
         self._last_snapshot_prune = 0.0
+        self._last_settle = float('-inf')
         self.stats = {
             'cycles': 0, 'markets_seen': 0, 'arb_signals': 0,
             'momentum_signals': 0, 'snapshots_last_cycle': 0,
-            'outcomes_marked': 0, 'last_cycle_at': None, 'last_error': None,
+            'outcomes_marked': 0, 'trades_settled': 0,
+            'best_pair_edge_bps': None, 'best_basket_edge_bps': None,
+            'last_cycle_at': None, 'last_error': None,
         }
 
     def _throttled(self, signal_type: str, market_id: str) -> bool:
@@ -131,7 +141,8 @@ class PolymarketEngine:
             return True
         self._last_recorded[key] = now
         if len(self._last_recorded) > 5000:
-            self._last_recorded.clear()
+            self._last_recorded = {k: t for k, t in self._last_recorded.items()
+                                   if now - t < interval}
         return False
 
     def _flip_suppressed(self, market_id: str, direction: str) -> bool:
@@ -147,7 +158,8 @@ class PolymarketEngine:
             return True
         self._last_momentum_dir[market_id] = (direction, now)
         if len(self._last_momentum_dir) > 5000:
-            self._last_momentum_dir.clear()
+            self._last_momentum_dir = {k: v for k, v in self._last_momentum_dir.items()
+                                       if now - v[1] < cooldown_s}
         return False
 
     async def _save_signal(self, sig: dict) -> None:
@@ -170,14 +182,98 @@ class PolymarketEngine:
         except Exception as e:
             logger.error(f"polymarket_signals insert failed: {e}")
 
-    async def _cycle(self) -> None:
-        from core.dry_run import is_module_paused
-        if is_module_paused('polymarket'):
-            logger.info("Module paused (logs/.pause_polymarket) — idling")
-            return
+    async def _scan_arbs(self, markets: list) -> None:
+        """Price YES+NO pairs and multi-outcome baskets on live CLOB asks."""
+        cfg = self.config
+        pairs = arb_candidates(markets, float(cfg.get('arb_min_liquidity_usd', 1000)))
+        n_events = int(cfg.get('neg_risk_scan_events', 50))
+        events = await self.gamma.fetch_neg_risk_events(n_events) if n_events > 0 else []
+        tokens = [m[f'{side}_token_id']
+                  for m in pairs + [m for e in events for m in e['markets']]
+                  for side in ('yes', 'no') if m[f'{side}_token_id']]
+        books = await self.gamma.fetch_books(tokens)
+        limits = dict(
+            size_usd=float(cfg.get('max_position_size_usd', 50)),
+            min_edge_bps=float(cfg.get('min_arb_edge_bps', 100)),
+            fee_gas_buffer_bps=float(cfg.get('fee_gas_buffer_bps', 100)),
+            max_edge_bps=float(cfg.get('arb_max_edge_bps', 500)),
+        )
+        pair_sigs, best_pair = detect_risk_free_arb(pairs, books, **limits)
+        basket_sigs, best_basket = detect_neg_risk_baskets(events, books, **limits)
+        self.stats['best_pair_edge_bps'] = best_pair
+        self.stats['best_basket_edge_bps'] = best_basket
+        # Shows how far the market is from the bar when nothing fires.
+        logger.info(
+            "arb scan: %d books, best pair edge %s bps, best basket edge %s bps, need %.0f",
+            len(books), *("n/a" if b is None else f"{b:.0f}" for b in (best_pair, best_basket)),
+            limits['min_edge_bps'] + limits['fee_gas_buffer_bps'])
+        for sig in pair_sigs + basket_sigs:
+            if self._throttled(sig['signal_type'], sig['market_id']):
+                continue
+            self.stats['arb_signals'] += 1
+            await self._save_signal(sig)
+            result = await self.executor.execute_arb(sig, module_dry_run=self.module_dry_run)
+            logger.info(
+                f"[{sig['signal_type']}] {sig['market_id']} net edge={sig['edge_bps']}bps "
+                f"cost=${sig['details']['cost_usd']} -> {result['status']} "
+                f"({result['skip_reason']})")
 
+    async def _settle_trades(self) -> None:
+        """Book the realized PnL of recorded trades whose markets resolved."""
+        if not self.db_pool or time.monotonic() - self._last_settle < SETTLE_INTERVAL_S:
+            return
+        self._last_settle = time.monotonic()
+        async with self.db_pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT t.id, t.market_id, t.is_simulated, t.details->'legs' AS legs,
+                       t.size_usd - COALESCE(u.cost, 0) AS exposure_usd,
+                       COALESCE(u.shares, 0) AS sold_shares,
+                       COALESCE(u.proceeds, 0) AS sold_usd
+                FROM polymarket_trades t
+                LEFT JOIN LATERAL (
+                    SELECT SUM(s.size_usd) AS cost, SUM(x.shares) AS shares,
+                           SUM(x.shares * s.price) AS proceeds
+                    FROM polymarket_trades s
+                    CROSS JOIN LATERAL (
+                        SELECT (s.details->'unwind'->>'filled_shares')::float8 AS shares) x
+                    WHERE s.status = 'live_unwound' AND s.market_id = t.market_id
+                      AND s.details->>'unwind_of' = t.order_id) u
+                  ON t.status = 'live_leg2_failed'
+                WHERE t.settled_at IS NULL
+                  AND t.status IN ('simulated', 'live_filled', 'live_leg2_failed')
+                  AND jsonb_array_length(COALESCE(t.details->'legs', '[]'::jsonb)) > 0
+                ORDER BY t.id
+                """)
+        trades = [(r, json.loads(r['legs'])) for r in rows]
+        markets = await self.gamma.fetch_markets_by_id(
+            leg['market_id'] for _, legs in trades for leg in legs)
+        final = {}
+        for market_id, market in markets.items():
+            payout = final_yes_price(market)
+            if payout is not None:
+                final[market_id] = payout
+        for row, legs in trades:
+            pnl = settle_legs(legs, final)
+            if pnl is None:
+                continue
+            if row['sold_shares']:  # part of a lone leg was sold back before resolution
+                value = final[str(legs[0]['market_id'])]
+                pnl += row['sold_usd'] - row['sold_shares'] * value
+            await self.executor._settle_row(row['id'], pnl)
+            if not row['is_simulated']:
+                self.executor._reduce_exposure(row['market_id'], float(row['exposure_usd']))
+            self.stats['trades_settled'] += 1
+            logger.info("settled trade %s on %s: %s PnL $%.2f", row['id'], row['market_id'],
+                        "simulated" if row['is_simulated'] else "LIVE", pnl)
+
+    async def _cycle(self) -> None:
         self.config.update(await load_config(self.db_pool))
         self.executor.config = self.config
+        if 'dry_run' in self.config:  # the DB row wins over the environment
+            from core.dry_run import resolve_module_dry_run
+            self.module_dry_run = resolve_module_dry_run(
+                'polymarket', db_row_value=str(self.config['dry_run']), default=True)
 
         markets = await self.gamma.fetch_active_markets(
             limit=int(self.config.get('max_markets_per_poll', 200)),
@@ -188,38 +284,20 @@ class PolymarketEngine:
             return
         self.stats['markets_seen'] = len(markets)
 
-        # (a) Risk-free arb: YES_price + NO_price < 1 - buffer.
-        arbs = detect_risk_free_arb(
-            markets,
-            min_edge_bps=float(self.config.get('min_arb_edge_bps', 100)),
-            fee_gas_buffer_bps=float(self.config.get('fee_gas_buffer_bps', 100)),
-            min_liquidity_usd=float(self.config.get('arb_min_liquidity_usd', 1000)),
-            max_edge_bps=float(self.config.get('arb_max_edge_bps', 500)),
-        )
-        for sig in arbs:
-            if self._throttled('risk_free_arb', sig['market_id']):
-                continue
-            self.stats['arb_signals'] += 1
-            await self._save_signal(sig)
-            # Shadow trade record (executor simulates unless ALL live gates pass).
-            # Two-leg path: YES + NO together; leg-2 failure unwinds leg-1.
-            result = await self.executor.execute_arb(
-                market_id=sig['market_id'], question=sig['question'],
-                yes_token_id=sig['details'].get('yes_token_id'),
-                no_token_id=sig['details'].get('no_token_id'),
-                yes_price=sig['yes_price'], no_price=sig['no_price'],
-                size_usd=float(self.config.get('max_position_size_usd', 50)),
-                expected_edge_bps=sig['edge_bps'], module_dry_run=self.module_dry_run,
-                details=sig['details'],
-            )
-            logger.info(
-                f"[arb] {sig['market_id']} edge={sig['edge_bps']}bps "
-                f"pair_cost={sig['details']['pair_cost']} -> {result['status']}"
-                f"{' (' + str(result['skip_reason']) + ')' if result['skip_reason'] else ''}"
-            )
+        # (a) Arbitrage. Its failure must not stop the advice or the scorecard.
+        try:
+            await self._scan_arbs(markets)
+            await self._settle_trades()
+        except Exception as e:
+            self.stats['last_error'] = f"arb: {type(e).__name__}: {e}"
+            logger.exception("arb scan failed (continuing)")
 
         # (b) Event-momentum ADVICE signals (never traded automatically).
         exclude_raw = str(self.config.get('momentum_exclude_categories', '') or '')
+        # After an outage or pause the old prices are no baseline for a
+        # "short-window" move: start over instead of signalling the gap.
+        if self._prev_seen_at and time.time() - self._prev_seen_at > 5 * self._poll_s():
+            self._prev_yes_prices = {}
         moms = score_momentum(
             markets, self._prev_yes_prices, self._prev_seen_at,
             min_liquidity_usd=float(self.config.get('momentum_min_liquidity_usd', 10000)),
@@ -247,9 +325,6 @@ class PolymarketEngine:
         # (d) Forward-outcome marking for past signals (edge proof).
         marked, pending = await self._mark_outcomes(
             {m['market_id']: m for m in markets})
-        # Wave-F6 heartbeat: the edge-proof pipeline used to log only on
-        # error, making the outcome scorecard unverifiable from logs
-        # (04_advisory_sweep.md). One INFO line per cycle, logging only.
         logger.info(
             f"polymarket outcomes: {marked} marked, "
             f"{self.stats['snapshots_last_cycle']} snapshots written, "
@@ -297,15 +372,10 @@ class PolymarketEngine:
             logger.error(f"polymarket_price_snapshots insert failed: {e}")
 
     async def _mark_outcomes(self, markets_by_id: dict) -> tuple:
-        """LATE forward-outcome marks for polymarket_signals (edge proof).
-        Returns (marked_this_cycle, pending_horizon_count) for the heartbeat.
+        """Mark past signals at 1h/6h/24h. Returns (rows marked, rows pending).
 
-        Mirrors smart_money: each horizon (1h/6h/24h) is marked only after it
-        has FULLY elapsed, using the yes_price observed NOW — from the current
-        cycle if the market is still watched, else the latest snapshot.
-        fwd_return_* is probability points x100, SIGNED by direction (positive
-        = the signal pointed the right way). Signals older than 48h with no
-        price source left are closed out honestly with NULL returns.
+        fwd_return_* is mid to mid in probability points x100, signed by
+        direction. net_return_* is a taker round trip: ask in, bid out, fees.
         """
         if not self.db_pool:
             return 0, 0
@@ -314,98 +384,126 @@ class PolymarketEngine:
                 rows = await conn.fetch(
                     """
                     SELECT s.id, s.market_id, s.signal_type, s.direction,
-                           s.yes_price, s.created_at,
-                           (o.signal_id IS NOT NULL) AS has_row,
-                           o.yes_price_1h, o.yes_price_6h, o.yes_price_24h
+                           s.yes_price, s.created_at, s.details,
+                           o.yes_price_1h, o.yes_price_6h, o.yes_price_24h,
+                           o.net_return_1h, o.net_return_6h, o.net_return_24h
                     FROM polymarket_signals s
                     LEFT JOIN polymarket_signal_outcomes o ON o.signal_id = s.id
                     WHERE s.created_at <= NOW() - INTERVAL '1 hour'
                       AND s.created_at >= NOW() - INTERVAL '7 days'
+                      AND s.yes_price IS NOT NULL AND s.direction IS DISTINCT FROM 'BOTH'
                       AND (o.signal_id IS NULL OR NOT o.fully_marked)
                     ORDER BY s.created_at ASC
-                    LIMIT 200
+                    LIMIT 5000
                     """
                 )
-                if not rows:
-                    return 0, 0
-                missing = list({r['market_id'] for r in rows
-                                if r['market_id'] not in markets_by_id})
-                snap_prices: dict = {}
-                if missing:
-                    snaps = await conn.fetch(
-                        """
-                        SELECT DISTINCT ON (market_id) market_id, yes_price
+                # First snapshot inside each horizon's window, for marks that
+                # fell due while this market was not in the current fetch.
+                snaps = {(r['signal_id'], r['secs']): r for r in await conn.fetch(
+                    """
+                    SELECT s.id AS signal_id, h.secs, p.yes_price, p.best_bid, p.best_ask
+                    FROM polymarket_signals s
+                    CROSS JOIN unnest($2::int[]) AS h(secs)
+                    CROSS JOIN LATERAL (
+                        SELECT yes_price, best_bid, best_ask
                         FROM polymarket_price_snapshots
-                        WHERE market_id = ANY($1::text[])
-                        ORDER BY market_id, ts DESC
-                        """, missing)
-                    snap_prices = {s['market_id']: s['yes_price'] for s in snaps}
-                now = time.time()
-                marked = 0
-                pending = 0
-                for r in rows:
-                    market = markets_by_id.get(r['market_id'])
-                    price_now = market['yes_price'] if market \
-                        else snap_prices.get(r['market_id'])
-                    sig_ts = r['created_at'].timestamp()
-                    abandoned = price_now is None and (now - sig_ts) > 48 * 3600
-                    if (price_now is None and not abandoned) or r['yes_price'] is None:
-                        pending += 1
-                        continue
-                    sign = -1.0 if r['direction'] == 'NO' else 1.0
-                    prices, returns = {}, {}
-                    for label, secs in OUTCOME_HORIZONS:
-                        existing = r[f'yes_price_{label}'] if r['has_row'] else None
-                        if existing is not None:
-                            val = float(existing)
-                        elif price_now is not None and sig_ts + secs <= now:
-                            val = float(price_now)  # horizon fully elapsed: LATE mark
-                        else:
-                            val = None
-                        prices[label] = val
-                        returns[label] = (
-                            round((val - float(r['yes_price'])) * 100.0 * sign, 4)
-                            if val is not None else None)
-                    fully = abandoned or all(v is not None for v in prices.values())
-                    if not fully and all(
-                            prices[label] == (r[f'yes_price_{label}'] if r['has_row'] else None)
-                            for label, _ in OUTCOME_HORIZONS):
-                        pending += 1
-                        continue  # nothing new to write this tick
-                    await conn.execute(
+                        WHERE market_id = s.market_id
+                          AND ts >= s.created_at + make_interval(secs => h.secs)
+                          AND ts <= s.created_at + make_interval(secs => h.secs + $3)
+                        ORDER BY ts LIMIT 1) p
+                    WHERE s.id = ANY($1::bigint[])
+                    """, [r['id'] for r in rows], [secs for _, secs in OUTCOME_HORIZONS],
+                    OUTCOME_TOLERANCE_S)} if rows else {}
+            now = time.time()
+
+            def is_due(row, label, secs) -> bool:
+                due = row['created_at'].timestamp() + secs
+                return (row[f'yes_price_{label}'] is None
+                        and due <= now <= due + OUTCOME_TOLERANCE_S
+                        and (row['id'], secs) not in snaps)
+
+            unseen = {r['market_id'] for r in rows if r['market_id'] not in markets_by_id
+                      and any(is_due(r, *h) for h in OUTCOME_HORIZONS)}
+            markets = {**markets_by_id, **await self.gamma.fetch_markets_by_id(unseen)}
+            updates, pending = [], 0
+            for r in rows:
+                details = json.loads(r['details'] or '{}')
+                fee = Fee(details.get('fee_rate') or 0.0, details.get('fee_exponent') or 1.0)
+                sign = -1.0 if r['direction'] == 'NO' else 1.0
+                entry = float(r['yes_price'])
+                market = markets.get(r['market_id'])
+                signal_ts = r['created_at'].timestamp()
+                prices, returns, nets, changed, open_horizons = [], [], [], False, 0
+                for label, secs in OUTCOME_HORIZONS:
+                    price, net = r[f'yes_price_{label}'], r[f'net_return_{label}']
+                    if price is None:
+                        quote = snaps.get((r['id'], secs)) or self._mark_quote(
+                            market, signal_ts + secs, now)
+                        if quote is not None:
+                            price, changed = float(quote['yes_price']), True
+                            net = net_direction_return(
+                                r['direction'], details.get('best_bid'), details.get('best_ask'),
+                                quote['best_bid'], quote['best_ask'], fee)
+                        elif now <= signal_ts + secs + OUTCOME_TOLERANCE_S:
+                            open_horizons += 1
+                    prices.append(price)
+                    nets.append(net)
+                    returns.append(None if price is None
+                                   else round((price - entry) * 100.0 * sign, 4))
+                pending += bool(open_horizons)
+                if changed or not open_horizons:
+                    updates.append((r['id'], r['market_id'], r['signal_type'], r['direction'],
+                                    entry, *prices, *returns, *nets, not open_horizons))
+            if updates:
+                async with self.db_pool.acquire() as conn:
+                    await conn.executemany(
                         """
                         INSERT INTO polymarket_signal_outcomes
-                            (signal_id, market_id, signal_type, direction,
-                             yes_price_at_signal, yes_price_1h, yes_price_6h,
-                             yes_price_24h, fwd_return_1h, fwd_return_6h,
-                             fwd_return_24h, fully_marked, updated_at)
-                        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,NOW())
+                            (signal_id, market_id, signal_type, direction, yes_price_at_signal,
+                             yes_price_1h, yes_price_6h, yes_price_24h,
+                             fwd_return_1h, fwd_return_6h, fwd_return_24h,
+                             net_return_1h, net_return_6h, net_return_24h,
+                             fully_marked, updated_at)
+                        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,NOW())
                         ON CONFLICT (signal_id) DO UPDATE SET
-                            yes_price_1h  = EXCLUDED.yes_price_1h,
-                            yes_price_6h  = EXCLUDED.yes_price_6h,
-                            yes_price_24h = EXCLUDED.yes_price_24h,
+                            yes_price_1h   = EXCLUDED.yes_price_1h,
+                            yes_price_6h   = EXCLUDED.yes_price_6h,
+                            yes_price_24h  = EXCLUDED.yes_price_24h,
                             fwd_return_1h  = EXCLUDED.fwd_return_1h,
                             fwd_return_6h  = EXCLUDED.fwd_return_6h,
                             fwd_return_24h = EXCLUDED.fwd_return_24h,
+                            net_return_1h  = EXCLUDED.net_return_1h,
+                            net_return_6h  = EXCLUDED.net_return_6h,
+                            net_return_24h = EXCLUDED.net_return_24h,
                             fully_marked   = EXCLUDED.fully_marked,
                             updated_at     = NOW()
-                        """,
-                        r['id'], r['market_id'], r['signal_type'], r['direction'],
-                        float(r['yes_price']), prices['1h'], prices['6h'],
-                        prices['24h'], returns['1h'], returns['6h'],
-                        returns['24h'], fully,
-                    )
-                    marked += 1
-                    if not fully:
-                        pending += 1  # partially marked; later horizons still due
-                if marked:
-                    self.stats['outcomes_marked'] += marked
-                return marked, pending
+                        """, updates)
+                self.stats['outcomes_marked'] += len(updates)
+            return len(updates), pending
         except Exception as e:
-            logger.error(f"outcome marking failed (continuing): {e}")
+            logger.error(f"outcome marking failed (continuing): {type(e).__name__}: {e}")
             return 0, 0
 
+    @staticmethod
+    def _mark_quote(market: dict, due_ts: float, now: float):
+        """Price of a market for a horizon due at due_ts, or None."""
+        if market is None or now < due_ts:
+            return None
+        payout = final_yes_price(market)
+        if payout is not None:
+            closed_ts = parse_iso_ts(market.get('closed_at'))
+            if closed_ts is not None and closed_ts <= due_ts + OUTCOME_TOLERANCE_S:
+                return {'yes_price': payout, 'best_bid': payout, 'best_ask': payout}
+        if market['closed'] or now > due_ts + OUTCOME_TOLERANCE_S:
+            return None
+        return market
+
+    def _poll_s(self) -> float:
+        return max(float(self.config.get('poll_interval_s', 60)), 10.0)
+
     async def run(self) -> None:
+        from core.dry_run import is_global_kill_switch, is_module_paused
+        paused = False
         self.running = True
         logger.info("Polymarket engine loop starting "
                     f"(shadow_mode={self.config.get('shadow_mode', True)}, "
@@ -413,21 +511,26 @@ class PolymarketEngine:
         # Startup reconciliation: no-op in shadow; with live gates open it lists
         # resting CLOB orders + rebuilds the exposure map from the trade ledger.
         try:
-            await self.executor.reconcile_open_orders(self.module_dry_run)
+            await self.executor.reconcile_open_orders()
         except Exception as e:
             logger.error(f"Startup reconcile failed (continuing): {e}")
         while self.running:
+            if is_module_paused('polymarket') or is_global_kill_switch():
+                if not paused:
+                    logger.warning("Paused or kill switch set — idling")
+                paused = True
+                await asyncio.sleep(5)
+                continue
+            paused = False
             try:
+                self.stats['last_error'] = None
                 await self._cycle()
                 self.stats['cycles'] += 1
                 self.stats['last_cycle_at'] = datetime.now(timezone.utc).isoformat()
-                self.stats['last_error'] = None
-            except asyncio.CancelledError:
-                raise
             except Exception as e:  # fail-soft: the subprocess never dies on a cycle error
                 self.stats['last_error'] = f"{type(e).__name__}: {e}"
-                logger.error(f"Cycle error (continuing): {self.stats['last_error']}")
-            await asyncio.sleep(float(self.config.get('poll_interval_s', 60)))
+                logger.exception("Cycle error (continuing)")
+            await asyncio.sleep(self._poll_s())
 
     async def stop(self) -> None:
         self.running = False
@@ -506,6 +609,9 @@ async def main():
         logger.error(f"   Database connection failed: {e}. Exiting.")
         return
 
+    from core.heartbeat import start_heartbeat
+    start_heartbeat()
+
     # Secrets manager (only needed if the operator later enables LIVE).
     try:
         from security.secrets_manager import secrets
@@ -514,22 +620,6 @@ async def main():
         logger.warning(f"   Secrets manager init failed (live path degraded): {e}")
 
     config = await load_config(db_pool)
-    # DB dry_run row (if present) takes precedence over env resolution.
-    if 'dry_run' in config:
-        try:
-            from core.dry_run import resolve_module_dry_run
-            module_dry_run = resolve_module_dry_run(
-                'polymarket', db_row_value=str(config['dry_run']), default=True)
-            logger.info(f"   DRY_RUN (DB override): {module_dry_run}")
-        except Exception:
-            pass
-
-    # Live risk gate is built into the executor (per-market/total exposure
-    # caps + max open markets). The old core.risk_manager.validate_trade call
-    # ran EVM honeypot analysis on CLOB token ids — semantically wrong for
-    # prediction markets (wave-F5 BUG-3) — and was replaced, NOT removed:
-    # every live order still passes shadow_mode -> live_execution_enabled ->
-    # should_skip_live -> the Polymarket risk gate, in that order.
     engine = PolymarketEngine(db_pool, config, module_dry_run)
     health_port = int(os.getenv('POLYMARKET_HEALTH_PORT', '8089'))
     health = PolymarketHealthServer(engine, port=health_port)
@@ -538,9 +628,12 @@ async def main():
     except Exception as e:
         logger.warning(f"   Health server failed to start (continuing): {e}")
 
+    loop_task = asyncio.ensure_future(engine.run())
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        asyncio.get_running_loop().add_signal_handler(sig, loop_task.cancel)
     try:
-        await engine.run()
-    except (KeyboardInterrupt, asyncio.CancelledError):
+        await loop_task
+    except asyncio.CancelledError:
         logger.info("Shutdown requested")
     finally:
         await engine.stop()

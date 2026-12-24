@@ -35,6 +35,7 @@ self-tested: ``python -m modules.param_tuner.core.challenge``
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Dict, Iterable, Optional, Tuple
 
@@ -88,10 +89,6 @@ CHALLENGE_EXEMPT: Dict[Tuple[str, str], str] = {
     ("solana_jupiter", "jupiter_auto_exit"):
         "time-based exit re-mark needs the token price at the candidate "
         "cutoff; no per-trade price path is recorded",
-    ("futures_risk", "atr_tp_rr_ratio"):
-        "whether a nearer TP would have filled needs max-favorable-"
-        "excursion (MFE), which futures_trades does not record; scoring "
-        "TP-exits only would structurally bias against lower ratios",
 }
 
 
@@ -138,48 +135,49 @@ def gate_reward(feature: float, pnl_pct: float, threshold: float,
 def accumulate(observations: Iterable[Tuple[float, float]],
                baseline_value: float, variant_value: float,
                cap_pct: float, direction: str = "min_gate"
-               ) -> Tuple[int, float, float]:
-    """Score a slice of realized (feature, pnl_pct) trades under BOTH
-    values with the identical harness. Returns (n, baseline_sum,
-    variant_sum) deltas to add to the challenge's running stats."""
-    n, bsum, vsum = 0, 0.0, 0.0
+               ) -> Tuple[int, float, float, float]:
+    """Score realized (feature, pnl_pct) trades under BOTH values. Returns
+    (n, baseline_sum, variant_sum, sum of squared per-trade differences) to
+    add to the challenge's running totals."""
+    n, bsum, vsum, dsq = 0, 0.0, 0.0, 0.0
     for feature, pnl_pct in observations:
         if feature is None or pnl_pct is None:
             continue
+        base = gate_reward(float(feature), float(pnl_pct), baseline_value, cap_pct, direction)
+        var = gate_reward(float(feature), float(pnl_pct), variant_value, cap_pct, direction)
         n += 1
-        bsum += gate_reward(float(feature), float(pnl_pct),
-                            baseline_value, cap_pct, direction)
-        vsum += gate_reward(float(feature), float(pnl_pct),
-                            variant_value, cap_pct, direction)
-    return n, bsum, vsum
+        bsum += base
+        vsum += var
+        dsq += (var - base) ** 2
+    return n, bsum, vsum, dsq
 
 
-def resolve(n: int, baseline_sum: float, variant_sum: float, *,
+MIN_T = 2.0   # a gain below two standard errors is indistinguishable from luck
+
+
+def resolve(n: int, baseline_sum: float, variant_sum: float, diff_sq_sum: float, *,
             min_samples: int, min_edge_pct: float,
             window_elapsed: bool) -> Optional[Tuple[str, str]]:
     """Verdict once the window has elapsed; None while still running.
 
-    Conservative by design: the variant must BEAT the baseline mean by
-    min_edge_pct percent (relative) over at least min_samples out-of-
-    sample observations, else the challenge fails — including the
-    'window ended with too little tape' case (no evidence != pass)."""
+    To pass, the variant must beat the baseline mean by min_edge_pct percent
+    over at least min_samples trades, and the paired difference must be at
+    least MIN_T standard errors above zero. Too little data fails."""
     if not window_elapsed:
         return None
-    if n < max(1, int(min_samples)):
+    if n < max(3, int(min_samples)):
         return VERDICT_FAILED, (
             f"insufficient out-of-sample evidence: {n} observation(s) < "
             f"{int(min_samples)} required at window end")
     bm, vm = baseline_sum / n, variant_sum / n
     edge = vm - bm
     required = bm * (float(min_edge_pct) / 100.0)
-    if edge > 0 and edge >= required:
-        return VERDICT_PASSED, (
-            f"variant mean {vm:.4f} beat baseline {bm:.4f} by {edge:.4f} "
-            f"(required {required:.4f} = {min_edge_pct:g}% of baseline, "
-            f"n={n} out-of-sample trades)")
-    return VERDICT_FAILED, (
-        f"variant mean {vm:.4f} vs baseline {bm:.4f}: edge {edge:.4f} < "
-        f"required {required:.4f} ({min_edge_pct:g}% of baseline, n={n})")
+    var = (diff_sq_sum - n * edge * edge) / (n - 1)
+    t = edge / math.sqrt(var / n) if var > 0 else 0.0
+    facts = (f"variant mean {vm:.4f} vs baseline {bm:.4f}: edge {edge:.4f} "
+             f"(needs {required:.4f}), t={t:.2f} (needs {MIN_T:g}), n={n}")
+    passed = edge > 0 and edge >= required and t >= MIN_T
+    return (VERDICT_PASSED if passed else VERDICT_FAILED), facts
 
 
 # ────────────────────────────── self-test ───────────────────────────────────
@@ -219,36 +217,36 @@ def _selftest() -> None:
     #    identical trades with the identical harness.
     tape = [(0.40, -10.0), (0.42, -6.0), (0.55, +8.0), (0.60, +12.0),
             (0.38, -12.0), (0.70, +4.0)] * 4     # 24 obs >= min_samples 20
-    n, bsum, vsum = accumulate(tape, 0.35, 0.50, cap_pct=20)
+    n, bsum, vsum, dsq = accumulate(tape, 0.35, 0.50, cap_pct=20)
     assert n == 24 and vsum > bsum, (n, bsum, vsum)
     none_tape = [(None, 5.0), (0.5, None)]
-    assert accumulate(none_tape, 0.35, 0.50, 20) == (0, 0.0, 0.0)
+    assert accumulate(none_tape, 0.35, 0.50, 20) == (0, 0.0, 0.0, 0.0)
 
     # 7. Resolves PASS: window elapsed, enough samples, edge above 5%.
-    v = resolve(n, bsum, vsum, min_samples=20, min_edge_pct=5,
+    v = resolve(n, bsum, vsum, dsq, min_samples=20, min_edge_pct=5,
                 window_elapsed=True)
     assert v is not None and v[0] == VERDICT_PASSED, v
 
     # 8. Still running -> no verdict; window end w/o samples -> FAILED.
-    assert resolve(n, bsum, vsum, min_samples=20, min_edge_pct=5,
+    assert resolve(n, bsum, vsum, dsq, min_samples=20, min_edge_pct=5,
                    window_elapsed=False) is None
-    v = resolve(3, 1.5, 1.6, min_samples=20, min_edge_pct=5,
+    v = resolve(3, 1.5, 1.6, 0.1, min_samples=20, min_edge_pct=5,
                 window_elapsed=True)
     assert v[0] == VERDICT_FAILED and "insufficient" in v[1], v
 
     # 9. Resolves FAIL: variant edge inside the required margin.
-    v = resolve(24, 12.0, 12.1, min_samples=20, min_edge_pct=5,
+    v = resolve(24, 12.0, 12.1, 0.1, min_samples=20, min_edge_pct=5,
                 window_elapsed=True)   # +0.83% < 5% required
     assert v[0] == VERDICT_FAILED, v
     #    ... and a variant that is outright worse also fails.
-    v = resolve(24, 12.0, 10.0, min_samples=20, min_edge_pct=5,
+    v = resolve(24, 12.0, 10.0, 0.5, min_samples=20, min_edge_pct=5,
                 window_elapsed=True)
     assert v[0] == VERDICT_FAILED, v
 
     # 10. Determinism: identical inputs -> identical verdict text.
-    a = resolve(n, bsum, vsum, min_samples=20, min_edge_pct=5,
+    a = resolve(n, bsum, vsum, dsq, min_samples=20, min_edge_pct=5,
                 window_elapsed=True)
-    b = resolve(n, bsum, vsum, min_samples=20, min_edge_pct=5,
+    b = resolve(n, bsum, vsum, dsq, min_samples=20, min_edge_pct=5,
                 window_elapsed=True)
     assert a == b
 

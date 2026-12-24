@@ -151,14 +151,14 @@ def extract_candidate_flow(stats: dict) -> Optional[Tuple[int, int]]:
     """Generic (seen, accepted) extraction from a runtime_stats `stats` JSONB.
 
     seen     = tokens_analyzed if present, else passed/accepted + sum(*_rejected)
-    accepted = passed_safety if present, else None -> non-result
+    accepted = pools_passed (sniper) or passed_safety, else None -> non-result
 
     Counters are cumulative since process start, so this detects the
     "100%-rejection since restart" failure class (the DEX vol/liq and Futures
     volume-gate bugs). Modules whose stats lack these keys are skipped."""
     if not isinstance(stats, dict):
         return None
-    accepted = stats.get("passed_safety")
+    accepted = stats.get("pools_passed", stats.get("passed_safety"))
     if not isinstance(accepted, int):
         return None
     rejected = sum(v for k, v in stats.items()
@@ -285,6 +285,7 @@ def _self_test() -> None:
         "last_stats_log": "2026-06-12",
     })
     assert flow == (80, 0)
+    assert extract_candidate_flow({"tokens_analyzed": 90, "pools_passed": 0}) == (90, 0)
     flow = extract_candidate_flow({"passed_safety": 5, "low_score_rejected": 20})
     assert flow == (25, 5)
     assert extract_candidate_flow({"other": 1}) is None

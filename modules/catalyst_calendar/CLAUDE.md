@@ -31,11 +31,15 @@ Loop/persistence: `core/calendar_engine.py`.
 |---|---|---|---|---|---|
 | DefiLlama emissions (`api.llama.fi/emissions`) | `token_unlock` | YES | none | medium | UNOFFICIAL, undocumented schema; aggregated vesting data is best-effort and incomplete (long-tail tokens missing). A schema change silently degrades to zero events. |
 | Binance CMS announcements (catalogId 48) | `exchange_listing` / `exchange_delisting` | YES | none | low | Scrape-class title-regex over an undocumented endpoint; can change or geo-block any time. Only BINANCE listings; the announcement timestamp is used as event_time (go-live time in titles is not reliably parseable). |
-| Static macro schedule (in code) | `macro_fomc` | YES | none | high | Official FOMC 2026 decision dates only (19:00 UTC statements). **EXPIRES 2026-12-31** — past expiry it emits NOTHING and logs a warning; refresh `STATIC_MACRO_2026` or set `macro_static_override`. No CPI dates shipped (exact BLS dates were not verifiable at build time — honesty over fake coverage). |
+| Static macro schedule (`STATIC_MACRO`, in code) | `macro_fomc` / `macro_cpi` | YES | none | high | FOMC 2026-2027 (Fed calendar as revised 2026-11-12: seven 2027 meetings, none in December) and BLS CPI dates for 2027. Stored in US Eastern time, converted to UTC (DST-aware). **EXPIRES 2027-12-31**: WARNING once a day from 45 days before, ERROR once a day after; `/status` shows `expires_in_days`. |
 | FMP economic calendar | `macro_cpi`/`macro_fomc`/`macro_other` (High-impact US only) | free tier | `FMP_API_KEY` (secrets_manager → env) | high | **Default OFF.** Without a key the source returns zero events; the loop never blocks on it. |
 
+A source answering 401/402/403/404/410 is skipped and re-probed after 24h.
+The FMP endpoint is the current `stable/economic-calendar` one (not verified
+against a live key).
+
 **Known coverage gaps:** no CoinGecko/CryptoRank/TokenUnlocks unlock data (paid
-or keyed), no non-Binance exchange announcements, no CPI/NFP dates without an
+or keyed), no non-Binance exchange announcements, no NFP dates without an
 FMP key. Consumers MUST treat absence of a row as "no known constraint", never
 as "no event exists" (fail-open feed; their own risk gates still apply), and
 MUST check `last_seen_at` freshness before trusting a row — a stale calendar is

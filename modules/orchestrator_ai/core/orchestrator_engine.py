@@ -21,230 +21,125 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import math
-import os
-import pickle
-from datetime import datetime, timedelta
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 
 from .performance_scorer import ModuleScore, ModuleScoreInputs, score_module
 
+from core.dry_run import is_module_paused
+
 logger = logging.getLogger("orchestrator_ai")
 
-
-# ---- ML calibration model (optional) -----------------------------
-# When data/orchestrator_ai_model.pkl exists (trained by
-# modules.orchestrator_ai.core.ml_trainer), the engine multiplies
-# the scorer's hard-coded confidence by P(operator_agrees | features)
-# from the model. Lower confidence = more cautious; higher confidence
-# = the model thinks the operator will approve.
-_ML_MODEL: Optional[dict] = None
-_ML_MODEL_LOADED_AT: Optional[float] = None
+LOG_DIR = Path("logs")
+STATUS: dict = {"module": "orchestrator_ai"}  # last tick, served on /status
 
 
-def _load_ml_model(path: str = "data/orchestrator_ai_model.pkl") -> Optional[dict]:
-    """Best-effort load. Returns None if the file isn't there or is
-    malformed — the engine falls back to the scorer's raw confidence."""
-    global _ML_MODEL, _ML_MODEL_LOADED_AT
-    p = Path(path)
-    if not p.exists():
-        _ML_MODEL = None
-        return None
-    try:
-        mtime = p.stat().st_mtime
-        # Reload only when the file changes on disk.
-        if _ML_MODEL is not None and _ML_MODEL_LOADED_AT == mtime:
-            return _ML_MODEL
-        with open(p, "rb") as f:
-            data = pickle.load(f)
-        # Sanity check
-        if not all(k in data for k in ("feature_columns", "weights", "bias")):
-            logger.warning("ml model %s missing required keys; ignoring", path)
-            return None
-        _ML_MODEL = data
-        _ML_MODEL_LOADED_AT = mtime
-        logger.info("loaded ML model from %s (acc=%.3f, n=%d, trained=%s)",
-                    path, data.get("accuracy", -1), data.get("n_examples", 0),
-                    data.get("trained_at", "?"))
-        return data
-    except Exception as e:
-        logger.warning("failed to load ml model %s: %s", path, e)
-        return None
-
-
-def _ml_calibrated_confidence(
-    model: dict, inputs: ModuleScoreInputs, components: dict, score: float,
-) -> Optional[float]:
-    """Run the logistic regression on the current features. Returns
-    P(approved) or None on shape mismatch."""
-    try:
-        feature_columns = model["feature_columns"]
-        weights = model["weights"]
-        bias = model["bias"]
-        # Build the feature vector in the exact order the trainer used.
-        # See ml_trainer.FEATURE_KEYS.
-        feat_map = {
-            "closed_trades": float(inputs.closed_trades),
-            "total_pnl_usd": float(inputs.total_pnl_usd),
-            "live_trades": float(inputs.live_trades),
-            "btc_24h_change_pct": float(inputs.btc_24h_change_pct or 0.0),
-            "win_rate": float(components.get("win_rate") or 0.0),
-            "pnl_signal": float(components.get("pnl_signal") or 0.0),
-            "volume_factor": float(components.get("volume_factor") or 0.0),
-            "regime_signal": float(components.get("regime_signal") or 0.0),
-            "sharpe_signal": float(components.get("sharpe_signal") or 0.0),
-            "sharpe": float(components.get("sharpe") or 0.0),
-            "score": float(score),
-        }
-        x = [feat_map.get(k, 0.0) for k in feature_columns]
-        z = bias + sum(w * xi for w, xi in zip(weights, x))
-        z = max(-30.0, min(30.0, z))
-        return 1.0 / (1.0 + math.exp(-z))
-    except Exception as e:
-        logger.debug("ml calibration failed: %s", e)
-        return None
-
-
-# Schema map: how to aggregate per-module. Each entry maps a module
-# name to the trade table + columns we read.
-#
-# Module-table conventions:
-#   sniper / arbitrage / copy_trading  → soft-delete tables; have a
-#                                          'status' column we filter to
-#                                          'closed', and entry_timestamp.
-#   futures / solana                   → closed-only tables; NO 'status'
-#                                          column, and use entry_time
-#                                          / pnl_col differently.
-
-# Wave-F7 (GPT-5.6 audit per-module closure): rows tagged
-# metadata.excluded=true are poisoned/fabricated history — Solana
-# wrong-denomination fake PnL (mig 140A) and arbitrage triangular
-# phantom fills (mig 150 Part A). The dashboards already exclude them,
-# but this scorer (and meta_controller, which single-sources this
-# schema map) kept counting them — exactly how the audit's "suggested
-# Solana to_live while PF/Sharpe were strongly negative" happened.
-# Every *_trades table in _MODULE_QUERIES has a metadata JSONB column
-# (migs 006/008/009/010 + the legacy dex `trades` schema), so the
-# filter is applied uniformly.
+# Rows tagged metadata.excluded=true are fabricated or mispriced history kept
+# for audit only. No statistic may count them.
 EXCLUDED_ROW_FILTER = (
     "NOT COALESCE((metadata->>'excluded')::boolean, false) AND "
 )
+
+_EXIT = "COALESCE(exit_timestamp, entry_timestamp)"
+_IS_SIMULATED = "COALESCE(is_simulated, TRUE)"
+
+# The one description of each module's trade table, shared with
+# meta_controller, sentinel, portfolio_allocator, param_tuner and execution_quality.
+# time_col is the EXIT time: P&L belongs to the window in which it was realised.
+# Its entry_timestamp fallback covers atomic trades and failed transactions.
+# time_is_tz says whether the column is timestamptz; the others hold naive UTC.
+# sim_expr is an SQL boolean, true for paper trades.
 _MODULE_QUERIES = {
     "sniper": {
-        "table": "sniper_trades",
-        "time_col": "entry_timestamp",
-        "pnl_col": "profit_loss",
-        "has_status": True,
-        "has_is_simulated": False,
+        "table": "sniper_trades", "time_col": _EXIT,
+        "pnl_col": "profit_loss", "has_status": True, "time_is_tz": False, "sim_expr": _IS_SIMULATED,
     },
     "arbitrage": {
-        "table": "arbitrage_trades",
-        "time_col": "entry_timestamp",
-        "pnl_col": "profit_loss",
-        "has_status": True,
-        "has_is_simulated": True,
+        "table": "arbitrage_trades", "time_col": _EXIT,
+        "pnl_col": "profit_loss", "has_status": True, "time_is_tz": False, "sim_expr": _IS_SIMULATED,
     },
     "copy_trading": {
-        "table": "copytrading_trades",
-        "time_col": "entry_timestamp",
-        "pnl_col": "profit_loss",
-        "has_status": True,
-        "has_is_simulated": True,
+        "table": "copytrading_trades", "time_col": _EXIT,
+        "pnl_col": "profit_loss", "has_status": True, "time_is_tz": False, "sim_expr": _IS_SIMULATED,
     },
+    # futures_trades and solana_trades hold closed trades only: no status column.
     "futures": {
-        "table": "futures_trades",
-        "time_col": "entry_time",
-        "pnl_col": "net_pnl",
-        "has_status": False,   # every row is closed by schema
-        "has_is_simulated": True,
+        "table": "futures_trades", "time_col": "exit_time",
+        "pnl_col": "net_pnl", "has_status": False, "time_is_tz": False, "sim_expr": _IS_SIMULATED,
     },
     "solana": {
-        "table": "solana_trades",
-        "time_col": "entry_time",
-        "pnl_col": "pnl_usd",
-        "has_status": False,   # every row is closed by schema
-        "has_is_simulated": True,
+        "table": "solana_trades", "time_col": "exit_time",
+        "pnl_col": "pnl_usd", "has_status": False, "time_is_tz": True, "sim_expr": _IS_SIMULATED,
     },
     "dex": {
-        "table": "trades",
-        "time_col": "entry_timestamp",
-        "pnl_col": "profit_loss",
-        "has_status": True,
-        "has_is_simulated": False,
+        "table": "trades", "time_col": _EXIT,
+        "pnl_col": "profit_loss", "has_status": True, "time_is_tz": True,
+        "sim_expr": "(COALESCE(metadata->>'is_dry_run', 'true') <> 'false')",
     },
     "ai": {
-        "table": "ai_trades",
-        "time_col": "entry_timestamp",
-        "pnl_col": "profit_loss",
-        "has_status": True,
-        "has_is_simulated": True,
+        "table": "ai_trades", "time_col": _EXIT,
+        "pnl_col": "profit_loss", "has_status": True, "time_is_tz": False, "sim_expr": _IS_SIMULATED,
     },
 }
+EVIDENCE_DAYS = 30
+
+
+def trade_filter(schema: dict, simulated: Optional[bool] = None) -> str:
+    """WHERE condition for countable trades of one track (None = both). A failed
+    transaction that cost gas is a realised loss and counts."""
+    condition = EXCLUDED_ROW_FILTER + f"{schema['pnl_col']} IS NOT NULL"
+    if schema["has_status"]:
+        condition += (f" AND (status = 'closed' OR (status = 'failed' "
+                      f"AND {schema['pnl_col']} < 0))")
+    if simulated is not None:
+        condition += f" AND {'' if simulated else 'NOT '}{schema['sim_expr']}"
+    return condition
+
+
+async def daily_pnls(conn, schema: dict, days: int, simulated: bool) -> List[float]:
+    """Realised P&L of each day that had at least one close, oldest first."""
+    rows = await conn.fetch(
+        f"SELECT SUM({schema['pnl_col']}) AS pnl FROM {schema['table']} "
+        f"WHERE {trade_filter(schema, simulated)} "
+        f"AND {schema['time_col']} > NOW() - make_interval(days => $1) "
+        f"GROUP BY date_trunc('day', {schema['time_col']}) "
+        f"ORDER BY date_trunc('day', {schema['time_col']})", int(days))
+    return [float(r["pnl"]) for r in rows]
 
 
 async def _collect_module_inputs(
     conn, module: str, schema: dict, lookback_hours: int,
     market_btc_24h: Optional[float],
 ) -> Optional[ModuleScoreInputs]:
-    """Two DB reads per module: aggregates + per-trade pnl series.
-    Returns None on error so the rest of the tick can continue."""
+    """Aggregates, per-trade P&L (latest 500) and daily paper P&L.
+    None on a DB error, so the rest of the tick can continue."""
+    pnl, table, when = schema["pnl_col"], schema["table"], schema["time_col"]
+    where = (f"WHERE {trade_filter(schema)} "
+             f"AND {when} > NOW() - make_interval(hours => $1)")
+    live = f"NOT {schema['sim_expr']}"
     try:
-        # has_status decides whether to filter rows by status='closed'.
-        # has_is_simulated decides whether to count 'live' separately.
-        # EXCLUDED_ROW_FILTER drops metadata.excluded=true rows (poisoned /
-        # phantom history back-tagged by migs 140A/150A) from every score.
-        closed_filter = "status='closed' AND " if schema.get("has_status") else ""
-        closed_filter = EXCLUDED_ROW_FILTER + closed_filter
-        if schema["has_is_simulated"]:
-            row = await conn.fetchrow(
-                f"SELECT "
-                f"  COUNT(*) AS closed, "
-                f"  COUNT(*) FILTER (WHERE {schema['pnl_col']} > 0) AS wins, "
-                f"  COALESCE(SUM({schema['pnl_col']}), 0) AS pnl, "
-                f"  COUNT(*) FILTER (WHERE NOT is_simulated) AS live "
-                f"FROM {schema['table']} "
-                f"WHERE {closed_filter}{schema['time_col']} > NOW() - INTERVAL '{lookback_hours} hours'"
-            )
-        else:
-            # No is_simulated column — assume DRY_RUN until we can do better.
-            row = await conn.fetchrow(
-                f"SELECT "
-                f"  COUNT(*) AS closed, "
-                f"  COUNT(*) FILTER (WHERE {schema['pnl_col']} > 0) AS wins, "
-                f"  COALESCE(SUM({schema['pnl_col']}), 0) AS pnl "
-                f"FROM {schema['table']} "
-                f"WHERE {closed_filter}{schema['time_col']} > NOW() - INTERVAL '{lookback_hours} hours'"
-            )
-        if row is None:
-            return None
-        # Per-trade pnls for Sharpe. Cap at 500 rows so a heavy-volume
-        # module like sniper (10k+ closed/day) doesn't blow the
-        # response budget. The 500 most recent is a tight enough
-        # sample for stable Sharpe + light DB load.
-        try:
-            pnl_rows = await conn.fetch(
-                f"SELECT {schema['pnl_col']} AS pnl FROM {schema['table']} "
-                f"WHERE {closed_filter}{schema['time_col']} > NOW() - INTERVAL "
-                f"'{lookback_hours} hours' "
-                f"ORDER BY {schema['time_col']} DESC LIMIT 500"
-            )
-            trade_pnls = [float(r['pnl'] or 0) for r in pnl_rows]
-        except Exception as e:
-            logger.debug("trade_pnls fetch failed for %s: %s", module, e)
-            trade_pnls = []
+        row = await conn.fetchrow(
+            f"SELECT COUNT(*) AS closed, COUNT(*) FILTER (WHERE {pnl} > 0) AS wins, "
+            f"  COALESCE(SUM({pnl}), 0) AS pnl, COUNT(*) FILTER (WHERE {live}) AS live, "
+            f"  COALESCE(SUM({pnl}) FILTER (WHERE {live}), 0) AS live_pnl "
+            f"FROM {table} {where}", int(lookback_hours))
+        trades = await conn.fetch(
+            f"SELECT {pnl} AS pnl FROM {table} {where} ORDER BY {when} DESC LIMIT 500",
+            int(lookback_hours))
         return ModuleScoreInputs(
             module=module,
-            closed_trades=int(row["closed"] or 0),
-            winning_trades=int(row["wins"] or 0),
-            total_pnl_usd=float(row["pnl"] or 0),
-            total_volume_usd=0.0,  # not used by score_module yet
-            live_trades=int(row.get("live", 0) or 0) if schema["has_is_simulated"] else 0,
-            trade_pnls=trade_pnls,
+            closed_trades=int(row["closed"]),
+            winning_trades=int(row["wins"]),
+            total_pnl_usd=float(row["pnl"]),
+            live_trades=int(row["live"]),
+            live_pnl_usd=float(row["live_pnl"]),
+            trade_pnls=[float(r["pnl"]) for r in trades],
+            daily_paper_pnls=await daily_pnls(conn, schema, EVIDENCE_DAYS, simulated=True),
             btc_24h_change_pct=market_btc_24h,
         )
     except Exception as e:
-        logger.warning("collect_module_inputs(%s) failed: %s", module, e)
+        logger.warning("cannot read %s trades: %s", module, e)
         return None
 
 
@@ -252,12 +147,12 @@ async def _supersede_stale_pending(conn, ttl_minutes: int) -> int:
     """Mark pending recommendations older than ttl_minutes as superseded
     so the dashboard doesn't show stale calls to action. Returns the
     number of rows expired."""
-    cutoff = datetime.utcnow() - timedelta(minutes=ttl_minutes)
     result = await conn.execute(
         "UPDATE orchestrator_recommendations "
         "SET superseded_at = NOW() "
-        "WHERE approved IS NULL AND superseded_at IS NULL AND created_at < $1",
-        cutoff,
+        "WHERE approved IS NULL AND superseded_at IS NULL "
+        "  AND created_at < NOW() - make_interval(mins => $1)",
+        int(ttl_minutes),
     )
     # asyncpg returns "UPDATE <count>"
     try:
@@ -373,6 +268,7 @@ async def _insert_recommendation(
         "winning_trades": inputs.winning_trades,
         "total_pnl_usd": round(inputs.total_pnl_usd, 4),
         "live_trades": inputs.live_trades,
+        "live_pnl_usd": round(inputs.live_pnl_usd, 4),
         "btc_24h_change_pct": inputs.btc_24h_change_pct,
         "score": round(score_result.score, 4),
         "components": score_result.components,
@@ -392,6 +288,20 @@ async def _insert_recommendation(
     )
 
 
+async def run_breaker(db_pool) -> dict:
+    """Trip the daily-loss breaker where needed. Never raises."""
+    from .circuit_breaker import check_all_modules
+    try:
+        results = await check_all_modules(db_pool)
+    except Exception as e:
+        logger.error("circuit breaker did not run: %s", e)
+        return {"breaker_trips": 0, "breaker_errors": [str(e)]}
+    return {
+        "breaker_trips": sum(r["tripped"] for r in results),
+        "breaker_errors": [f"{r['module']}: {r['error']}" for r in results if "error" in r],
+    }
+
+
 async def run_tick(
     db_pool,
     lookback_hours: int = 24,
@@ -405,7 +315,7 @@ async def run_tick(
     re-entrant and self-contained; calling twice in parallel is safe
     but doubles DB load.
 
-    Issue 20: EVERY scored module produces exactly one current
+    EVERY scored module produces exactly one current
     recommendation row per tick — including modules with too little data
     (a 'hold' tagged not_ready) and modules whose verdict is plain 'hold'.
     Previously only sniper/solana surfaced because (a) the < min_trades
@@ -420,28 +330,8 @@ async def run_tick(
         "modules_scored": 0,
         "recommendations_inserted": 0,
         "stale_expired": 0,
-        "breaker_trips": 0,
         "errors": [],
     }
-    # Phase 4C: run the daily-loss circuit breaker BEFORE the scorer.
-    # If a module just got flipped to DRY by the breaker, the scorer's
-    # 'to_live' recommendation this tick would be moot anyway, and the
-    # operator gets a clearer audit trail when the trip event is the
-    # first thing in the log.
-    try:
-        from .circuit_breaker import check_all_modules
-        breaker_results = await check_all_modules(db_pool)
-        summary["breaker_trips"] = sum(
-            1 for r in breaker_results if r.get("tripped") is True
-        )
-        if summary["breaker_trips"]:
-            logger.critical(
-                "CIRCUIT BREAKER tick: %d module(s) tripped",
-                summary["breaker_trips"],
-            )
-    except Exception as e:
-        summary["errors"].append(f"breaker: {e}")
-
     async with db_pool.acquire() as conn:
         # 1. Expire stale pending rows first so the new pass starts clean.
         try:
@@ -451,7 +341,7 @@ async def run_tick(
         except Exception as e:
             summary["errors"].append(f"supersede: {e}")
 
-        # Wave-15: load guard budget defaults once per tick so each module
+        # Load guard budget defaults once per tick so each module
         # can derive a recommended budget_usd alongside its verdict.
         # Fail-soft: empty dict means no budgets emitted this tick.
         guard_defaults: dict = {}
@@ -488,25 +378,8 @@ async def run_tick(
                 )
             else:
                 result = score_module(inputs)
-                # ML-calibrated confidence (optional). When a trained model
-                # is on disk, multiply the hard-coded confidence by
-                # P(operator_agrees | features). Caps the result so the
-                # confidence shown in the rec reflects BOTH data sufficiency
-                # AND the model's belief that the operator will agree.
-                ml_model = _load_ml_model()
-                if ml_model is not None:
-                    p_agree = _ml_calibrated_confidence(
-                        ml_model, inputs, result.components, result.score
-                    )
-                    if p_agree is not None:
-                        raw_conf = result.confidence
-                        # Geometric mean: any side near 0 drags the product down.
-                        calibrated = math.sqrt(raw_conf * p_agree)
-                        result.components["raw_confidence"] = round(raw_conf, 3)
-                        result.components["p_agree_ml"] = round(p_agree, 3)
-                        result.confidence = round(calibrated, 3)
 
-            # Wave-15: derive a budget recommendation alongside the verdict.
+            # Derive a budget recommendation alongside the verdict.
             # The AllocationGuard reads this to set the module's live budget.
             # _compute_budget_usd returns None for not_ready modules or when
             # no static default exists (0 = unlimited), so the guard falls
@@ -566,20 +439,29 @@ async def run_loop(
     )
     while True:
         try:
-            btc_24h = None
-            if market_state_getter is not None:
-                try:
-                    btc_24h = await market_state_getter()
-                except Exception as e:
-                    logger.debug("market_state fetch failed: %s", e)
-            summary = await run_tick(
-                db_pool,
-                lookback_hours=lookback_hours,
-                recommendation_ttl_minutes=recommendation_ttl_minutes,
-                market_btc_24h=btc_24h,
-                min_trades_for_score=min_trades_for_score,
-            )
-            logger.info("tick summary: %s", summary)
+            # The breaker protects real money, so it runs even when paused.
+            breaker = await run_breaker(db_pool)
+            if (LOG_DIR / ".killswitch").exists() or is_module_paused("orchestrator_ai"):
+                logger.info("kill switch or pause is set: scoring skipped, breaker still runs")
+                STATUS.update(scoring="paused", **breaker)
+            else:
+                btc_24h = None
+                if market_state_getter is not None:
+                    try:
+                        btc_24h = await market_state_getter()
+                    except Exception as e:
+                        logger.debug("market_state fetch failed: %s", e)
+                summary = await run_tick(
+                    db_pool,
+                    lookback_hours=lookback_hours,
+                    recommendation_ttl_minutes=recommendation_ttl_minutes,
+                    market_btc_24h=btc_24h,
+                    min_trades_for_score=min_trades_for_score,
+                )
+                STATUS.update(scoring="active", **breaker, **summary)
+                logger.info("tick: %s", {**breaker, **summary})
+            STATUS["last_tick_at"] = datetime.now(timezone.utc).isoformat()
         except Exception as e:
-            logger.error("tick loop error: %s", e, exc_info=True)
+            STATUS["errors"] = [str(e)]
+            logger.error("tick failed: %s", e, exc_info=True)
         await asyncio.sleep(tick_interval_seconds)

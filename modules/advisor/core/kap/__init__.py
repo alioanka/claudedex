@@ -25,7 +25,7 @@ Operator enable flag: advisor_kap_enabled='true' in config_settings (default fal
 """
 
 from modules.advisor.core.kap.taxonomy import KapEventType, BasePolarity, TAXONOMY
-from modules.advisor.core.kap.classifier import ClassificationResult, classify, classify_batch
+from modules.advisor.core.kap.classifier import ClassificationResult, classify
 
 __all__ = [
     "KapEventType",
@@ -33,5 +33,4 @@ __all__ = [
     "TAXONOMY",
     "ClassificationResult",
     "classify",
-    "classify_batch",
 ]

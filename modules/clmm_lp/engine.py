@@ -7,11 +7,12 @@ mark-to-market every open shadow position against the HODL benchmark — IL is
 booked every cycle, never hidden — and simulate the re-range close (with its
 cost) when price exits the range or the position ages out.
 """
+import asyncio
 import json
 import logging
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 from modules.clmm_lp import fee_il_math as m
 from modules.clmm_lp.executor import ClmmExecutor
@@ -20,6 +21,7 @@ from modules.clmm_lp.pool_data import PoolDataClient, DEFAULT_DEXSCREENER_BASE
 logger = logging.getLogger("ClmmLpModule.Engine")
 
 _MAX_VOL_SAMPLES = 4000
+_USD_STABLES = {"USDC", "USDT", "DAI", "USDC.E", "USDBC", "USDE", "PYUSD", "FDUSD", "USDS"}
 
 
 async def load_config(db_pool) -> dict:
@@ -83,7 +85,7 @@ class ClmmLpEngine:
         self._last_proposed: Dict[str, float] = {}   # pool key -> monotonic ts
         self.stats = {'cycles': 0, 'proposals': 0, 'rejections': 0,
                       'open_positions': 0, 'closed_positions': 0,
-                      'last_cycle_at': None, 'last_error': None}
+                      'scorecard': {}, 'last_cycle_at': None, 'last_error': None}
 
     # ── helpers ──────────────────────────────────────────────────────────
     @staticmethod
@@ -163,6 +165,7 @@ class ClmmLpEngine:
             annual_vol=vol_info['vol'],
             fee_decay_factor=float(self.config.get('fee_decay_factor', 0.7)),
             rebalance_cost_frac=float(self.config.get('rebalance_cost_bps', 30)) / 10000.0,
+            active_liquidity=snapshot.get('active_liquidity'),
         )
         min_net = float(self.config.get('min_net_apr_pct', 10)) / 100.0
         if breakdown['net_apr'] < min_net:
@@ -223,17 +226,17 @@ class ClmmLpEngine:
             # Fee accrual only while in range, at the CURRENT pool fee run-rate.
             fees = float(row['fees_usd'] or 0)
             last_mark = row['last_marked_at'] or row['created_at']
-            dt_years = max(0.0, (now - last_mark).total_seconds()) / m.YEAR_SECONDS
+            # Whether the price stayed in range is unknown across an outage, so
+            # a gap earns no fees beyond two polls.
+            max_gap_s = 2.0 * float(self.config.get('poll_interval_s', 300))
+            dt_years = min(max(0.0, (now - last_mark).total_seconds()),
+                           max_gap_s) / m.YEAR_SECONDS
             pool_cfg = pools_by_key.get(key)
             if in_range and pool_cfg is not None and dt_years > 0:
-                conc = m.concentration_factor(
-                    min(max(price, pa * 1.000001), pb * 0.999999), pa, pb)
-                fee_apr_now = (conc
-                               * m.pool_fee_apr(snap['volume_24h_usd'],
-                                                float(pool_cfg['fee_rate_bps']) / 10000.0,
-                                                snap['tvl_usd'])
-                               * float(self.config.get('fee_decay_factor', 0.7)))
-                fees += float(row['size_usd']) * fee_apr_now * dt_years
+                fees += float(self.config.get('fee_decay_factor', 0.7)) * dt_years * m.fee_usd_per_year(
+                    liq, float(row['size_usd']), snap['volume_24h_usd'],
+                    float(pool_cfg['fee_rate_bps']) / 10000.0,
+                    snap['tvl_usd'], snap.get('active_liquidity'))
             net = fees + il
 
             buffer_frac = float(self.config.get('out_of_range_exit_buffer_pct', 2)) / 100.0
@@ -286,6 +289,14 @@ class ClmmLpEngine:
             if snap is None:
                 logger.warning("No snapshot for %s (%s)", key, self.pool_data.last_error)
                 continue
+            quote, base = str(snap['quote_symbol']).upper(), str(snap['base_symbol']).upper()
+            if quote not in _USD_STABLES or base in _USD_STABLES:
+                # The IL maths prices the range in the quote token as if it were USD.
+                logger.warning("%s is quoted %s/%s: not a volatile/USD pool, skipped",
+                               key, base, quote)
+                continue
+            snap['active_liquidity'] = await self.pool_data.active_liquidity(
+                pool['chain'], pool['pool_address'])
             snapshots[key] = snap
             samples = self._vol_samples.setdefault(key, [])
             samples.append((time.time(), snap['price']))
@@ -293,6 +304,31 @@ class ClmmLpEngine:
                 del samples[: len(samples) - _MAX_VOL_SAMPLES]
             await self._consider_pool(pool, snap)
         await self._mark_positions(snapshots, pools_by_key)
+        await self._update_scorecard()
+        card = self.stats['scorecard']
+        logger.info("tick: pools=%d/%d open=%d closed=%s realised=$%s expected=$%s",
+                    len(snapshots), len(pools), self.stats['open_positions'],
+                    card.get('closed'), card.get('realised_net_usd'),
+                    card.get('expected_net_usd'))
+
+    async def _update_scorecard(self) -> None:
+        """Did closed positions earn what the model promised at entry?"""
+        async with self.db_pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT COUNT(*) AS n, COUNT(*) FILTER (WHERE net_usd > 0) AS wins, "
+                "       COALESCE(SUM(net_usd), 0)::float AS net, "
+                "       COALESCE(SUM(expected_net_apr * size_usd * "
+                "         EXTRACT(EPOCH FROM closed_at - created_at) / $1), 0)::float AS expected "
+                "FROM clmm_shadow_positions WHERE status = 'closed'", m.YEAR_SECONDS)
+        n = row['n']
+        self.stats['scorecard'] = {
+            'closed': n, 'wins': row['wins'],
+            'realised_net_usd': round(row['net'], 2),
+            'expected_net_usd': round(row['expected'], 2),
+            'verdict': ('too few closed positions to judge' if n < 30
+                        else 'model overstates' if row['net'] < row['expected']
+                        else 'at or above model'),
+        }
 
     async def run(self) -> None:
         self.running = True
@@ -300,7 +336,6 @@ class ClmmLpEngine:
                     "live_execution_enabled=%s)",
                     self.config.get('shadow_mode', True),
                     self.config.get('live_execution_enabled', False))
-        import asyncio
         while self.running:
             try:
                 await self._cycle()

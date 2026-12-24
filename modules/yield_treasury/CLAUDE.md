@@ -112,3 +112,6 @@ calls `security/encryption` decrypt paths.
   `YIELD_TREASURY_HEALTH_PORT=8098`, `YIELD_TREASURY_DRY_RUN=true`.
 - Root `CLAUDE.md` module table + health-port map (8098 = yield_treasury);
   dashboard advice panel is an optional follow-up.
+
+With no fresh treasury snapshot, or an unknown balance or APR, the advice is
+HOLD with the reason. Production has recorded no deploy candidate so far.

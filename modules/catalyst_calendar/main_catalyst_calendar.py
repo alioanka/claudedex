@@ -13,6 +13,7 @@ Health server: port CATALYST_CALENDAR_HEALTH_PORT (default 8096).
 import asyncio
 import logging
 import os
+import signal
 import sys
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -55,13 +56,13 @@ _LAST_SUMMARY: dict = {"tick_at": None, "events_collected": 0,
                        "rows_upserted": 0, "sources": {}}
 
 
-async def _start_health_server(port: int) -> None:
+async def _start_health_server(port: int):
     """Minimal liveness/status server (fail-soft if aiohttp/port unavailable)."""
     try:
         from aiohttp import web
     except Exception as exc:
         logger.warning("health server unavailable (aiohttp import failed): %s", exc)
-        return
+        return None
 
     async def health(_req):
         return web.json_response({"status": "ok", "module": "catalyst_calendar"})
@@ -79,6 +80,7 @@ async def _start_health_server(port: int) -> None:
         logger.info("   Health server on :%d", port)
     except Exception as exc:
         logger.warning("health server bind failed on :%d (fail-soft): %s", port, exc)
+    return runner
 
 
 async def main() -> None:
@@ -110,10 +112,14 @@ async def main() -> None:
         host=db_host, port=db_port, database=db_name,
         user=db_user, password=db_pass, min_size=1, max_size=2,
     )
+    from core.heartbeat import start_heartbeat
+    from security.secrets_manager import secrets
+    start_heartbeat()
+    secrets.initialize(pool)
     logger.info(f"   DB pool connected to {db_host}:{db_port}/{db_name}")
 
     health_port = int(os.getenv('CATALYST_CALENDAR_HEALTH_PORT', '8096'))
-    await _start_health_server(health_port)
+    health = await _start_health_server(health_port)
 
     from modules.catalyst_calendar.core.calendar_engine import (
         load_calendar_config, run_loop)
@@ -131,9 +137,17 @@ async def main() -> None:
         global _LAST_SUMMARY
         _LAST_SUMMARY = s
 
+    loop_task = asyncio.ensure_future(
+        run_loop(pool, get_config=get_config, on_summary=on_summary))
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        asyncio.get_running_loop().add_signal_handler(sig, loop_task.cancel)
     try:
-        await run_loop(pool, get_config=get_config, on_summary=on_summary)
+        await loop_task
+    except asyncio.CancelledError:
+        logger.info("Catalyst Calendar stopped")
     finally:
+        if health is not None:
+            await health.cleanup()
         await pool.close()
 
 

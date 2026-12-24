@@ -42,10 +42,9 @@ statistics which accumulate over months in kap_returns — they do not exist yet
 
 Usage
 -----
-    from modules.advisor.core.kap.classifier import classify, classify_batch
+    from modules.advisor.core.kap.classifier import classify
 
     result = classify(disclosure)              # single disclosure dict
-    results = classify_batch(disclosures, config=config)   # batch + historical backfill
 
 The `disclosure` dict must contain at minimum:
     subject  : str   (KAP disclosure subject line — Turkish)
@@ -62,7 +61,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, List, Optional
 
 from modules.advisor.core.kap.taxonomy import (
     TAXONOMY,
@@ -353,13 +352,14 @@ def _call_llm_classify(
         try:
             import anthropic  # lazy import
 
-            client = anthropic.Anthropic(api_key=anthropic_key)
+            client = anthropic.Anthropic(
+                api_key=anthropic_key, timeout=30.0, max_retries=1)
             msg = client.messages.create(
                 model=model_id,
                 max_tokens=512,
                 messages=[{"role": "user", "content": prompt}],
             )
-            raw = msg.content[0].text if msg.content else ""
+            raw = next((b.text for b in msg.content if b.type == "text"), "")
             return _parse_llm_response(raw, log, disclosure_id, "anthropic")
         except Exception as exc:
             exc_str = str(exc)
@@ -567,37 +567,3 @@ def classify(
         raw_subject=subject_clean,
         disclosure_id=disc_id,
     )
-
-
-def classify_batch(
-    disclosures: List[dict],
-    config: Optional[dict] = None,
-    caller_logger: Optional[logging.Logger] = None,
-) -> Iterator[ClassificationResult]:
-    """
-    Classify a batch of disclosures (generator — yields one result per disclosure).
-
-    Suitable for historical backfill (the sibling kap_listener produces a
-    list of unclassified disclosures; pass them here).  For live ingest,
-    call `classify()` once per incoming disclosure.
-
-    Yields ClassificationResult objects in the same order as the input list.
-    Never raises — individual failures yield UNCLASSIFIED.
-
-    Parameters
-    ----------
-    disclosures : List of disclosure dicts (same schema as classify()).
-    config      : Advisor config dict.  Pass None for rule-only mode.
-    caller_logger : optional Logger.
-    """
-    log = caller_logger or logger
-    for disc in disclosures:
-        try:
-            yield classify(disc, config=config, caller_logger=log)
-        except Exception as exc:
-            log.warning(
-                "[kap.classifier] Unexpected error classifying disclosure %s: %s. "
-                "Yielding UNCLASSIFIED.",
-                disc.get("id", "?"), str(exc)[:200],
-            )
-            yield _unclassified(disc)

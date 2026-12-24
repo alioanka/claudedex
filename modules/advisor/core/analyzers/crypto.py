@@ -25,39 +25,26 @@ ADVICE-ONLY. No orders placed. analyze() never raises.
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from typing import Optional
+import threading
+import time
+from typing import Any, Optional
 
 from modules.advisor.core.base_analyzer import BaseAnalyzer
 from modules.advisor.core.models import (
     AdviceResult,
     DataSourceStatus,
-    Direction,
     Horizon,
     Market,
 )
-from modules.advisor.core.rationale_helper import build_rationale
-from modules.advisor.core.analyzers.levels import (
-    horizon_levels,
-    signal_confidence,
-)
+from modules.advisor.core.analyzers.technicals import compute_technicals, vote_direction
 
 logger = logging.getLogger("advisor.analyzer.crypto")
 
-# Horizon → number of daily bars to request from ccxt
-# ccxt fetch_ohlcv limit parameter; request extra for MA warmup
-_LOOKBACK_BARS: dict = {
-    Horizon.SHORT: 90,    # 30 day window + 60 warmup
-    Horizon.MID: 240,     # 6-month window + 60 warmup
-    Horizon.LONG: 790,    # 2-year window + 60 warmup (many exchanges cap at 1000)
-}
-
-# How many bars to keep for Kronos after technicals computed
-_RETURN_BARS: dict = {
-    Horizon.SHORT: 30,
-    Horizon.MID: 180,
-    Horizon.LONG: 730,
-}
+_KEEP_BARS: dict = {Horizon.SHORT: 30, Horizon.MID: 180, Horizon.LONG: 730}
+_FETCH_BARS = 790            # longest horizon plus indicator warm-up
+_EXCHANGE_TTL_S = 86400.0    # reload the market list daily
 
 
 class CryptoAnalyzer(BaseAnalyzer):
@@ -72,8 +59,9 @@ class CryptoAnalyzer(BaseAnalyzer):
 
     def __init__(self, config: dict, db_pool=None):
         super().__init__(config, db_pool)
-        self.last_price: dict = {}
-        self._exchange_id: str = config.get("advisor_crypto_exchange", "binance")
+        self._exchange: Any = None
+        self._exchange_key: tuple = ("", 0.0)   # (id, created)
+        self._exchange_lock = threading.Lock()  # a ccxt client is not thread-safe
 
     # ------------------------------------------------------------------
     # BaseAnalyzer contract
@@ -105,240 +93,49 @@ class CryptoAnalyzer(BaseAnalyzer):
     # ------------------------------------------------------------------
 
     async def _analyze_internal(self, symbol: str, horizon: Horizon) -> AdviceResult:
-        import asyncio
-
-        exchange_id = self.config.get("advisor_crypto_exchange", self._exchange_id)
-
-        # ccxt is sync — run in executor
-        loop = asyncio.get_event_loop()
-        signals = await loop.run_in_executor(
-            None, self._fetch_and_compute, symbol, horizon, exchange_id
-        )
-
+        bars = await asyncio.to_thread(self._load_bars, symbol)
+        signals = None if bars is None else compute_technicals(bars, _KEEP_BARS[horizon])
         if signals is None:
-            return self._error_result(
-                symbol, horizon,
-                Exception(
-                    f"ccxt ({exchange_id}) returned no OHLCV data for {symbol}"
-                )
-            )
+            raise RuntimeError(f"not enough daily history for {symbol}")
+        direction = vote_direction(
+            signals["sma_signal"], signals["rsi_signal"], signals["bb_signal"])
+        return await self._technical_result(
+            symbol, horizon, signals, direction,
+            source=self._exchange_key[0], price_decimals=8)
 
-        direction = _signals_to_direction(signals)
-        confidence = signal_confidence(signals, horizon, config=self.config)
-        entry_low, entry_high, target, stop = horizon_levels(
-            signals, direction, horizon, config=self.config, price_decimals=8
-        )
+    async def _fetch_price(self, symbol: str) -> Optional[float]:
+        def ticker():
+            with self._exchange_lock:
+                return self._client().fetch_ticker(symbol)
+        return (await asyncio.to_thread(ticker)).get("last")
 
-        # Cache last price for mark-to-market
-        self.last_price[symbol] = signals.get("close", 0)
+    def _client(self) -> Any:
+        """Shared public ccxt client. Call with the lock held."""
+        import ccxt
 
-        # LLM rationale — shared helper; rule-based fallback on any failure
-        rationale = await build_rationale(
-            symbol=symbol,
-            market=self.market,
-            horizon=horizon,
-            signals=signals,
-            direction=direction,
-            config=self.config,
-            caller_logger=self.logger,
-        )
+        wanted = str(self.config.get("advisor_crypto_exchange", "binance")).strip().lower()
+        if wanted not in ccxt.exchanges:
+            self.logger.warning("[crypto] unknown ccxt exchange %r, using binance", wanted)
+            wanted = "binance"
+        current, created = self._exchange_key
+        if self._exchange is None or current != wanted \
+                or time.monotonic() - created > _EXCHANGE_TTL_S:
+            self._exchange = getattr(ccxt, wanted)({
+                "enableRateLimit": True, "timeout": 15000,
+                "options": {"defaultType": "spot"},
+            })
+            self._exchange_key = (wanted, time.monotonic())
+        return self._exchange
 
-        model_id = self.config.get("advisor_anthropic_model", "claude-opus-4-5")
-        extra = {"klines_df": signals.get("df"), "exchange": exchange_id}
+    def _load_bars(self, symbol: str) -> Any:
+        import pandas as pd
 
-        return AdviceResult(
-            market=self.market,
-            symbol=symbol,
-            horizon=horizon,
-            direction=direction,
-            entry_low=entry_low,
-            entry_high=entry_high,
-            target_price=target,
-            stop_price=stop,
-            confidence=confidence,
-            rationale=rationale,
-            model_id=model_id,
-            data_source_status=DataSourceStatus.AVAILABLE,
-            sim_enabled=str(self.config.get("sim_default_enabled", "false")).lower() == "true",
-            sim_amount_usd=float(self.config.get("sim_default_amount_usd", 1000)),
-            extra=extra,
-        )
+        def load():
+            with self._exchange_lock:
+                rows = self._client().fetch_ohlcv(symbol, timeframe="1d", limit=_FETCH_BARS)
+            df = pd.DataFrame(
+                rows or [], columns=["timestamp", "open", "high", "low", "close", "volume"])
+            df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
+            return df.set_index("timestamp")
 
-    def _fetch_and_compute(
-        self,
-        symbol: str,
-        horizon: Horizon,
-        exchange_id: str,
-    ) -> Optional[dict]:
-        """
-        Fetch daily OHLCV from ccxt and compute technical signals.
-        Runs in executor (sync).
-
-        ccxt notes:
-        - Uses public REST only; no API key needed for fetch_ohlcv.
-        - Some exchanges cap fetch_ohlcv limit at 500 or 1000; we request
-          min(requested_bars, 1000) and accept fewer on long horizon.
-        - Partial last bar (current open candle) is stripped if volume < 30%
-          of the 5-bar average — avoids look-ahead into the current session.
-        """
-        try:
-            import ccxt
-            import pandas as pd
-        except ImportError:
-            raise RuntimeError("ccxt/pandas not installed: pip install ccxt pandas")
-
-        limit = min(_LOOKBACK_BARS[horizon], 1000)
-
-        # Instantiate exchange — public endpoints only
-        try:
-            exchange_cls = getattr(ccxt, exchange_id)
-        except AttributeError:
-            self.logger.warning(
-                f"[crypto] Unknown ccxt exchange '{exchange_id}', falling back to binance"
-            )
-            exchange_cls = ccxt.binance
-
-        exchange = exchange_cls({
-            "enableRateLimit": True,
-            "options": {"defaultType": "spot"},
-        })
-
-        try:
-            ohlcv = exchange.fetch_ohlcv(symbol, timeframe="1d", limit=limit)
-        except Exception as exc:
-            raise RuntimeError(
-                f"ccxt fetch_ohlcv failed for {symbol} on {exchange_id}: {exc}"
-            )
-        finally:
-            try:
-                exchange.close()
-            except Exception:
-                pass
-
-        if not ohlcv or len(ohlcv) < 20:
-            return None
-
-        df = pd.DataFrame(
-            ohlcv,
-            columns=["timestamp", "open", "high", "low", "close", "volume"],
-        )
-        df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
-        df = df.set_index("timestamp").sort_index()
-
-        # Drop last bar if it's the current partial candle (volume << typical)
-        if len(df) >= 7:
-            avg_vol_check = df["volume"].iloc[-6:-1].mean()
-            if avg_vol_check > 0 and df["volume"].iloc[-1] < avg_vol_check * 0.3:
-                df = df.iloc[:-1]
-
-        if len(df) < 20:
-            return None
-
-        close = df["close"]
-
-        # SMA crossover
-        sma20 = close.rolling(20).mean()
-        sma50 = close.rolling(50).mean() if len(close) >= 50 else close.rolling(20).mean()
-        sma_signal = 1 if sma20.iloc[-1] > sma50.iloc[-1] else -1
-
-        # RSI-14
-        rsi_series = _rsi(close, 14)
-        rsi_val = rsi_series.iloc[-1]
-        if rsi_val > 70:
-            rsi_signal = -1   # overbought
-        elif rsi_val < 30:
-            rsi_signal = 1    # oversold
-        else:
-            rsi_signal = 0
-
-        # Bollinger Bands (20-day, 2-sigma)
-        bb_mid = sma20
-        bb_std = close.rolling(20).std()
-        bb_upper = bb_mid + 2 * bb_std
-        bb_lower = bb_mid - 2 * bb_std
-        last_close = close.iloc[-1]
-        if last_close > bb_upper.iloc[-1]:
-            bb_signal = -1    # overextended above band
-        elif last_close < bb_lower.iloc[-1]:
-            bb_signal = 1     # below lower band — potential reversal
-        else:
-            bb_pos = (last_close - bb_lower.iloc[-1]) / (
-                bb_upper.iloc[-1] - bb_lower.iloc[-1] + 1e-10
-            )
-            bb_signal = 1 if bb_pos > 0.5 else -1
-
-        # Volume confirmation
-        avg_vol = df["volume"].rolling(20).mean().iloc[-1]
-        last_vol = df["volume"].iloc[-1]
-        vol_ratio = last_vol / max(avg_vol, 1)
-
-        # ATR-14 as a fraction of close — the volatility unit for horizon-aware
-        # levels (see analyzers/levels.py). Falls back to BB-width proxy if NaN.
-        atr_pct = _atr_pct(df["high"], df["low"], close, 14)
-
-        return_bars = _RETURN_BARS[horizon]
-        return {
-            "close": last_close,
-            "sma20": sma20.iloc[-1],
-            "sma50": sma50.iloc[-1],
-            "rsi": rsi_val,
-            "bb_upper": bb_upper.iloc[-1],
-            "bb_lower": bb_lower.iloc[-1],
-            "bb_mid": bb_mid.iloc[-1],
-            "sma_signal": sma_signal,
-            "rsi_signal": rsi_signal,
-            "bb_signal": bb_signal,
-            "vol_ratio": vol_ratio,
-            "atr_pct": atr_pct,
-            "df": df[["open", "high", "low", "close", "volume"]].tail(return_bars),
-        }
-
-
-# ---------------------------------------------------------------------------
-# Signal helpers (pure functions — identical to us_equities for consistency)
-# ---------------------------------------------------------------------------
-
-def _rsi(series, period: int = 14):
-    """Compute RSI from a pandas Series."""
-    delta = series.diff()
-    gain = (delta.where(delta > 0, 0)).rolling(period).mean()
-    loss = (-delta.where(delta < 0, 0)).rolling(period).mean()
-    rs = gain / (loss + 1e-10)
-    return 100 - (100 / (1 + rs))
-
-
-def _atr_pct(high, low, close, period: int = 14) -> Optional[float]:
-    """
-    ATR-`period` as a fraction of the last close (the volatility unit consumed by
-    levels.horizon_levels). Returns None on insufficient/NaN data so the levels
-    module falls back to the Bollinger-width proxy.
-    """
-    try:
-        import math as _math
-        prev_close = close.shift(1)
-        tr = (
-            (high - low).abs()
-            .combine((high - prev_close).abs(), max)
-            .combine((low - prev_close).abs(), max)
-        )
-        atr = tr.rolling(period).mean().iloc[-1]
-        last_close = float(close.iloc[-1])
-        if atr is None or _math.isnan(atr) or last_close <= 0:
-            return None
-        return float(atr) / last_close
-    except Exception:
-        return None
-
-
-def _signals_to_direction(signals: dict) -> Direction:
-    """Majority vote across SMA, RSI, BB signals."""
-    votes = (
-        signals["sma_signal"]
-        + signals["rsi_signal"]
-        + signals["bb_signal"]
-    )
-    if votes > 0:
-        return Direction.LONG
-    elif votes < 0:
-        return Direction.SHORT
-    return Direction.NEUTRAL
+        return self._cached_bars(symbol, load)

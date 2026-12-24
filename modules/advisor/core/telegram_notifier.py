@@ -1,53 +1,28 @@
 """
-AdvisorTelegramBot — SEPARATE Telegram bot for the advisor module.
+AdvisorTelegramBot: the advisor's own Telegram bot, separate from the trading bot.
 
-This is NOT the shared TelegramBotController used by the trading modules.
-The advisor uses its own bot token and chat ID so that:
-  - Advice messages are routed to a different chat/group than trade alerts.
-  - The advisor can be silenced/enabled independently.
-  - Keys are isolated: ADVISOR_TELEGRAM_BOT_TOKEN, ADVISOR_TELEGRAM_CHAT_ID.
+ADVISOR_TELEGRAM_BOT_TOKEN and ADVISOR_TELEGRAM_CHAT_ID come from the secrets
+manager, then advisor_config, then the environment.
 
-Bot token / chat ID resolution order (mirrors Wave-6 AI module pattern):
-  1. secrets_manager.get_async('ADVISOR_TELEGRAM_BOT_TOKEN')
-     (Docker secret -> encrypted advisor_config DB row -> env fallback)
-  2. os.getenv('ADVISOR_TELEGRAM_BOT_TOKEN')
-
-Config keys (advisor_config DB):
-  advisor_telegram_bot_token    : bot token (Secure Credentials)
-  advisor_telegram_chat_id      : target chat/group/channel ID
-  advisor_telegram_enabled      : "true" | "false" (default "true")
-  advisor_telegram_digest_hour  : int 0-23, local hour for daily digest
-  advisor_telegram_digest_tz    : IANA tz name (default "Europe/Istanbul")
-
-Message format (rich HTML):
-  Header: market emoji + symbol + direction arrow
-  Body: entry range, target, stop, confidence bar (filled blocks), horizon
-  Footer: rationale (truncated to 500 chars), model ID, timestamp
-  Kronos line: appended when kronos_signal is not None.
-
-Daily digest design:
-  - One message per market with that day's short/mid/long advice.
-  - Sent at advisor_telegram_digest_hour in digest timezone.
-  - De-dup: a set of sent advice IDs (in-memory) prevents re-sending
-    the same DB row. Reset at midnight each day.
-  - A daily portfolio + sim summary message is sent after market digests.
-  - If ADVISOR_TELEGRAM_BOT_TOKEN not set: log-only, no crash.
-
-Rate limits:
-  - 429 response triggers exponential back-off (1s→2s→4s→8s→16s, max 5
-    retries, then warns and returns False).
-  - 403/404 token errors log loud WARNING; no retry.
-  - All errors are non-fatal: the advice cycle continues.
+After each cycle the operator gets only what changed: advice whose direction is
+new, the strongest advisor_telegram_max_alerts_per_cycle (10) as full messages
+and the rest as one summary per market. Once a day, after
+advisor_telegram_digest_hour (8) in advisor_telegram_digest_tz
+(Europe/Istanbul), a digest lists the current advice of every market.
+Every failure is logged and swallowed: advice never waits on Telegram for long.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
-import time
-from datetime import datetime, timezone, timedelta
-from typing import Optional, Dict, Set
+from datetime import date, datetime, timezone
+from typing import Dict, List, Optional
+from zoneinfo import ZoneInfo
+
+import aiohttp
 
 from modules.advisor.core.models import AdviceResult, Direction, Market, Horizon
 
@@ -82,7 +57,12 @@ _EMPTY_BLOCKS = "░░░░░░░░░░"
 
 _TG_API_BASE = "https://api.telegram.org"
 _MAX_MESSAGE_LEN = 4096
-_MAX_RETRIES = 5
+_MAX_RETRIES = 4
+_MAX_WAIT_S = 60.0
+_MESSAGE_GAP_S = 1.1  # Telegram allows about one message a second per chat
+
+
+_FOOTER = "\n<i>ADVICE ONLY — no trade is executed automatically.</i>"
 
 
 def _conf_bar(conf: float, width: int = 10) -> str:
@@ -107,35 +87,35 @@ def _html(s: str) -> str:
 
 
 class AdvisorTelegramBot:
-    """
-    Telegram notifier for the advisor module.
-
-    Fully isolated from monitoring.telegram_bot (the trading-module bot).
-    Uses ADVISOR_TELEGRAM_BOT_TOKEN + ADVISOR_TELEGRAM_CHAT_ID exclusively.
-
-    send_advice(result):
-        Sends a single rich HTML message immediately. Called by AdviceEngine
-        per advice event. This is intentionally immediate (not batched) so the
-        operator gets per-event alerts when advice is produced.
-
-    send_daily_digest(advice_rows_by_market):
-        Sends one message per market with the day's short/mid/long summary.
-        De-dup: tracks sent advice IDs so the same row is never re-sent even
-        if digest is called multiple times in the same day.
-        Called by AdviceEngine once per day at advisor_telegram_digest_hour.
-
-    send_portfolio_summary(holdings, sim_summary):
-        Sends a daily portfolio value + sim P&L summary message.
-    """
+    """See the module docstring. send_cycle() is the engine's entry point,
+    send_kap_alert() the KAP worker's."""
 
     def __init__(self, config: dict):
         self.config = config
         self._token: Optional[str] = None
         self._chat_id: Optional[str] = None
-        self._enabled: bool = True
-        self._session = None       # aiohttp.ClientSession, lazy-init
-        self._sent_advice_ids: Set[int] = set()   # de-dup per-session
-        self._digest_day: Optional[int] = None    # day-of-year for nightly reset
+        self._session: Optional[aiohttp.ClientSession] = None
+        self._send_lock = asyncio.Lock()
+        self._last_digest: Optional[date] = None
+
+    @property
+    def _ready(self) -> bool:
+        enabled = str(self.config.get("advisor_telegram_enabled", "true")).lower() == "true"
+        return enabled and bool(self._token and self._chat_id)
+
+    def _int(self, key: str, default: int) -> int:
+        try:
+            return int(float(self.config.get(key, default)))
+        except (TypeError, ValueError):
+            return default
+
+    def _local_now(self) -> datetime:
+        name = self.config.get("advisor_telegram_digest_tz") or "Europe/Istanbul"
+        try:
+            return datetime.now(ZoneInfo(str(name)))
+        except Exception:
+            logger.warning("[advisor_tg] unknown timezone %r, using UTC", name)
+            return datetime.now(timezone.utc)
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -146,13 +126,6 @@ class AdvisorTelegramBot:
         Resolve bot token and chat ID.
         Returns True if fully configured, False if not (no crash on failure).
         """
-        self._enabled = str(
-            self.config.get("advisor_telegram_enabled", "true")
-        ).lower() == "true"
-        if not self._enabled:
-            logger.info("[advisor_tg] Telegram notifications disabled by config.")
-            return False
-
         self._token = await _resolve_secret(
             "ADVISOR_TELEGRAM_BOT_TOKEN",
             self.config.get("advisor_telegram_bot_token"),
@@ -172,163 +145,60 @@ class AdvisorTelegramBot:
             )
             return False
 
-        logger.info(
-            f"[advisor_tg] Configured: token=****{self._token[-4:]} "
-            f"chat={self._chat_id}"
-        )
+        # A restart later in the day must not repeat today's digest.
+        now = self._local_now()
+        if now.hour >= self._int("advisor_telegram_digest_hour", 8):
+            self._last_digest = now.date()
 
-        # Low-risk startup self-test: getMe validates the token (no message is
-        # sent to the operator). If the token is bad we log it loudly here so
-        # the failure is visible in logs/advisor/advisor_errors.log BEFORE the
-        # first advice cycle silently no-ops. getMe never triggers the 403
-        # "can't initiate conversation" case (that only happens on sendMessage
-        # to a user who hasn't pressed Start), so the most common silent-send
-        # cause is surfaced with an explicit operator hint instead.
         try:
-            session = await self._get_session()
-            if session is not None:
-                url = f"{_TG_API_BASE}/bot{self._token}/getMe"
-                async with session.get(url) as resp:
-                    if resp.status == 200:
-                        body = await resp.json()
-                        uname = (body.get("result") or {}).get("username", "unknown")
-                        logger.info(
-                            f"[advisor_tg] getMe OK: @{uname}. If advice never "
-                            f"arrives, the operator must press Start (or send any "
-                            f"message) to @{uname} so the bot may initiate the "
-                            f"chat — Telegram returns 403 'bot can't initiate "
-                            f"conversation with a user' until then."
-                        )
-                    else:
-                        b = await resp.text()
-                        logger.warning(
-                            f"[advisor_tg] getMe failed HTTP {resp.status}: "
-                            f"{b[:200]}. Token likely invalid — check "
-                            f"ADVISOR_TELEGRAM_BOT_TOKEN in Secure Credentials."
-                        )
+            async with self._get_session().get(f"{_TG_API_BASE}/bot{self._token}/getMe") as resp:
+                body = await resp.json(content_type=None)
+            if resp.status == 200:
+                name = (body.get("result") or {}).get("username", "unknown")
+                logger.info(
+                    "[advisor_tg] Connected as @%s. If no advice arrives, press Start "
+                    "in the chat with @%s: a bot cannot open a chat itself.", name, name)
+            else:
+                logger.warning(
+                    "[advisor_tg] getMe failed with HTTP %s. Check "
+                    "ADVISOR_TELEGRAM_BOT_TOKEN in Secure Credentials.", resp.status)
         except Exception as exc:
-            logger.debug(f"[advisor_tg] getMe self-test skipped: {exc}")
-
+            logger.warning("[advisor_tg] getMe failed: %s", self._redact(exc))
         return True
 
     async def close(self) -> None:
         """Close the aiohttp session if open."""
-        if self._session:
-            try:
-                await self._session.close()
-            except Exception:
-                pass
+        if self._session is not None:
+            await self._session.close()
             self._session = None
 
     # ------------------------------------------------------------------
     # Public send methods
     # ------------------------------------------------------------------
 
-    async def send_advice(self, result: AdviceResult) -> bool:
-        """
-        Send a single rich HTML advice notification immediately.
-        De-dup by advice DB id (result.extra.get('db_id')) if present.
-        Returns True if message was sent (or already sent); False on error.
-        """
-        if not self._enabled or not self._token:
-            return False
+    async def send_cycle(self, news: List[AdviceResult], published: List[AdviceResult]) -> None:
+        """Send what changed in this cycle, then the daily digest when it is due."""
+        if not self._ready:
+            return
+        news = sorted(news, key=lambda r: r.confidence, reverse=True)
+        limit = max(0, self._int("advisor_telegram_max_alerts_per_cycle", 10))
+        full = [r for r in news if r.direction != Direction.NEUTRAL][:limit]
+        shown = {id(r) for r in full}
+        messages = [_format_advice_message(r) for r in full]
+        messages += _format_digests("Changed advice", [r for r in news if id(r) not in shown])
 
-        db_id: Optional[int] = result.extra.get("db_id")
-        if db_id is not None and db_id in self._sent_advice_ids:
-            logger.debug(f"[advisor_tg] Skipping duplicate advice id={db_id}")
-            return True
-
-        msg = _format_advice_message(result)
-        ok = await self._send_text(msg)
-        if ok and db_id is not None:
-            self._sent_advice_ids.add(db_id)
-        return ok
-
-    async def send_daily_digest(
-        self,
-        advice_by_market: Dict[str, list],
-    ) -> bool:
-        """
-        Send one Telegram message per market with the day's advice summary.
-
-        advice_by_market: { market_value_str: [AdviceResult, ...] }
-        Each market produces one consolidated HTML message showing the
-        short/mid/long signals for every symbol in that market.
-
-        De-dup: advice IDs already in _sent_advice_ids are skipped.
-        _sent_advice_ids is reset at midnight (new digest_day).
-        """
-        if not self._enabled or not self._token:
-            return False
-
-        today = datetime.now(timezone.utc).timetuple().tm_yday
-        if today != self._digest_day:
-            self._digest_day = today
-            self._sent_advice_ids.clear()
-            logger.debug("[advisor_tg] De-dup set reset for new digest day")
-
-        sent_any = False
-        for market_str, results in advice_by_market.items():
-            if not results:
-                continue
-            msg = _format_market_digest(market_str, results, self._sent_advice_ids)
-            if not msg:
-                continue
-            ok = await self._send_text(msg)
-            if ok:
-                # Mark all included db_ids as sent
-                for r in results:
-                    db_id = r.extra.get("db_id")
-                    if db_id is not None:
-                        self._sent_advice_ids.add(db_id)
-                sent_any = True
-            # Small pause between market messages to avoid flooding
-            await asyncio.sleep(0.5)
-
-        return sent_any
-
-    async def send_portfolio_summary(
-        self,
-        total_value: float,
-        total_pnl: float,
-        open_sims: int,
-        sim_pnl_usd: float,
-        win_rate: float,
-    ) -> bool:
-        """
-        Send a daily portfolio + simulation summary message.
-        """
-        if not self._enabled or not self._token:
-            return False
-
-        pnl_sign = "+" if total_pnl >= 0 else ""
-        sim_sign = "+" if sim_pnl_usd >= 0 else ""
-        ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-
-        lines = [
-            "📊 <b>Daily Portfolio &amp; Sim Summary</b>",
-            "",
-            f"💼 Portfolio Value: <b>${total_value:,.2f}</b>",
-            f"  Unrealized P&amp;L: <b>{pnl_sign}${total_pnl:,.2f}</b>",
-            "",
-            "🧪 <b>Simulation Tracker</b>",
-            f"  Open positions: <b>{open_sims}</b>",
-            f"  Closed P&amp;L: <b>{sim_sign}${abs(sim_pnl_usd):,.2f}</b>",
-            f"  Win rate: <b>{win_rate:.1f}%</b>",
-            "",
-            f"<i>{ts}</i>",
-            "<i>ADVICE ONLY — no trades executed automatically.</i>",
-        ]
-        return await self._send_text("\n".join(lines))
-
-    async def send_text(self, text: str) -> bool:
-        """
-        Send arbitrary text to the advisor chat (HTML parse mode).
-        No-op if token not configured.
-        """
-        if not self._enabled or not self._token:
-            return False
-        return await self._send_text(text)
+        now = self._local_now()
+        digest_due = (self._last_digest != now.date()
+                      and now.hour >= self._int("advisor_telegram_digest_hour", 8))
+        if digest_due:
+            messages += _format_digests("Daily digest", published)
+        for message in messages:
+            if not await self._send_text(message):
+                logger.warning("[advisor_tg] message not delivered, skipping the rest "
+                               "of this cycle's messages")
+                return
+        if digest_due:
+            self._last_digest = now.date()
 
     async def send_kap_alert(
         self,
@@ -348,7 +218,7 @@ class AdvisorTelegramBot:
         price prediction and carries no market-impact score. Skips silently
         (returns False) if the bot is not configured. Fail-soft.
         """
-        if not self._enabled or not self._token:
+        if not self._ready:
             return False
         msg = _format_kap_alert(
             ticker=ticker,
@@ -366,102 +236,54 @@ class AdvisorTelegramBot:
     # Internal HTTP transport
     # ------------------------------------------------------------------
 
-    async def _get_session(self):
-        """Lazy-init aiohttp.ClientSession."""
+    def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
-            try:
-                import aiohttp
-                self._session = aiohttp.ClientSession(
-                    timeout=aiohttp.ClientTimeout(total=15)
-                )
-            except ImportError:
-                logger.error(
-                    "[advisor_tg] aiohttp not installed — cannot send Telegram messages. "
-                    "Run: pip install aiohttp"
-                )
-                return None
+            self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15))
         return self._session
 
+    def _redact(self, error: object) -> str:
+        """Client errors can quote the URL, which contains the bot token."""
+        text = f"{type(error).__name__}: {error}" if isinstance(error, Exception) else str(error)
+        return text.replace(self._token, "***") if self._token else text
+
     async def _send_text(self, text: str) -> bool:
-        """
-        POST text to Telegram sendMessage API with exponential back-off on 429.
-        Handles 403/404 with loud WARNING and no retry.
-        Returns True on success, False on failure.
-        """
-        if not self._token or not self._chat_id:
-            return False
-
-        # Telegram hard limit: 4096 chars per message
-        if len(text) > _MAX_MESSAGE_LEN:
-            text = text[:_MAX_MESSAGE_LEN - 10] + "\n<i>…</i>"
-
-        session = await self._get_session()
-        if session is None:
-            return False
-
-        url = f"{_TG_API_BASE}/bot{self._token}/sendMessage"
+        """POST sendMessage. Retries rate limits, server and network errors."""
         payload = {
             "chat_id": self._chat_id,
             "text": text,
             "parse_mode": "HTML",
             "disable_web_page_preview": True,
         }
-
-        delay = 1.0
-        for attempt in range(1, _MAX_RETRIES + 1):
-            try:
-                async with session.post(url, json=payload) as resp:
-                    if resp.status == 200:
-                        return True
-                    if resp.status == 429:
-                        body = await resp.json()
-                        retry_after = body.get("parameters", {}).get("retry_after", delay)
-                        wait = max(float(retry_after), delay)
-                        logger.warning(
-                            f"[advisor_tg] 429 rate-limit on attempt {attempt}/{_MAX_RETRIES}. "
-                            f"Waiting {wait:.1f}s…"
-                        )
-                        await asyncio.sleep(wait)
-                        delay = min(delay * 2, 60.0)
-                        continue
-                    if resp.status in (401, 403, 404):
+        url = f"{_TG_API_BASE}/bot{self._token}/sendMessage"
+        async with self._send_lock:
+            for attempt in range(_MAX_RETRIES):
+                wait = 2.0 ** attempt
+                try:
+                    async with self._get_session().post(url, json=payload) as resp:
+                        if resp.status == 200:
+                            await asyncio.sleep(_MESSAGE_GAP_S)
+                            return True
                         body = await resp.text()
-                        hint = (
-                            "Check ADVISOR_TELEGRAM_BOT_TOKEN in Secure Credentials."
-                        )
-                        # 403 with "can't initiate conversation" is the #1 cause
-                        # of a silent advisor bot: a bot may not DM a user who has
-                        # never pressed Start. Make the remedy explicit in the log.
-                        if resp.status == 403 and (
-                            "can't initiate" in body.lower()
-                            or "bot can" in body.lower()
-                        ):
-                            hint = (
-                                f"The operator must press Start (or send any "
-                                f"message) to this bot first — chat_id="
-                                f"{self._chat_id}. A bot cannot initiate a DM."
-                            )
+                    if resp.status == 429:
+                        try:
+                            asked = json.loads(body)["parameters"]["retry_after"]
+                            wait = max(wait, float(asked) + 1.0)
+                        except (KeyError, TypeError, ValueError):
+                            pass
+                    elif resp.status < 500:
                         logger.warning(
-                            f"[advisor_tg] HTTP {resp.status} — likely invalid token, "
-                            f"bot not in chat, or Start not pressed. "
-                            f"Response: {body[:200]}. {hint}"
-                        )
+                            "[advisor_tg] HTTP %s: %s. Check the bot token, the chat ID "
+                            "and that Start was pressed in the chat.",
+                            resp.status, self._redact(body)[:200])
                         return False
-                    # Other HTTP error
-                    body = await resp.text()
-                    logger.warning(f"[advisor_tg] HTTP {resp.status}: {body[:200]}")
-                    return False
-
-            except Exception as exc:
-                logger.warning(f"[advisor_tg] send attempt {attempt} failed: {exc}")
-                if attempt < _MAX_RETRIES:
-                    await asyncio.sleep(delay)
-                    delay = min(delay * 2, 30.0)
-
-        logger.error(
-            f"[advisor_tg] Failed to send message after {_MAX_RETRIES} attempts. "
-            "Check network connectivity and token validity."
-        )
+                    reason = f"HTTP {resp.status}"
+                except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                    reason = self._redact(exc)
+                if attempt + 1 == _MAX_RETRIES or wait > _MAX_WAIT_S:
+                    break
+                logger.info("[advisor_tg] %s, retrying in %.0fs", reason, wait)
+                await asyncio.sleep(wait)
+        logger.warning("[advisor_tg] giving up on a message: %s", reason)
         return False
 
 
@@ -586,86 +408,41 @@ def _format_advice_message(result: AdviceResult) -> str:
     ts = result.created_at.strftime("%Y-%m-%d %H:%M UTC")
     lines.append("")
     lines.append(
-        f"<i>{_html(result.model_id or 'unknown')} | {ts}</i>"
+        f"<i>{_html(result.model_id or 'rule-based')} | {ts}</i>"
     )
     lines.append("<i>ADVICE ONLY — no trade is executed automatically.</i>")
 
     return "\n".join(lines)
 
 
-def _format_market_digest(
-    market_str: str,
-    results: list,
-    already_sent: Set[int],
-) -> str:
-    """
-    Build a single Telegram message summarising all advice in a market for the
-    current day. Skips advice IDs already in already_sent.
-
-    Format:
-      Header: MARKET NAME
-      Per symbol (grouped): SYMBOL + dir per horizon
-      Footer: count + timestamp
-    """
-    # Group by symbol
-    by_symbol: Dict[str, Dict[str, AdviceResult]] = {}
-    for r in results:
-        db_id = r.extra.get("db_id")
-        if db_id is not None and db_id in already_sent:
-            continue
-        if r.symbol not in by_symbol:
-            by_symbol[r.symbol] = {}
-        # Keep highest-confidence per horizon
-        existing = by_symbol[r.symbol].get(r.horizon.value if hasattr(r.horizon, 'value') else r.horizon)
-        if existing is None or r.confidence > existing.confidence:
-            h = r.horizon.value if hasattr(r.horizon, "value") else r.horizon
-            by_symbol[r.symbol][h] = r
-
-    if not by_symbol:
-        return ""  # All already sent
-
-    try:
-        market_enum = Market(market_str)
-        market_label = _MARKET_EMOJI.get(market_enum, market_str.upper())
-    except ValueError:
-        market_label = market_str.upper()
-
+def _format_digests(title: str, results: List[AdviceResult]) -> List[str]:
+    """One summary per market, split between symbols where Telegram's length
+    limit requires it: a cut inside a tag makes Telegram refuse the message."""
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    lines = [
-        f"<b>{market_label}</b>",
-        f"<i>Daily digest — {today}</i>",
-        "",
-    ]
-
-    for symbol, horizons in sorted(by_symbol.items()):
-        sym_lines = [f"<b>{_html(symbol)}</b>"]
-        for h_name in ("short", "mid", "long"):
-            r = horizons.get(h_name)
-            if not r:
-                continue
-            dir_icon = {"long": "🟢", "short": "🔴", "neutral": "🟡"}.get(
-                r.direction.value if hasattr(r.direction, "value") else r.direction, "⚪"
-            )
-            dir_str = (r.direction.value if hasattr(r.direction, "value") else r.direction).upper()
-            conf_pct = round(r.confidence * 100)
-            entry_str = ""
-            if r.entry_low and r.entry_high:
-                entry_str = f"  entry {_fmt_price(r.entry_low)}–{_fmt_price(r.entry_high)}"
-            sym_lines.append(
-                f"  {h_name.capitalize()}: {dir_icon} <b>{dir_str}</b> "
-                f"({conf_pct}%){entry_str}"
-            )
-            if r.target_price:
-                sym_lines.append(f"    Target {_fmt_price(r.target_price)}")
-        lines.extend(sym_lines)
-        lines.append("")
-
-    count = sum(len(v) for v in by_symbol.values())
-    ts = datetime.now(timezone.utc).strftime("%H:%M UTC")
-    lines.append(f"<i>{count} signal(s) | {ts}</i>")
-    lines.append("<i>ADVICE ONLY — no trade is executed automatically.</i>")
-
-    return "\n".join(lines)
+    messages = []
+    for market in Market:
+        by_symbol: Dict[str, List[AdviceResult]] = {}
+        for result in results:
+            if result.market == market:
+                by_symbol.setdefault(result.symbol, []).append(result)
+        head = f"<b>{_MARKET_EMOJI.get(market, market.value)}</b>\n<i>{title} — {today}</i>\n"
+        text = head
+        for symbol, items in sorted(by_symbol.items()):
+            block = f"\n<b>{_html(symbol)}</b>\n"
+            for r in items:
+                line = (f"  {r.horizon.value.capitalize()}: {_DIRECTION_EMOJI[r.direction]} "
+                        f"({round(r.confidence * 100)}%)")
+                if r.target_price is not None and r.direction != Direction.NEUTRAL:
+                    line += (f"  target {_fmt_price(r.target_price)}"
+                             f", stop {_fmt_price(r.stop_price)}")
+                block += line + "\n"
+            if len(text) + len(block) + len(_FOOTER) > _MAX_MESSAGE_LEN:
+                messages.append(text + _FOOTER)
+                text = head
+            text += block
+        if by_symbol:
+            messages.append(text + _FOOTER)
+    return messages
 
 
 # ---------------------------------------------------------------------------
@@ -691,9 +468,8 @@ async def _resolve_secret(
             if val:
                 return val
         except Exception as exc:
-            logger.debug(
-                f"[advisor_tg] secrets_manager lookup failed for {env_key}: {exc}"
-            )
+            logger.warning("[advisor_tg] secret lookup failed for %s: %s",
+                           env_key, type(exc).__name__)
 
     if config_value and str(config_value).strip():
         return config_value

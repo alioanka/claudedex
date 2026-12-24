@@ -6,8 +6,8 @@ Pattern mirrors FuturesConfigManager (config/futures_config_manager.py):
     WHERE config_type = 'advisor_config'
   - Casts value by value_type (boolean, integer, float, string, json).
   - Returns dict for use by AdviceEngine, analyzers, risk engine, etc.
-  - No live-reload (module restarts pick up new config); future wave may
-    add hot-reload if operator demand warrants.
+  - main_advisor reloads it before every cycle, so changes need no restart
+    (except the Kronos keys, which are read at start).
 
 Key inventory (seeded by migration 058):
   Core
@@ -35,7 +35,7 @@ Key inventory (seeded by migration 058):
     advisor_crypto_exchange        : ccxt exchange id (default "binance")
     advisor_bist_data_source       : "yfinance" | "matriks" | ""
     advisor_fx_data_source         : "yfinance" | "alphavantage" | "stooq" | ""
-    advisor_midas_data_source      : "tefas_scrape" | "manual" | ""
+    advisor_midas_data_source      : "tefas_crawler" | "tefasfon" | "fonoloji" | "manual" | "" (automatic)
 
   Telegram (separate bot)
     advisor_telegram_enabled       : bool
@@ -54,6 +54,7 @@ Key inventory (seeded by migration 058):
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any, Dict, Optional
 
@@ -64,7 +65,7 @@ ADVISOR_CONFIG_TYPE = "advisor_config"
 
 # Fallback defaults (used when key is missing from DB)
 DEFAULTS: Dict[str, Any] = {
-    "advisor_anthropic_model": "claude-opus-4-5",
+    "advisor_anthropic_model": "claude-opus-4-8",
     "enabled_markets": "crypto,us_equities",
     "enabled_horizons": "short,mid,long",
     "run_interval_minutes": "60",
@@ -105,11 +106,8 @@ DEFAULTS: Dict[str, Any] = {
     "advisor_discovery_bist_sort_by": "roe",
     "advisor_discovery_bist_sort_order": "desc",
     "advisor_discovery_bist_screener_limit": "30",
-    # BIST / FX universe scan (migrations 078 + 083). BIST default 'auto' =
-    # Fonoloji live /stocks/list when a key is present (auto-prefer), else
-    # watchlist-only — matches the migration-083 DB seed. An explicit
-    # 'watchlist' row is an operator opt-out and is honored.
-    "advisor_bist_universe": "auto",
+    # BIST / FX universe scan. 'watchlist' scans the watchlist only.
+    "advisor_bist_universe": "bist50",
     "advisor_bist_universe_custom": "",
     "advisor_fx_universe": "watchlist",
     "advisor_fx_universe_custom": "",
@@ -131,64 +129,40 @@ DEFAULTS: Dict[str, Any] = {
 
 
 class AdvisorConfigManager:
-    """Loads advisor_config rows from config_settings table."""
+    """Loads advisor_config rows from the config_settings table."""
 
-    def __init__(self, db_pool=None):
+    def __init__(self, db_pool):
         self.db_pool = db_pool
-        self._config: Dict[str, str] = dict(DEFAULTS)
 
-    async def load(self) -> Dict[str, Any]:
-        """
-        Load config from DB. Falls back to DEFAULTS for any missing key.
-        Always returns a usable dict even if DB is unreachable.
-        """
-        if self.db_pool is None:
-            logger.warning("[config] No DB pool — using default advisor config.")
-            return dict(self._config)
-
+    async def load(self) -> Optional[Dict[str, Any]]:
+        """DEFAULTS overlaid with the stored rows, or None when the database
+        cannot be read (the caller keeps what it has)."""
         try:
-            async with self.db_pool.acquire() as conn:
-                rows = await conn.fetch(
-                    "SELECT key, value, value_type "
-                    "FROM config_settings WHERE config_type=$1",
-                    ADVISOR_CONFIG_TYPE,
-                )
-            db_values = {r["key"]: (r["value"], r.get("value_type", "string"))
-                         for r in rows}
-
-            # Merge: DB wins over defaults
-            merged = dict(DEFAULTS)
-            for key, (raw_value, vtype) in db_values.items():
-                merged[key] = _cast(key, raw_value, vtype)
-
-            self._config = merged
-            logger.info(
-                f"[config] Loaded {len(db_values)} advisor_config keys from DB."
-            )
+            rows = await self.db_pool.fetch(
+                "SELECT key, value, value_type FROM config_settings WHERE config_type=$1",
+                ADVISOR_CONFIG_TYPE)
         except Exception as exc:
-            logger.error(
-                f"[config] Failed to load advisor_config from DB: {exc}. "
-                "Using defaults."
-            )
-
-        return dict(self._config)
-
-    def get(self, key: str, default: Any = None) -> Any:
-        return self._config.get(key, default if default is not None else DEFAULTS.get(key))
+            logger.error("[config] could not load advisor_config: %s", exc)
+            return None
+        return {**DEFAULTS, **{r["key"]: _cast(r["key"], r["value"], r["value_type"])
+                               for r in rows}}
 
 
 def _cast(key: str, value: str, vtype: str) -> Any:
-    """Cast a raw string config value to the appropriate Python type."""
+    """Cast a stored string to its declared type. A row that is empty or does
+    not parse falls back to the default instead of crashing a cycle later."""
+    vtype = (vtype or "string").lower()
     try:
-        if vtype == "boolean":
-            return value.lower() in ("true", "1", "yes")
-        if vtype == "integer":
-            return int(value)
-        if vtype == "float":
+        if vtype in ("boolean", "bool"):
+            return str(value).strip().lower() in ("true", "1", "yes", "on")
+        if vtype in ("integer", "int"):
+            return int(float(value))
+        if vtype in ("float", "number"):
             return float(value)
         if vtype == "json":
-            import json
             return json.loads(value)
-        return value  # string
-    except Exception:
-        return value
+        return value or ""
+    except (TypeError, ValueError):
+        if value:
+            logger.warning("[config] %s=%r is not a valid %s", key, value, vtype)
+        return DEFAULTS.get(key, "")

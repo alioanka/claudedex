@@ -124,16 +124,14 @@ def _fetch_ccxt_movers(exchange_id: str, universe_cap: int) -> List[DiscoveryCan
         logger.warning("[discovery.crypto] ccxt not installed.")
         return []
 
-    try:
-        exchange_cls = getattr(ccxt, exchange_id)
-    except AttributeError:
-        logger.warning(
-            "[discovery.crypto] unknown exchange '%s', using binance.", exchange_id
-        )
-        exchange_cls = ccxt.binance
+    if exchange_id not in ccxt.exchanges:
+        logger.warning("[discovery.crypto] unknown exchange %r, using binance.", exchange_id)
+        exchange_id = "binance"
+    exchange_cls = getattr(ccxt, exchange_id)
 
     exchange = exchange_cls({
         "enableRateLimit": True,
+        "timeout": 15000,
         "options": {"defaultType": "spot"},
     })
 
@@ -142,45 +140,35 @@ def _fetch_ccxt_movers(exchange_id: str, universe_cap: int) -> List[DiscoveryCan
         tickers = exchange.fetch_tickers()
     except Exception as exc:
         logger.warning("[discovery.crypto] fetch_tickers failed: %s", exc)
-        try:
-            exchange.close()
-        except Exception:
-            pass
         return []
 
-    try:
-        for sym, t in tickers.items():
-            if not sym or "/" not in sym:
-                continue
-            base, _, quote = sym.partition("/")
-            # strip any ccxt settlement suffix (e.g. ':USDT' on swaps)
-            quote = quote.split(":")[0].upper()
-            if quote not in _ACCEPT_QUOTES:
-                continue
+    for sym, t in tickers.items():
+        if not sym or "/" not in sym:
+            continue
+        base, _, quote = sym.partition("/")
+        # strip any ccxt settlement suffix (e.g. ':USDT' on swaps)
+        quote = quote.split(":")[0].upper()
+        if quote not in _ACCEPT_QUOTES:
+            continue
 
-            pct = t.get("percentage")
-            last = t.get("last") or t.get("close")
-            qv = t.get("quoteVolume")
-            bv = t.get("baseVolume")
-            if qv is None and bv is not None and last:
-                try:
-                    qv = float(bv) * float(last)
-                except (TypeError, ValueError):
-                    qv = None
+        pct = t.get("percentage")
+        last = t.get("last") or t.get("close")
+        qv = t.get("quoteVolume")
+        bv = t.get("baseVolume")
+        if qv is None and bv is not None and last:
+            try:
+                qv = float(bv) * float(last)
+            except (TypeError, ValueError):
+                qv = None
 
-            out.append(DiscoveryCandidate(
-                symbol=f"{base}/{quote}",
-                market="crypto",
-                source=f"ccxt:{exchange_id}",
-                price=_f(last),
-                change_pct_24h=_f(pct),
-                quote_volume=_f(qv),
-            ))
-    finally:
-        try:
-            exchange.close()
-        except Exception:
-            pass
+        out.append(DiscoveryCandidate(
+            symbol=f"{base}/{quote}",
+            market="crypto",
+            source=f"ccxt:{exchange_id}",
+            price=_f(last),
+            change_pct_24h=_f(pct),
+            quote_volume=_f(qv),
+        ))
 
     # Pre-trim the universe by volume so we never rank tens of thousands of rows.
     out.sort(key=lambda c: (c.quote_volume or 0.0), reverse=True)

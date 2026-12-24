@@ -22,9 +22,8 @@ Gates (all configurable via advisor_config DB keys):
 from __future__ import annotations
 
 import logging
-from typing import Optional
 
-from modules.advisor.core.models import AdviceResult, DataSourceStatus, Direction
+from modules.advisor.core.models import AdviceResult, DataSourceStatus
 
 logger = logging.getLogger("advisor.risk_engine")
 

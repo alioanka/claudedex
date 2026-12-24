@@ -146,7 +146,9 @@ class BaseModule(ABC):
         async def wrapped_start(self, *args, **kwargs):
             try:
                 from core.dry_run import start_killswitch_poller
+                from core.heartbeat import start_heartbeat
                 start_killswitch_poller()
+                start_heartbeat()
             except Exception as e:
                 self.logger.warning(f"failed to start killswitch poller: {e}")
             result = await original_start(self, *args, **kwargs)
@@ -196,6 +198,7 @@ class BaseModule(ABC):
 
         self._running = False
         self._tasks: List[asyncio.Task] = []
+        self._alert_tasks: set = set()
         self._lock = asyncio.Lock()
 
     @property
@@ -376,12 +379,6 @@ class BaseModule(ABC):
             if self.metrics.total_trades > 0:
                 self.metrics.win_rate = self.metrics.winning_trades / self.metrics.total_trades
 
-            # Calculate profit factor
-            total_wins = self.metrics.winning_trades * abs(self.metrics.realized_pnl / max(self.metrics.total_trades, 1))
-            total_losses = self.metrics.losing_trades * abs(self.metrics.realized_pnl / max(self.metrics.total_trades, 1))
-            if total_losses > 0:
-                self.metrics.profit_factor = total_wins / total_losses
-
         except Exception as e:
             self.logger.error(f"Error updating metrics: {e}")
 
@@ -395,9 +392,9 @@ class BaseModule(ABC):
         """Disable the module"""
         async with self._lock:
             self.config.enabled = False
-            if self.is_running:
-                await self.stop()
-            self.logger.info(f"Module {self.name} disabled")
+        if self.is_running:  # outside the lock: stop() may take it
+            await self.stop()
+        self.logger.info(f"Module {self.name} disabled")
 
     async def pause(self):
         """Pause module operations"""
@@ -453,7 +450,7 @@ class BaseModule(ABC):
 
             # Check if module is responsive
             if self.is_running:
-                positions = await asyncio.wait_for(self.get_positions(), timeout=5.0)
+                await asyncio.wait_for(self.get_positions(), timeout=5.0)
                 return True
 
             return True
@@ -475,8 +472,10 @@ class BaseModule(ABC):
         self.logger.error(f"Module error: {error}", exc_info=True)
 
         if self.alerts:
-            asyncio.create_task(self.alerts.send_alert(
+            task = asyncio.create_task(self.alerts.send_alert(
                 title=f"Module Error: {self.name}",
                 message=str(error),
                 severity="high"
             ))
+            self._alert_tasks.add(task)  # the loop only keeps a weak reference
+            task.add_done_callback(self._alert_tasks.discard)

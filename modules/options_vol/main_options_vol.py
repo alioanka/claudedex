@@ -54,13 +54,6 @@ logger.addHandler(error_handler)
 console = logging.StreamHandler()
 console.setFormatter(log_formatter)
 logger.addHandler(console)
-for sub in ("OptionsVolModule.Deribit", "OptionsVolModule.Executor",
-            "OptionsVolModule.Exposure"):
-    sub_logger = logging.getLogger(sub)
-    sub_logger.setLevel(logging.INFO)
-    sub_logger.addHandler(main_handler)
-    sub_logger.addHandler(error_handler)
-    sub_logger.addHandler(console)
 
 from modules.options_vol.deribit_client import DeribitPublicClient, DEFAULT_BASE_URL  # noqa: E402
 from modules.options_vol.hedge_advisor import (  # noqa: E402
@@ -160,9 +153,14 @@ class OptionsVolEngine:
         self.executor.config = self.config
 
         # 1. Fleet exposure (the reason this module exists)
+        live = (not self.config.get('shadow_mode', True)
+                and bool(self.config.get('live_execution_enabled', False))
+                and not self.module_dry_run)
         exposure = await get_fleet_net_delta_usd(
-            self.db_pool, fleet_beta=float(self.config.get('fleet_beta', 1.0)))
+            self.db_pool, fleet_beta=float(self.config.get('fleet_beta', 1.0)), live_only=live)
         net_delta = exposure['net_delta_usd'] if exposure else None
+        if live and net_delta is not None:
+            net_delta -= await self.executor.live_hedged_delta_usd()
         self.stats['last_net_delta_usd'] = net_delta
 
         now = datetime.now(timezone.utc)
@@ -212,10 +210,15 @@ class OptionsVolEngine:
                 chain=chain, surface=surface, index_price=index_price,
                 fleet_net_delta_usd=net_delta, rv=rv, cfg=self.config)
             if advisory is None:
-                logger.info(f"[{currency}] no hedge needed "
-                            f"(net_delta=${net_delta:.0f}, threshold="
-                            f"${float(self.config.get('hedge_delta_threshold_usd', 1000)):.0f})")
+                threshold = float(self.config.get('hedge_delta_threshold_usd', 1000))
+                why = ("no hedge needed" if net_delta <= threshold
+                       else "hedge wanted, but no put is liquid enough in the tenor window")
+                logger.info(f"[{currency}] {why} "
+                            f"(net_delta=${net_delta:.0f}, threshold=${threshold:.0f})")
                 continue
+            if not advisory['executable']:
+                logger.info(f"[{currency}] advice only: {advisory['contracts']} contracts is "
+                            f"below the exchange minimum of {advisory['min_contracts']}")
             self.stats['advisories'] += 1
             structure_id = new_structure_id()
             for leg in advisory['legs']:
@@ -307,6 +310,8 @@ async def main():
         module_dry_run = resolve_module_dry_run('options_vol', default=True)
         logger.info(f"   DRY_RUN (resolved per-module): {module_dry_run}")
         start_killswitch_poller()
+        from core.heartbeat import start_heartbeat
+        start_heartbeat()
     except Exception as e:
         logger.warning(f"   Could not resolve DRY_RUN / start killswitch poller: {e}")
 
@@ -373,4 +378,7 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:  # how main.py stops a module; main() has cleaned up
+        pass

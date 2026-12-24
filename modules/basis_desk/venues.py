@@ -13,8 +13,9 @@ fractions per funding interval; we convert to bps (rate * 1e4).
 """
 
 import logging
+import time
 from dataclasses import dataclass
-from typing import Dict, Iterable, Optional
+from typing import Dict, Iterable, Optional, Tuple
 
 import aiohttp
 
@@ -30,6 +31,23 @@ class VenueQuote:
     funding_bps: float   # signed, per funding interval
     perp_price: float    # mark price
     spot_price: float    # spot last price
+    interval_hours: float = 8.0  # venues use 1, 2, 4 and 8 hour funding
+
+
+# {base_url: (monotonic time, {symbol: hours})}; Binance lists only the symbols
+# that differ from 8 hours, on a separate endpoint that rarely changes.
+_binance_intervals: Dict[str, Tuple[float, Dict[str, float]]] = {}
+
+
+async def _binance_funding_hours(base_url: str) -> Dict[str, float]:
+    cached = _binance_intervals.get(base_url)
+    if cached and time.monotonic() - cached[0] < 3600:
+        return cached[1]
+    rows = await _get_json(f'{base_url}/fapi/v1/fundingInfo')
+    hours = {r['symbol']: float(r['fundingIntervalHours'])
+             for r in rows if r.get('fundingIntervalHours')}
+    _binance_intervals[base_url] = (time.monotonic(), hours)
+    return hours
 
 
 async def _get_json(url: str, params: Optional[dict] = None):
@@ -58,6 +76,9 @@ class BybitPublicClient:
                                    {'category': 'linear'})
             spot = await _get_json(f'{self.base_url}/v5/market/tickers',
                                    {'category': 'spot'})
+            for body in (perp, spot):
+                if body.get('retCode') != 0:
+                    raise RuntimeError(f"retCode {body.get('retCode')}: {body.get('retMsg')}")
         except Exception as e:
             self.last_error = f'{type(e).__name__}: {e}'
             logger.warning('bybit fetch failed (fail-soft): %s', self.last_error)
@@ -80,8 +101,8 @@ class BybitPublicClient:
             mark = _f(t.get('markPrice')) or _f(t.get('lastPrice'))
             if rate is None or not mark or mark <= 0:
                 continue
-            out[sym] = VenueQuote('bybit', sym, rate * 10000.0, mark,
-                                  spot_px[sym])
+            out[sym] = VenueQuote('bybit', sym, rate * 10000.0, mark, spot_px[sym],
+                                  _f(t.get('fundingIntervalHour')) or 8.0)
         return out
 
 
@@ -98,6 +119,7 @@ class BinancePublicClient:
         try:
             perp = await _get_json(f'{self.fapi_base_url}/fapi/v1/premiumIndex')
             spot = await _get_json(f'{self.spot_base_url}/api/v3/ticker/price')
+            hours = await _binance_funding_hours(self.fapi_base_url)
         except Exception as e:
             self.last_error = f'{type(e).__name__}: {e}'
             logger.warning('binance fetch failed (fail-soft): %s', self.last_error)
@@ -120,8 +142,8 @@ class BinancePublicClient:
             mark = _f(t.get('markPrice'))
             if rate is None or not mark or mark <= 0:
                 continue
-            out[sym] = VenueQuote('binance', sym, rate * 10000.0, mark,
-                                  spot_px[sym])
+            out[sym] = VenueQuote('binance', sym, rate * 10000.0, mark, spot_px[sym],
+                                  hours.get(sym, 8.0))
         return out
 
 

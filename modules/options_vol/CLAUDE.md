@@ -40,6 +40,16 @@ genuinely skeptical territory:
 is owned by the orchestrator agent). Health server on port **8097**
 (env override: `OPTIONS_VOL_HEALTH_PORT`).
 
+## Sizing and pricing rules
+- Delta and IV use each expiry's own forward (`underlying_price`), not the index.
+- Buys are priced at the ask, sells at the bid. Both collar legs share an expiry.
+- Deribit's minimum is 0.1 BTC / 1 ETH. The default $25 premium cap is usually far
+  below that, so advice is marked `below_min_order_size` and cannot be sent. Live
+  sizes round DOWN to whole lots.
+- Shadow mode hedges the whole book. Live mode counts live positions only and
+  subtracts the delta of hedges already held.
+- Unreadable exposure means no advice, not zero exposure.
+
 ## LIVE-execution gate (ALL required before any real Deribit order)
 ```
 side == 'BUY'                       (SELL legs are ALWAYS record-only)
@@ -109,5 +119,5 @@ Any gate failing → simulated row with `skip_reason`; no order.
 ## Isolation
 Does NOT import or modify any trading module's engine/executor. Reuses
 read-only: `core/dry_run.py`, `core/risk_manager.py`,
-`core/allocation_guard.get_all_committed`, `security/secrets_manager.py`.
+`core/allocation_guard` (position-table map), `security/secrets_manager.py`.
 Config: `options_vol` rows only. No LLM spend anywhere in this module.

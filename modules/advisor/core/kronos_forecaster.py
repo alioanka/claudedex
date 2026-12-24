@@ -46,6 +46,7 @@ continues LLM+technicals-only. No forecast is ever fabricated.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from pathlib import Path
@@ -171,7 +172,8 @@ class KronosForecaster:
             return False
 
         try:
-            self._predictor = _load_predictor(
+            self._predictor = await asyncio.to_thread(
+                _load_predictor,
                 model_dir=model_dir,
                 tokenizer_path=self._tokenizer_path,
                 variant=self._variant,
@@ -224,18 +226,12 @@ class KronosForecaster:
             return None
 
         try:
-            return _run_inference(self._predictor, df_klines, self._pred_len)
+            return await asyncio.to_thread(
+                _run_inference, self._predictor, df_klines, self._pred_len)
         except Exception as exc:
             logger.warning("[kronos] Inference error: %s", exc)
             logger.debug("[kronos] Inference traceback:", exc_info=True)
             return None
-
-    async def predict_batch(self, dfs: list) -> list:
-        """Run inference on multiple DataFrames; returns list of float|None."""
-        results = []
-        for df in dfs:
-            results.append(await self.predict(df))
-        return results
 
     # ------------------------------------------------------------------
     # Observability
@@ -357,11 +353,8 @@ def _prepare_ohlcv(df_klines, max_history: int):
 
     required = ["open", "high", "low", "close"]
     if not all(c in df.columns for c in required):
-        # Wave-F6: some analyzers hand Kronos a close-only frame (e.g. NAV or
-        # degraded BIST sources). Synthesise the missing OHLC columns from
-        # close instead of raising 1,650 errors/run: open = previous close,
-        # high/low = envelope of open/close. Degenerate but shape-valid for
-        # the forecaster; genuinely close-less frames still raise.
+        # Close-only series (fund NAV): open = previous close, high/low =
+        # envelope of the two.
         if "close" not in df.columns:
             raise ValueError(
                 f"klines missing OHLC columns; have {list(df.columns)}"

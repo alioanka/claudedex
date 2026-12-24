@@ -1,7 +1,7 @@
-"""Read-only Polymarket Gamma API client. No key, no on-chain risk.
+"""Read-only Polymarket market data: Gamma API + public CLOB order books.
 
-Fetches active markets + YES/NO prices + volume/liquidity from
-https://gamma-api.polymarket.com. Cached, rate-limited, fail-soft:
+Markets, events and resolutions come from Gamma; executable prices come from
+the CLOB `/books` endpoint. No key, no on-chain risk. Cached, rate-limited, fail-soft:
 every network/parse error returns [] / None and the caller's loop continues.
 
 Self-test (offline, uses the static fixture):
@@ -12,11 +12,19 @@ import asyncio
 import json
 import logging
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
+
+import aiohttp
+
+from modules.polymarket.pricing import FALLBACK_FEE, Fee, parse_levels
 
 logger = logging.getLogger("PolymarketModule.Gamma")
 
 DEFAULT_GAMMA_BASE_URL = "https://gamma-api.polymarket.com"
+DEFAULT_CLOB_BASE_URL = "https://clob.polymarket.com"
+_BOOKS_PER_REQUEST = 500
+_IDS_PER_REQUEST = 50
+_MAX_OFFSET = 2000  # a narrow category filter must not page the whole exchange
 
 
 def _as_float(value: Any) -> Optional[float]:
@@ -42,6 +50,30 @@ def _as_list(value: Any) -> Optional[list]:
         except (ValueError, TypeError):
             return None
         return parsed if isinstance(parsed, list) else None
+    return None
+
+
+def parse_fee(raw: Dict[str, Any]) -> Fee:
+    """Taker fee of a Gamma market. A market that charges fees but has no
+    readable schedule gets the highest published rate, never zero."""
+    if not raw.get("feesEnabled"):
+        return Fee()
+    schedule = raw.get("feeSchedule")
+    schedule = schedule if isinstance(schedule, dict) else {}
+    rate = _as_float(schedule.get("rate"))
+    exponent = _as_float(schedule.get("exponent"))
+    return Fee(FALLBACK_FEE.rate if rate is None else rate,
+               FALLBACK_FEE.exponent if exponent is None else exponent)
+
+
+def final_yes_price(market: Dict[str, Any]) -> Optional[float]:
+    """Payout of one YES share once the market has RESOLVED, else None."""
+    if not market["closed"] or market["resolution_status"] not in ("", "resolved"):
+        return None  # open, or the outcome is still proposed/disputed
+    for payout in (0.0, 0.5, 1.0):
+        if abs(market["yes_price"] - payout) < 1e-3 \
+                and abs(market["no_price"] - (1.0 - payout)) < 1e-3:
+            return payout
     return None
 
 
@@ -103,6 +135,14 @@ def parse_market(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         # Creation timestamp (ISO string) — lets strategies verify a market is
         # actually NEW instead of merely re-entering the top-volume window.
         "created_at": raw.get("createdAt") or raw.get("startDate"),
+        "fee": parse_fee(raw),
+        "tick_size": _as_float(raw.get("orderPriceMinTickSize")) or 0.01,
+        "min_shares": _as_float(raw.get("orderMinSize")) or 5.0,
+        "neg_risk": bool(raw.get("negRisk", False)),
+        "accepting_orders": raw.get("acceptingOrders") is not False,
+        "closed_at": raw.get("closedTime"),
+        "resolution_status": str(raw.get("umaResolutionStatus")
+                                 or raw.get("resolutionStatus") or "").lower(),
         "active": bool(raw.get("active", False)),
         "closed": bool(raw.get("closed", False)),
     }
@@ -115,11 +155,13 @@ class GammaClient:
         self,
         base_url: str = DEFAULT_GAMMA_BASE_URL,
         *,
+        clob_base_url: str = DEFAULT_CLOB_BASE_URL,
         timeout_s: float = 10.0,
         cache_ttl_s: float = 30.0,
         max_requests_per_minute: int = 30,
     ):
         self.base_url = (base_url or DEFAULT_GAMMA_BASE_URL).rstrip("/")
+        self.clob_base_url = (clob_base_url or DEFAULT_CLOB_BASE_URL).rstrip("/")
         self.timeout_s = timeout_s
         self.cache_ttl_s = cache_ttl_s
         self.max_requests_per_minute = max(1, int(max_requests_per_minute))
@@ -136,39 +178,39 @@ class GammaClient:
             await asyncio.sleep(max(wait, 0.05))
         self._request_times.append(time.monotonic())
 
-    async def _get_json(self, path: str, params: Dict[str, Any]) -> Optional[Any]:
-        """One GET. Returns parsed JSON or None. Never raises."""
-        query = "&".join(f"{k}={v}" for k, v in sorted(params.items()))
-        cache_key = f"{path}?{query}"
-        cached = self._cache.get(cache_key)
-        if cached and (time.monotonic() - cached[0]) < self.cache_ttl_s:
-            return cached[1]
-        try:
-            import aiohttp  # lazy: module stays importable without aiohttp
-        except ImportError:
-            self.last_error = "aiohttp not installed"
-            return None
+    async def _request(self, method: str, url: str, **kwargs) -> Optional[Any]:
+        """One HTTP call. Parsed JSON or None. Never raises."""
         await self._throttle()
-        url = f"{self.base_url}{path}"
         try:
             timeout = aiohttp.ClientTimeout(total=self.timeout_s)
             async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.get(url, params=params) as resp:
+                async with session.request(method, url, **kwargs) as resp:
                     if resp.status != 200:
-                        self.last_error = f"HTTP {resp.status} on {path}"
-                        logger.warning("Gamma %s -> HTTP %s", path, resp.status)
+                        self.last_error = f"HTTP {resp.status} on {url}"
+                        logger.warning("%s %s -> HTTP %s", method, url, resp.status)
                         return None
                     payload = await resp.json(content_type=None)
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:  # fail-soft: any network/parse error -> None
+        except Exception as e:
             self.last_error = f"{type(e).__name__}: {e}"
-            logger.warning("Gamma fetch failed (%s): %s", path, self.last_error)
+            logger.warning("fetch failed (%s): %s", url, self.last_error)
             return None
         self.last_error = None
         self.last_fetch_at = time.time()
+        return payload
+
+    async def _get_json(self, path: str, params: Dict[str, Any]) -> Optional[Any]:
+        """One cached Gamma GET. A list value repeats the parameter."""
+        cache_key = f"{path}?{sorted(params.items())}"
+        cached = self._cache.get(cache_key)
+        if cached and (time.monotonic() - cached[0]) < self.cache_ttl_s:
+            return cached[1]
+        query = [(k, str(v)) for k, vs in params.items()
+                 for v in (vs if isinstance(vs, list) else [vs])]
+        payload = await self._request("GET", f"{self.base_url}{path}", params=query)
+        if payload is None:
+            return None
         self._cache[cache_key] = (time.monotonic(), payload)
-        if len(self._cache) > 64:
+        if len(self._cache) > 32:
             oldest = min(self._cache, key=lambda k: self._cache[k][0])
             self._cache.pop(oldest, None)
         return payload
@@ -185,13 +227,13 @@ class GammaClient:
         offset = 0
         wanted = max(1, min(int(limit), 1000))
         categories = {c.strip().lower() for c in category_filter.split(",") if c.strip()}
-        while len(out) < wanted:
+        while len(out) < wanted and offset < _MAX_OFFSET:
             batch = await self._get_json(
                 "/markets",
                 {
                     "active": "true",
                     "closed": "false",
-                    "limit": min(page_size, wanted - len(out)),
+                    "limit": page_size,
                     "offset": offset,
                     "order": "volume24hr",
                     "ascending": "false",
@@ -210,6 +252,65 @@ class GammaClient:
                 break
             offset += len(batch)
         return out[:wanted]
+
+
+    async def fetch_markets_by_id(self, market_ids: Iterable[str]) -> Dict[str, Dict[str, Any]]:
+        """Markets by id, resolved ones included (the active list drops them)."""
+        out: Dict[str, Dict[str, Any]] = {}
+        wanted = sorted({str(i) for i in market_ids if str(i).isdigit()})
+        for closed in ("false", "true"):
+            missing = [i for i in wanted if i not in out]
+            for start in range(0, len(missing), _IDS_PER_REQUEST):
+                batch = await self._get_json("/markets", {
+                    "id": missing[start:start + _IDS_PER_REQUEST],
+                    "closed": closed, "limit": _IDS_PER_REQUEST})
+                for raw in batch if isinstance(batch, list) else []:
+                    market = parse_market(raw)
+                    if market is not None:
+                        out[market["market_id"]] = market
+        return out
+
+    async def fetch_neg_risk_events(self, limit: int = 50) -> List[Dict[str, Any]]:
+        """Busiest open neg-risk events. In such an event at most one market
+        resolves YES. `complete` = the listed markets are known to cover every
+        outcome, so exactly one of them resolves YES."""
+        raw = await self._get_json("/events", {
+            "active": "true", "closed": "false", "order": "volume24hr",
+            "ascending": "false", "limit": max(1, min(int(limit), 100)),
+        })
+        out: List[Dict[str, Any]] = []
+        for event in raw if isinstance(raw, list) else []:
+            if not isinstance(event, dict) or not event.get("negRisk"):
+                continue
+            markets = [parse_market(m) for m in event.get("markets") or []]
+            usable = [m for m in markets if m is not None]
+            out.append({
+                "id": str(event.get("id")),
+                "title": str(event.get("title") or "")[:300],
+                "end_date": event.get("endDate"),
+                # Augmented events may add outcomes later, so are never complete.
+                "complete": event.get("negRiskAugmented") is False
+                            and len(usable) == len(markets),
+                "markets": usable,
+            })
+        return out
+
+    async def fetch_books(self, token_ids: Iterable[str]) -> Dict[str, Dict[str, Any]]:
+        """Live CLOB books as {token_id: {'bids', 'asks'}}. Never cached: an
+        arb decision needs the current book."""
+        out: Dict[str, Dict[str, Any]] = {}
+        tokens = list(dict.fromkeys(token_ids))
+        for i in range(0, len(tokens), _BOOKS_PER_REQUEST):
+            payload = await self._request(
+                "POST", f"{self.clob_base_url}/books",
+                json=[{"token_id": t} for t in tokens[i:i + _BOOKS_PER_REQUEST]])
+            for book in payload if isinstance(payload, list) else []:
+                if isinstance(book, dict) and book.get("asset_id"):
+                    out[str(book["asset_id"])] = {
+                        "bids": parse_levels(book.get("bids"), descending=True),
+                        "asks": parse_levels(book.get("asks"), descending=False),
+                    }
+        return out
 
 
 def _self_test() -> int:

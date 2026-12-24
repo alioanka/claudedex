@@ -39,10 +39,10 @@ ADVICE-ONLY. analyze() never raises.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
-from datetime import datetime, timedelta
-from typing import Optional
+from typing import Any, Optional
 
 from modules.advisor.core.base_analyzer import BaseAnalyzer
 from modules.advisor.core.models import (
@@ -52,19 +52,12 @@ from modules.advisor.core.models import (
     Horizon,
     Market,
 )
-from modules.advisor.core.rationale_helper import build_rationale
-from modules.advisor.core.analyzers.levels import (
-    horizon_levels,
-    signal_confidence,
-)
+from modules.advisor.core.analyzers.technicals import compute_technicals, vote_direction
+from modules.advisor.core.data.yf_bars import last_close, yfinance_daily
 
 logger = logging.getLogger("advisor.analyzer.fx")
 
-_LOOKBACK: dict = {
-    Horizon.SHORT: 30,
-    Horizon.MID: 180,
-    Horizon.LONG: 730,
-}
+_KEEP_BARS: dict = {Horizon.SHORT: 30, Horizon.MID: 180, Horizon.LONG: 730}
 
 _NOT_CONFIGURED_NOTE = (
     "FX data source not configured. "
@@ -94,7 +87,6 @@ class FXAnalyzer(BaseAnalyzer):
 
     def __init__(self, config: dict, db_pool=None):
         super().__init__(config, db_pool)
-        self.last_price: dict = {}
         self._av_warned = False   # rate limit advisory shown once per run
 
     # ------------------------------------------------------------------
@@ -156,12 +148,7 @@ class FXAnalyzer(BaseAnalyzer):
           EUR/TRY   : EURTRY=X, EURTRY, EUR
         FAIL-SOFT: unknown symbol / no data => _error_result (advice cycle ok).
         """
-        import asyncio
-
-        loop = asyncio.get_event_loop()
-        price, label = await loop.run_in_executor(
-            None, self._fetch_fonoloji_spot, symbol
-        )
+        price, label = await asyncio.to_thread(self._fetch_fonoloji_spot, symbol)
         if price is None:
             return self._error_result(
                 symbol, horizon,
@@ -173,7 +160,6 @@ class FXAnalyzer(BaseAnalyzer):
                 ),
             )
 
-        self.last_price[symbol] = price
         note = (
             f"{label} current spot via Fonoloji /gold/live + /market/live "
             "(TRY-denominated). CURRENT PRICE ONLY — no daily history, so no "
@@ -253,111 +239,35 @@ class FXAnalyzer(BaseAnalyzer):
     async def _analyze_internal(
         self, symbol: str, horizon: Horizon, status: DataSourceStatus
     ) -> AdviceResult:
-        import asyncio
-
         source = self.config.get("advisor_fx_data_source", "yfinance")
-
-        loop = asyncio.get_event_loop()
-        signals = await loop.run_in_executor(
-            None, self._fetch_and_compute, symbol, horizon, source
-        )
-
+        bars = await asyncio.to_thread(self._load_bars, symbol)
+        signals = None if bars is None else compute_technicals(bars, _KEEP_BARS[horizon])
         if signals is None:
-            return self._error_result(
-                symbol, horizon,
-                Exception(
-                    f"FX data source '{source}' returned no data for {symbol}"
-                )
-            )
+            raise RuntimeError(f"FX source '{source}' returned no usable history for {symbol}")
+        direction = vote_direction(
+            signals["sma_signal"], signals["rsi_signal"], signals["bb_signal"])
+        return await self._technical_result(
+            symbol, horizon, signals, direction, source=source, status=status,
+            price_decimals=6)
 
-        direction = _signals_to_direction(signals)
-        confidence = signal_confidence(signals, horizon, config=self.config)
-        entry_low, entry_high, target, stop = horizon_levels(
-            signals, direction, horizon, config=self.config, price_decimals=6
-        )
+    async def _fetch_price(self, symbol: str) -> Optional[float]:
+        price = last_close(await asyncio.to_thread(self._load_bars, symbol))
+        if price is None and symbol.upper().removesuffix("=X").endswith("TRY"):
+            # Fonoloji quotes in TRY, so it can only stand in for TRY pairs.
+            price = (await asyncio.to_thread(self._fetch_fonoloji_spot, symbol))[0]
+        return price
 
-        self.last_price[symbol] = signals.get("close", 0)
-
-        rationale = await build_rationale(
-            symbol=symbol,
-            market=self.market,
-            horizon=horizon,
-            signals=signals,
-            direction=direction,
-            config=self.config,
-            caller_logger=self.logger,
-        )
-
-        model_id = self.config.get("advisor_anthropic_model", "claude-opus-4-5")
-        extra = {"klines_df": signals.get("df"), "data_source": source}
-
-        return AdviceResult(
-            market=self.market,
-            symbol=symbol,
-            horizon=horizon,
-            direction=direction,
-            entry_low=entry_low,
-            entry_high=entry_high,
-            target_price=target,
-            stop_price=stop,
-            confidence=confidence,
-            rationale=rationale,
-            model_id=model_id,
-            data_source_status=status,
-            sim_enabled=str(self.config.get("sim_default_enabled", "false")).lower() == "true",
-            sim_amount_usd=float(self.config.get("sim_default_amount_usd", 1000)),
-            extra=extra,
-        )
-
-    def _fetch_and_compute(
-        self, symbol: str, horizon: Horizon, source: str
-    ) -> Optional[dict]:
-        """Dispatch to the correct data backend. Sync, runs in executor."""
-        if source == "yfinance":
-            return self._fetch_yfinance(symbol, horizon)
-        if source == "alphavantage":
-            return self._fetch_alphavantage(symbol, horizon)
-        return None
-
-    # ------------------------------------------------------------------
-    # yfinance path (AVAILABLE — default)
-    # ------------------------------------------------------------------
-
-    def _fetch_yfinance(self, symbol: str, horizon: Horizon) -> Optional[dict]:
-        """
-        Fetch via yfinance. Supports:
-          - FX pairs: EURUSD=X, GBPUSD=X, XAUUSD=X, XAGUSD=X
-          - Metal futures: GC=F (gold), SI=F (silver)
-        Volume is often zero for spot FX; vol_ratio handled gracefully.
-        """
-        try:
-            import yfinance as yf
-        except ImportError:
-            raise RuntimeError("yfinance not installed: pip install yfinance")
-
-        lookback = _LOOKBACK[horizon]
-        end = datetime.utcnow()
-        start = end - timedelta(days=lookback + 60)
-
-        ticker = yf.Ticker(symbol)
-        df = ticker.history(
-            start=start.strftime("%Y-%m-%d"),
-            end=end.strftime("%Y-%m-%d"),
-            interval="1d",
-            auto_adjust=True,
-        )
-
-        if df is None or df.empty or len(df) < 20:
-            return None
-
-        df = df[["Open", "High", "Low", "Close", "Volume"]].rename(columns=str.lower)
-        return _compute_technicals(df, lookback)
+    def _load_bars(self, symbol: str) -> Any:
+        if self.config.get("advisor_fx_data_source", "yfinance") == "alphavantage":
+            return self._cached_bars(  # 25 requests a day on the free tier
+                symbol, lambda: self._fetch_alphavantage(symbol), ttl=6 * 3600.0)
+        return self._cached_bars(symbol, lambda: yfinance_daily(symbol))
 
     # ------------------------------------------------------------------
     # Alpha Vantage path (AVAILABLE when key set — optional upgrade)
     # ------------------------------------------------------------------
 
-    def _fetch_alphavantage(self, symbol: str, horizon: Horizon) -> Optional[dict]:
+    def _fetch_alphavantage(self, symbol: str) -> Any:
         """
         Fetch via Alpha Vantage FX_DAILY endpoint.
         Free tier: 25 req/day, 500/month.
@@ -382,11 +292,11 @@ class FXAnalyzer(BaseAnalyzer):
             self.logger.info(_AV_RATE_LIMIT_MSG)
             self._av_warned = True
 
-        # Normalise "EUR/USD" → from_symbol=EUR, to_symbol=USD
-        if "/" in symbol:
-            from_sym, to_sym = symbol.split("/", 1)
-        else:
-            from_sym, to_sym = symbol, "USD"
+        # "EUR/USD" and the yfinance form "EURUSD=X" both mean EUR -> USD.
+        pair = symbol.upper().removesuffix("=X").replace("/", "")
+        if len(pair) != 6:
+            raise RuntimeError(f"Alpha Vantage FX needs a currency pair, got {symbol!r}")
+        from_sym, to_sym = pair[:3], pair[3:]
 
         url = "https://www.alphavantage.co/query"
         params = {
@@ -396,14 +306,19 @@ class FXAnalyzer(BaseAnalyzer):
             "outputsize": "full",
             "apikey": key,
         }
-        resp = requests.get(url, params=params, timeout=15)
-        resp.raise_for_status()
-        data = resp.json()
+        try:
+            resp = requests.get(url, params=params, timeout=15)
+            resp.raise_for_status()
+            data = resp.json()
+        except Exception as exc:
+            # The message of a requests error contains the URL, API key included.
+            raise RuntimeError(
+                f"Alpha Vantage request failed: {type(exc).__name__}") from None
 
         ts_key = "Time Series FX (Daily)"
         if ts_key not in data:
-            err = data.get("Note") or data.get("Information") or str(data)[:200]
-            raise RuntimeError(f"Alpha Vantage response error: {err}")
+            err = data.get("Note") or data.get("Information") or "unexpected response"
+            raise RuntimeError(f"Alpha Vantage response error: {str(err).replace(key, '***')[:200]}")
 
         records = []
         for date_str, vals in data[ts_key].items():
@@ -420,127 +335,7 @@ class FXAnalyzer(BaseAnalyzer):
         df["date"] = pd.to_datetime(df["date"])
         df = df.set_index("date").sort_index()
 
-        lookback = _LOOKBACK[horizon]
-        cutoff = pd.Timestamp.now() - pd.Timedelta(days=lookback + 60)
-        df = df[df.index >= cutoff]
-
-        if len(df) < 20:
-            return None
-
-        return _compute_technicals(df, lookback)
-
-
-# ---------------------------------------------------------------------------
-# Shared technical computation (both yfinance and AV paths)
-# ---------------------------------------------------------------------------
-
-def _compute_technicals(df, lookback: int) -> Optional[dict]:
-    """
-    Compute SMA20/50, RSI-14, BB, vol_ratio from an OHLCV DataFrame.
-    Volume-ratio gracefully set to 1.0 if volume column is all zeros
-    (common for spot FX pairs).
-    """
-    close = df["close"]
-
-    sma20 = close.rolling(20).mean()
-    sma50 = close.rolling(50).mean() if len(close) >= 50 else close.rolling(20).mean()
-    sma_signal = 1 if sma20.iloc[-1] > sma50.iloc[-1] else -1
-
-    rsi_val = _rsi(close, 14).iloc[-1]
-    if rsi_val > 70:
-        rsi_signal = -1
-    elif rsi_val < 30:
-        rsi_signal = 1
-    else:
-        rsi_signal = 0
-
-    bb_mid = sma20
-    bb_std = close.rolling(20).std()
-    bb_upper = bb_mid + 2 * bb_std
-    bb_lower = bb_mid - 2 * bb_std
-    last_close = close.iloc[-1]
-
-    if last_close > bb_upper.iloc[-1]:
-        bb_signal = -1
-    elif last_close < bb_lower.iloc[-1]:
-        bb_signal = 1
-    else:
-        bb_pos = (last_close - bb_lower.iloc[-1]) / (
-            bb_upper.iloc[-1] - bb_lower.iloc[-1] + 1e-10
-        )
-        bb_signal = 1 if bb_pos > 0.5 else -1
-
-    # Volume: FX spot pairs often have volume=0; default to neutral ratio
-    vol_col = df.get("volume", None)
-    if vol_col is not None and vol_col.sum() > 0:
-        avg_vol = vol_col.rolling(20).mean().iloc[-1]
-        last_vol = vol_col.iloc[-1]
-        vol_ratio = last_vol / max(avg_vol, 1)
-    else:
-        vol_ratio = 1.0  # no volume data — neutral
-
-    # ATR-14 as a fraction of close — volatility unit for horizon-aware levels.
-    atr_pct = _atr_pct(df["high"], df["low"], df["close"], 14)
-
-    return {
-        "close": last_close,
-        "sma20": sma20.iloc[-1],
-        "sma50": sma50.iloc[-1],
-        "rsi": rsi_val,
-        "bb_upper": bb_upper.iloc[-1],
-        "bb_lower": bb_lower.iloc[-1],
-        "bb_mid": bb_mid.iloc[-1],
-        "sma_signal": sma_signal,
-        "rsi_signal": rsi_signal,
-        "bb_signal": bb_signal,
-        "vol_ratio": vol_ratio,
-        "atr_pct": atr_pct,
-        "df": df[["open", "high", "low", "close"]].tail(lookback),
-    }
-
-
-# ---------------------------------------------------------------------------
-# Signal helpers
-# ---------------------------------------------------------------------------
-
-def _rsi(series, period: int = 14):
-    delta = series.diff()
-    gain = (delta.where(delta > 0, 0)).rolling(period).mean()
-    loss = (-delta.where(delta < 0, 0)).rolling(period).mean()
-    rs = gain / (loss + 1e-10)
-    return 100 - (100 / (1 + rs))
-
-
-def _atr_pct(high, low, close, period: int = 14) -> Optional[float]:
-    """ATR-`period` as a fraction of last close. None on insufficient/NaN data."""
-    try:
-        import math as _math
-        prev_close = close.shift(1)
-        tr = (
-            (high - low).abs()
-            .combine((high - prev_close).abs(), max)
-            .combine((low - prev_close).abs(), max)
-        )
-        atr = tr.rolling(period).mean().iloc[-1]
-        last_close = float(close.iloc[-1])
-        if atr is None or _math.isnan(atr) or last_close <= 0:
-            return None
-        return float(atr) / last_close
-    except Exception:
-        return None
-
-
-def _signals_to_direction(signals: dict) -> Direction:
-    votes = (
-        signals["sma_signal"]
-        + signals["rsi_signal"]
-        + signals["bb_signal"]
-    )
-    if votes > 0:
-        return Direction.LONG
-    elif votes < 0:
-        return Direction.SHORT
-    return Direction.NEUTRAL
+        return df.tail(790)
 
 
 def _pick_price(payload, keys) -> Optional[float]:
@@ -585,10 +380,11 @@ def _coerce_num(v) -> Optional[float]:
         # Handle "1.234,56" (TR) and "1,234.56" and plain numbers.
         if isinstance(v, str):
             s = v.strip().replace(" ", "")
-            if "," in s and "." in s:
-                s = s.replace(".", "").replace(",", ".")  # TR thousand+decimal
-            elif "," in s:
-                s = s.replace(",", ".")
+            # The last separator is the decimal one: "1.234,56" or "1,234.56".
+            if s.rfind(",") > s.rfind("."):
+                s = s.replace(".", "").replace(",", ".")
+            else:
+                s = s.replace(",", "")
             f = float(s)
         else:
             f = float(v)
@@ -614,6 +410,7 @@ def _self_test() -> int:
     chk("nested-sell", _pick_price({"gram": {"selling": "2.510,00"}}, ["gram"]) == 2510.0)
     chk("wrapper", _pick_price({"data": {"usdtry": 38.5}}, ["usdtry"]) == 38.5)
     chk("us-decimal", _pick_price({"eur": "41.2"}, ["eur"]) == 41.2)
+    chk("us-thousands", _coerce_num("1,234.56") == 1234.56)
     chk("none", _pick_price({"foo": "bar"}, ["gram"]) is None)
     chk("nonzero", _pick_price({"gram": 0}, ["gram"]) is None)
     chk("not-dict", _pick_price([1, 2], ["gram"]) is None)

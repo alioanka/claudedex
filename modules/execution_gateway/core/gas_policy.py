@@ -30,22 +30,23 @@ def compute_gas(
     base_fee_wei: int,
     cfg: dict,
     *,
+    node_gas_price_wei: Optional[int] = None,
     chain: str = 'ethereum',
     urgency: str = 'normal',
     node_priority_wei: Optional[int] = None,
 ) -> GasQuote:
-    """Fee quote: priority = max(configured floor, node hint) * urgency,
-    max_fee = base_fee * max_fee_multiplier + priority, both clamped to
-    gas_ceiling_gwei. A capped quote may be slow to include — that is the
+    """Fee quote: priority = max(priority_fee_gwei_<chain>, node hint) * urgency;
+    priority_fee_gwei_default applies only when neither is known, because one
+    default cannot fit Polygon (>25 gwei) and the L2s (<0.1 gwei). max_fee = base_fee * max_fee_multiplier + priority, both clamped to
+    gas_ceiling_gwei. Legacy chains pay the node's gas price, scaled by urgency. A capped quote may be slow to include — that is the
     honest outcome of the ceiling, not hidden."""
     chain = (chain or 'ethereum').strip().lower()
     base_fee_wei = max(0, int(base_fee_wei or 0))
 
-    prio_gwei = _cfg_float(cfg, f'priority_fee_gwei_{chain}',
-                           _cfg_float(cfg, 'priority_fee_gwei_default', 1.5))
-    priority = int(prio_gwei * GWEI)
-    if node_priority_wei:
-        priority = max(priority, int(node_priority_wei))
+    floor = _cfg_float(cfg, f'priority_fee_gwei_{chain}', 0.0)
+    priority = max(int(floor * GWEI), int(node_priority_wei or 0))
+    if priority <= 0:
+        priority = int(_cfg_float(cfg, 'priority_fee_gwei_default', 1.5) * GWEI)
     priority = int(priority * URGENCY_PRIORITY_MULT.get(urgency, 1.0))
 
     mult = max(1.0, _cfg_float(cfg, 'max_fee_multiplier', 2.0))
@@ -59,7 +60,11 @@ def compute_gas(
 
     legacy = None
     if chain in LEGACY_GAS_CHAINS:
-        legacy = min(max(base_fee_wei + priority, priority), max_fee) or priority
+        legacy = base_fee_wei + priority
+        if node_gas_price_wei:
+            legacy = int(node_gas_price_wei * (1 + (URGENCY_PRIORITY_MULT.get(urgency, 1.0) - 1) / 4))
+        if 0 < ceiling < legacy:
+            legacy, capped = ceiling, True
     return GasQuote(max_fee, priority, legacy, capped)
 
 
@@ -102,6 +107,12 @@ if __name__ == '__main__':
     q5 = compute_gas(5 * GWEI, {}, chain='bsc')
     assert q5.legacy_gas_price is not None
     assert q5.legacy_gas_price <= q5.max_fee_per_gas
+    q5 = compute_gas(0, {}, chain='bsc', node_gas_price_wei=GWEI // 10, urgency='fast')
+    assert q5.legacy_gas_price == GWEI // 8
+
+    # the node hint, not the Ethereum-sized default, prices other chains
+    assert compute_gas(0, {}, chain='base', node_priority_wei=10**6).max_priority_fee_per_gas == 10**6
+    assert compute_gas(0, {}, chain='polygon', node_priority_wei=30 * GWEI).max_priority_fee_per_gas == 30 * GWEI
 
     # replacement bump is strictly increasing and >= 12.5%
     f, p = bump_for_replacement(q.max_fee_per_gas, q.max_priority_fee_per_gas, {})

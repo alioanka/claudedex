@@ -3,8 +3,8 @@
 Only sources the bot already touches elsewhere (regime_allocator and the
 futures module hit the same hosts): Binance spot klines, Binance USD-M funding
 history, Bybit v5 linear klines + funding history. No API keys, public REST
-only. Every fetcher returns a (possibly empty) list and NEVER raises — a dead
-source is skipped, the ingest tick continues.
+only. A fetcher raises when the source fails, so that a dead source is counted
+as an error and not mistaken for "no new data".
 
 All raw rows are pushed through core.normalizer for validation + canonical
 (source, symbol, timeframe, ts) keys before they reach the DB.
@@ -12,9 +12,11 @@ All raw rows are pushed through core.normalizer for validation + canonical
 
 from __future__ import annotations
 
-import asyncio
 import logging
+import time
 from typing import List, Optional
+
+import aiohttp
 
 from modules.market_data_warehouse.core.normalizer import (
     Candle,
@@ -24,6 +26,7 @@ from modules.market_data_warehouse.core.normalizer import (
     make_candle,
     make_series_point,
     normalize_timeframe,
+    timeframe_seconds,
     to_exchange_symbol,
 )
 
@@ -34,7 +37,7 @@ _BINANCE_FUNDING = "https://fapi.binance.com/fapi/v1/fundingRate"
 _BYBIT_KLINES = "https://api.bybit.com/v5/market/kline"
 _BYBIT_FUNDING = "https://api.bybit.com/v5/market/funding/history"
 
-_HTTP_TIMEOUT_S = 15
+_HTTP_TIMEOUT = aiohttp.ClientTimeout(total=15)
 
 # Canonical timeframe -> per-venue interval spelling.
 _BINANCE_INTERVALS = {"1m": "1m", "5m": "5m", "15m": "15m", "30m": "30m",
@@ -43,20 +46,25 @@ _BYBIT_INTERVALS = {"1m": "1", "5m": "5", "15m": "15", "30m": "30",
                     "1h": "60", "4h": "240", "1d": "D"}
 
 
-async def _get_json(session, url: str, params: dict) -> Optional[object]:
-    """One GET -> parsed JSON, fail-soft to None (timeouts, 4xx/5xx, junk)."""
-    try:
-        async with session.get(url, params=params,
-                               timeout=_HTTP_TIMEOUT_S) as resp:
-            if resp.status != 200:
-                logger.debug("source GET %s -> HTTP %d", url, resp.status)
-                return None
-            return await resp.json(content_type=None)
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
-        logger.debug("source GET %s fail-soft: %s", url, exc)
-        return None
+async def _get_json(session, url: str, params: dict) -> object:
+    async with session.get(url, params=params, timeout=_HTTP_TIMEOUT) as resp:
+        resp.raise_for_status()
+        return await resp.json(content_type=None)
+
+
+async def _binance_list(session, url: str, params: dict) -> list:
+    data = await _get_json(session, url, params)
+    if not isinstance(data, list):
+        raise ValueError(f"unexpected binance answer: {str(data)[:120]}")
+    return data
+
+
+async def _bybit_list(session, url: str, params: dict) -> list:
+    """Bybit reports errors inside an HTTP 200 body."""
+    data = await _get_json(session, url, params)
+    if not isinstance(data, dict) or data.get("retCode") != 0:
+        raise ValueError(f"bybit error: {str(data)[:120]}")
+    return (data.get("result") or {}).get("list") or []
 
 
 # ───────────────────────────── candles ──────────────────────────────────────
@@ -74,9 +82,7 @@ async def fetch_binance_klines(session, symbol: str, timeframe: str,
               "limit": max(1, min(int(limit), 1000))}
     if start_ms:
         params["startTime"] = int(start_ms)
-    data = await _get_json(session, _BINANCE_KLINES, params)
-    if not isinstance(data, list):
-        return []
+    data = await _binance_list(session, _BINANCE_KLINES, params)
     out = []
     for row in data:
         if not isinstance(row, (list, tuple)) or len(row) < 8:
@@ -100,12 +106,10 @@ async def fetch_bybit_klines(session, symbol: str, timeframe: str,
     params = {"category": "linear", "symbol": ex_sym, "interval": interval,
               "limit": max(1, min(int(limit), 1000))}
     if start_ms:
+        # Without an end Bybit returns the newest bars, leaving a hole after an outage.
         params["start"] = int(start_ms)
-    data = await _get_json(session, _BYBIT_KLINES, params)
-    rows = (((data or {}).get("result") or {}).get("list")
-            if isinstance(data, dict) else None)
-    if not isinstance(rows, list):
-        return []
+        params["end"] = int(start_ms) + params["limit"] * timeframe_seconds(tf) * 1000
+    rows = await _bybit_list(session, _BYBIT_KLINES, params)
     out = []
     for row in rows:
         if not isinstance(row, (list, tuple)) or len(row) < 7:
@@ -128,9 +132,7 @@ async def fetch_binance_funding(session, symbol: str, limit: int = 200,
     params = {"symbol": ex_sym, "limit": max(1, min(int(limit), 1000))}
     if start_ms:
         params["startTime"] = int(start_ms)
-    data = await _get_json(session, _BINANCE_FUNDING, params)
-    if not isinstance(data, list):
-        return []
+    data = await _binance_list(session, _BINANCE_FUNDING, params)
     out = []
     for row in data:
         if not isinstance(row, dict):
@@ -150,12 +152,11 @@ async def fetch_bybit_funding(session, symbol: str, limit: int = 200,
     params = {"category": "linear", "symbol": ex_sym,
               "limit": max(1, min(int(limit), 200))}
     if start_ms:
+        # Bybit refuses startTime alone, and returns the newest `limit` rows of the window.
         params["startTime"] = int(start_ms)
-    data = await _get_json(session, _BYBIT_FUNDING, params)
-    rows = (((data or {}).get("result") or {}).get("list")
-            if isinstance(data, dict) else None)
-    if not isinstance(rows, list):
-        return []
+        params["endTime"] = min(int(time.time() * 1000),
+                                int(start_ms) + params["limit"] * 3600 * 1000)
+    rows = await _bybit_list(session, _BYBIT_FUNDING, params)
     out = []
     for row in rows:
         if not isinstance(row, dict):

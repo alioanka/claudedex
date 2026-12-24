@@ -1,85 +1,35 @@
 """
-MidasFundsAnalyzer -- Turkish mutual fund (fon) analyzer for Midas exchange.
+MidasFundsAnalyzer: Turkish mutual funds (TEFAS codes such as TPP) on Midas.
 
-Target funds (examples):
-  - Tera Portfoy Para Piyasasi Fonu (TPP)
-  - Ak Portfoy Para Piyasasi Katilim Fonu (AKP)
-  - Other TEFAS-listed funds as FONKODU codes
+NAV history sources, first one that answers wins:
+  1. Fonoloji API, when ADVISOR_FONOLOJI_API_KEY is set (or the source is
+     'fonoloji'). FonolojiClient owns caching, back-off and the quota.
+  2. tefas-crawler (package `tefas`), the free default.
+  3. tefasfon, an alternative wrapper (DEGRADED).
+advisor_midas_data_source='manual' uses the NAV entered on /advisor/portfolio
+and gives no technical advice. The old 'tefas_scrape' value means "automatic":
+the endpoint it named has returned 404 since TEFAS replaced its site.
 
-Data source priority (2026-06-04):
-
-  0. Fonoloji API (OPTIONAL, PREFERRED when a key is present) -- AVAILABLE
-     https://fonoloji.com/v1 — a Turkish TEFAS analytics service. VERIFIED
-     contract (operator's official api-docs): NAV history at
-       GET /funds/{code}/history?period=1w|1m|3m|6m|1y|5y|all
-       -> {code, period, points:[{date, price, total_value, investor_count}]}
-     where `price` = NAV and `date` = ISO-8601 (last point may have null
-     total_value). Auth via the shared FonolojiClient (X-API-Key header). Key:
-     ADVISOR_FONOLOJI_API_KEY (resolved via Secure Credentials / env, like the
-     other advisor keys).
-     Enable: set advisor_midas_data_source='fonoloji' OR simply provide the
-     key — when a key is present and the source is unset/'', Fonoloji is
-     auto-preferred over the tefas-crawler chain.
-     OFF by default: no key => behaviour is UNCHANGED (tefas-crawler chain).
-     FAIL-SOFT: no key / HTTP error / unexpected shape => falls through to the
-     existing tefas-crawler -> tefasfon -> scrape -> manual chain.
-     RATE-LIMIT: the shared client TTL-caches NAV (6h default) so repeated
-     advice cycles do not re-hit the 15k/month free tier — NAV is daily data.
-
-  1. tefas-crawler (PRIMARY) -- AVAILABLE
-     Python library adapted to the 2026 tefas.gov.tr/api/funds/ JSON API.
-     Per-fund NAV history up to 5 years, documented endpoint.
-     Install: pip install tefas-crawler
-     Import-guarded: if not installed, falls through to tefasfon/scrape fallback.
-     advisor_midas_data_source='tefas_crawler'  -- explicit
-     advisor_midas_data_source=''               -- auto-detect: tefas-crawler first
-     Watchlist: watchlist_midas_funds='TPP,AKP,MAC' (FONKODU format)
-     data_source_status = AVAILABLE when lib importable and returns data.
-
-  2. tefasfon (SECONDARY FALLBACK) -- DEGRADED
-     Alternative lightweight Python wrapper for tefas.gov.tr.
-     Install: pip install tefasfon
-     Falls back automatically when tefas-crawler is absent/fails.
-     data_source_status = DEGRADED.
-
-  3. tefas.gov.tr POST scrape (LEGACY FALLBACK) -- DEGRADED
-     Undocumented POST API. Fragile (no SLA, CSRF dependent).
-     advisor_midas_data_source='tefas_scrape'  -- explicit legacy mode
-     data_source_status = DEGRADED.
-
-  4. manual entry -- DEGRADED
-     Operator enters current NAV via /advisor/portfolio dashboard page.
-     No historical series -- no technicals, NEUTRAL direction only.
-     advisor_midas_data_source='manual'
-     data_source_status = DEGRADED.
-
-data_source_status resolution:
-  tefas-crawler importable (any config incl. empty)           -> AVAILABLE
-  tefas-crawler absent, tefasfon importable                   -> DEGRADED
-  tefas_scrape / manual explicit                              -> DEGRADED
-  nothing importable, no config                               -> NOT_CONFIGURED
-
-Technical analysis:
-  tefas-crawler / tefasfon / tefas_scrape: SMA + RSI only
-    (single-price NAV series; no OHLCV, no volume).
-  manual: NEUTRAL direction, no technical signals possible.
-  Bollinger Bands omitted -- requires O/H/L which funds don't have.
-  Confidence capped at 0.8 (no OHLCV validation available).
-
-LLM rationale: shared build_rationale() -- works with partial signal dict.
-
-Import guards: tefas-crawler / tefasfon absent -> NEVER crashes the advice loop.
-
-ADVICE-ONLY. analyze() never raises.
+Funds publish one NAV a day, so only SMA and RSI vote. ADVICE-ONLY.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from datetime import datetime, timedelta
-from typing import Optional
+from datetime import datetime, timedelta, timezone
+from typing import Any, Optional
 
+from modules.advisor.core.analyzers.technicals import rsi, rsi_vote, sma_vote, vote_direction
 from modules.advisor.core.base_analyzer import BaseAnalyzer
+from modules.advisor.core.data.activation import (
+    prefer_fonoloji_midas as _prefer_fonoloji,
+)
+from modules.advisor.core.data.fonoloji_client import (
+    FonolojiClient,
+    resolve_api_key as _fonoloji_api_key,
+)
+from modules.advisor.core.data.yf_bars import HISTORY_DAYS
 from modules.advisor.core.models import (
     AdviceResult,
     DataSourceStatus,
@@ -87,97 +37,26 @@ from modules.advisor.core.models import (
     Horizon,
     Market,
 )
-from modules.advisor.core.rationale_helper import build_rationale
-from modules.advisor.core.analyzers.levels import (
-    horizon_levels,
-    signal_confidence,
-)
 
 logger = logging.getLogger("advisor.analyzer.midas_funds")
 
-_LOOKBACK: dict = {
-    Horizon.SHORT: 30,
-    Horizon.MID: 180,
-    Horizon.LONG: 730,
-}
+_KEEP_BARS: dict = {Horizon.SHORT: 30, Horizon.MID: 180, Horizon.LONG: 730}
+_MIN_NAVS = 20
 
 _NOT_CONFIGURED_NOTE = (
-    "Midas Funds data source not configured. "
-    "Best (if you have an account): set ADVISOR_FONOLOJI_API_KEY in Secure "
-    "Credentials and advisor_midas_data_source='fonoloji' (or leave it empty — "
-    "Fonoloji is auto-preferred when a key is present). "
-    "Recommended free (AVAILABLE): pip install tefas-crawler  then leave "
-    "advisor_midas_data_source empty or set to 'tefas_crawler'. "
-    "Watchlist: watchlist_midas_funds='TPP,AKP,MAC' (Tefas FONKODU format). "
-    "Fallback (DEGRADED): pip install tefasfon (alternative wrapper). "
-    "Legacy fallback: set advisor_midas_data_source='tefas_scrape' "
-    "(undocumented POST endpoint, fragile). "
-    "Manual fallback: set advisor_midas_data_source='manual' and enter "
-    "NAV via /advisor/portfolio dashboard page. "
-    "Look up FONKODU at https://www.tefas.gov.tr."
+    "No fund data source. Install tefas-crawler (free), or set "
+    "ADVISOR_FONOLOJI_API_KEY in Secure Credentials, or set "
+    "advisor_midas_data_source='manual' and enter NAVs on /advisor/portfolio. "
+    "watchlist_midas_funds takes TEFAS codes, e.g. 'TPP,AKP' "
+    "(see https://www.tefas.gov.tr)."
 )
 
-# Tefas legacy scrape endpoint (LAST-resort fallback only).
-# The /api/DB/BindHistoryInfo POST is undocumented and has been observed to 404
-# / be WAF-rejected; the maintained tefas-crawler/tefasfon libraries are the
-# robust paths. We keep this path only for the rare case both libs are absent.
-_TEFAS_BASE = "https://www.tefas.gov.tr"
-_TEFAS_HISTORY_API = f"{_TEFAS_BASE}/api/DB/BindHistoryInfo"
-# Historically-correct legacy form fields are lowercase: fontip/fonkod/
-# bastarih/bittarih with dd.mm.yyyy dates (NOT the FONKODU/BASTARIH the code
-# used before). Headers need Origin + a realistic UA to pass the WAF.
-_TEFAS_HEADERS = {
-    "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-    "Accept": "application/json, text/javascript, */*; q=0.01",
-    "X-Requested-With": "XMLHttpRequest",
-    "Origin": _TEFAS_BASE,
-    "Referer": f"{_TEFAS_BASE}/TarihselVeriler.aspx",
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
-    ),
-}
-
-
-# ---------------------------------------------------------------------------
-# Fonoloji API (optional, preferred when ADVISOR_FONOLOJI_API_KEY is present)
-# ---------------------------------------------------------------------------
-# Uses the shared FonolojiClient (verified contract: base https://fonoloji.com/v1,
-# X-API-Key header, GET /funds/{code}/history?period=...). The client owns the
-# TTL cache, retry-after backoff and monthly-quota awareness.
-from modules.advisor.core.data.fonoloji_client import (
-    FonolojiClient,
-    resolve_api_key as _fonoloji_api_key,
-)
-from modules.advisor.core.data.activation import (
-    prefer_fonoloji_midas as _prefer_fonoloji,
-)
 
 def _flag(config: dict, key: str, default: bool) -> bool:
-    """Read a boolean advisor_config flag tolerating bool or string values."""
-    val = (config or {}).get(key, default)
-    if isinstance(val, bool):
-        return val
-    return str(val).strip().lower() in ("true", "1", "yes", "on")
-
-
-# Map the advisor lookback (days) to the closest Fonoloji NAV `period` token.
-def _fonoloji_period_for_lookback(lookback_days: int) -> str:
-    if lookback_days <= 7:
-        return "1w"
-    if lookback_days <= 31:
-        return "1m"
-    if lookback_days <= 95:
-        return "3m"
-    if lookback_days <= 190:
-        return "6m"
-    if lookback_days <= 380:
-        return "1y"
-    return "5y"
+    return str((config or {}).get(key, default)).strip().lower() in ("true", "1", "yes", "on")
 
 
 def _tefas_crawler_available() -> bool:
-    """Return True if tefas-crawler (package name: tefas) can be imported."""
     try:
         import tefas  # noqa: F401  (tefas-crawler installs as 'tefas')
         return True
@@ -186,7 +65,6 @@ def _tefas_crawler_available() -> bool:
 
 
 def _tefasfon_available() -> bool:
-    """Return True if tefasfon can be imported."""
     try:
         import tefasfon  # noqa: F401
         return True
@@ -195,690 +73,115 @@ def _tefasfon_available() -> bool:
 
 
 class MidasFundsAnalyzer(BaseAnalyzer):
-    """
-    Turkish mutual fund (fon) analyzer for Midas exchange.
-
-    Primary   : tefas-crawler (2026 API, up to 5y history)     -> AVAILABLE
-    Secondary : tefasfon (alternative wrapper)                   -> DEGRADED
-    Legacy    : tefas_scrape (undocumented POST, fragile)        -> DEGRADED
-    Manual    : operator-entered NAV, no historical series       -> DEGRADED
-    None      : NOT_CONFIGURED
-    """
+    """Turkish mutual fund analyzer. See the module docstring for sources."""
 
     market = Market.MIDAS_FUNDS
 
-    # Known Tefas fund codes -> human-readable names (expand as needed)
     KNOWN_FUNDS = {
         "TPP": "Tera Portfoy Para Piyasasi Fonu",
         "AKP": "Ak Portfoy Para Piyasasi Katilim Fonu",
-        "MAC": "Midas AI Cathie Wood Fonu",   # verify FONKODU on tefas.gov.tr
+        "MAC": "Midas AI Cathie Wood Fonu",
         "TI2": "Tacirler Portfoy BIST-100 Endeks Fonu",
         "TTE": "Tacirler Portfoy Teknoloji Yabanci HISSE Fonu",
     }
 
     def __init__(self, config: dict, db_pool=None):
         super().__init__(config, db_pool)
-        self.last_price: dict = {}
+        self._source: dict = {}  # symbol -> source of its cached NAVs
 
-    # ------------------------------------------------------------------
-    # BaseAnalyzer contract
-    # ------------------------------------------------------------------
+    def _sources(self) -> list:
+        """(name, loader, status) of every usable source, best first."""
+        wanted = self.config.get("advisor_midas_data_source", "")
+        sources = []
+        if _prefer_fonoloji(self.config):
+            sources.append(("fonoloji", self._fetch_fonoloji, DataSourceStatus.AVAILABLE))
+        if wanted != "tefasfon" and _tefas_crawler_available():
+            sources.append(("tefas_crawler", _fetch_tefas_crawler, DataSourceStatus.AVAILABLE))
+        if wanted != "tefas_crawler" and _tefasfon_available():
+            sources.append(("tefasfon", _fetch_tefasfon, DataSourceStatus.DEGRADED))
+        return sources
 
     def data_source_status(self) -> DataSourceStatus:
-        source = self.config.get("advisor_midas_data_source", "")
-
-        # Fonoloji (AVAILABLE) — explicit 'fonoloji', legacy '', or AUTO-PREFER
-        # (activation.prefer_fonoloji_midas: key present + auto_prefer, default
-        # true, even over a stale 'tefas_scrape' value). Explicit 'manual'
-        # opt-out wins. No key => fail-through.
-        if _prefer_fonoloji(self.config):
-            return DataSourceStatus.AVAILABLE
-
-        # Auto-detect: tefas-crawler (AVAILABLE) preferred
-        if source in ("tefas_crawler", "") and _tefas_crawler_available():
-            return DataSourceStatus.AVAILABLE
-
-        # Auto-detect: tefasfon (DEGRADED) second choice
-        if source in ("tefasfon", "") and _tefasfon_available():
+        if self.config.get("advisor_midas_data_source", "") == "manual":
             return DataSourceStatus.DEGRADED
-
-        # Explicit legacy/manual paths
-        if source in ("tefas_scrape", "manual"):
-            return DataSourceStatus.DEGRADED
-
-        return DataSourceStatus.NOT_CONFIGURED
+        sources = self._sources()
+        return sources[0][2] if sources else DataSourceStatus.NOT_CONFIGURED
 
     async def analyze(self, symbol: str, horizon: Horizon) -> AdviceResult:
-        """
-        Produce an AdviceResult for a Turkish mutual fund (FONKODU).
-        Never raises -- _error_result or _not_configured on any failure.
-        """
-        status = self.data_source_status()
-        if status == DataSourceStatus.NOT_CONFIGURED:
-            return self._not_configured(symbol, horizon, _NOT_CONFIGURED_NOTE)
-
-        source = self.config.get("advisor_midas_data_source", "")
+        """Advice for a fund code. Never raises."""
         try:
-            # Fonoloji — explicit ('fonoloji'), legacy '', or AUTO-PREFER
-            # (activation.prefer_fonoloji_midas; even over a stale
-            # 'tefas_scrape'/'tefas_crawler' value; explicit 'manual' opt-out
-            # wins). FAIL-SOFT: on no data / HTTP error it falls through to the
-            # tefas-crawler chain below.
-            if _prefer_fonoloji(self.config):
-                result = await self._analyze_fonoloji(symbol, horizon)
-                if result.data_source_status != DataSourceStatus.NOT_CONFIGURED:
-                    return result
-                if source == "fonoloji":
-                    # Explicitly selected but failed — still fall through to the
-                    # free chain rather than emit NOT_CONFIGURED (fail-soft).
-                    self.logger.warning(
-                        "[midas_funds] Fonoloji returned no data for %s; "
-                        "falling through to tefas-crawler chain.", symbol,
-                    )
-                else:
-                    self.logger.debug(
-                        "[midas_funds] Fonoloji (auto) no data for %s; "
-                        "trying tefas-crawler chain.", symbol,
-                    )
-
-            # Explicit manual path
-            if source == "manual":
+            if self.config.get("advisor_midas_data_source", "") == "manual":
                 return await self._analyze_manual(symbol, horizon)
-
-            # Explicit legacy scrape
-            if source == "tefas_scrape":
-                return await self._analyze_tefas_scrape(symbol, horizon)
-
-            # tefas-crawler (AVAILABLE) -- primary
-            if _tefas_crawler_available() and source in ("tefas_crawler", ""):
-                result = await self._analyze_tefas_crawler(symbol, horizon)
-                if result.data_source_status != DataSourceStatus.NOT_CONFIGURED:
-                    return result
-                self.logger.warning(
-                    "[midas_funds] tefas-crawler returned no data for %s. "
-                    "Trying tefasfon fallback.",
-                    symbol,
-                )
-
-            # tefasfon (DEGRADED) -- secondary fallback
-            if _tefasfon_available() and source in ("tefasfon", ""):
-                result = await self._analyze_tefasfon(symbol, horizon)
-                if result.data_source_status != DataSourceStatus.NOT_CONFIGURED:
-                    return result
-                self.logger.warning(
-                    "[midas_funds] tefasfon returned no data for %s. "
-                    "Trying legacy scrape fallback.",
-                    symbol,
-                )
-
-            # Legacy scrape last resort (when source='' and both libs fail)
-            return await self._analyze_tefas_scrape(symbol, horizon)
-
+            if not self._sources():
+                return self._not_configured(symbol, horizon, _NOT_CONFIGURED_NOTE)
+            navs = await asyncio.to_thread(self._load_navs, symbol)
+            if navs is None:
+                return self._not_configured(
+                    symbol, horizon,
+                    f"No source returned NAV history for fund '{symbol}'. Check the "
+                    "code on https://www.tefas.gov.tr and the network.")
+            return await self._advise(symbol, horizon, navs)
         except Exception as exc:
             return self._error_result(symbol, horizon, exc)
 
-    # ------------------------------------------------------------------
-    # Fonoloji path (AVAILABLE, optional — preferred when a key is present)
-    # ------------------------------------------------------------------
+    async def _fetch_price(self, symbol: str) -> Optional[float]:
+        if self.config.get("advisor_midas_data_source", "") == "manual":
+            return await self._read_last_manual_nav(symbol)
+        navs = await asyncio.to_thread(self._load_navs, symbol)
+        return None if navs is None else float(navs["close"].iloc[-1])
 
-    async def _analyze_fonoloji(
-        self, symbol: str, horizon: Horizon
-    ) -> AdviceResult:
-        """
-        Fetch NAV history via the Fonoloji REST API (https://fonoloji.com).
+    def _load_navs(self, symbol: str) -> Any:
+        return self._cached_bars(symbol, lambda: self._download_navs(symbol.upper()))
 
-        FAIL-SOFT: returns a NOT_CONFIGURED result (so the caller falls through
-        to the tefas-crawler chain) on missing key, HTTP error, or unparseable
-        response. Never raises.
-        """
-        import asyncio
+    def _download_navs(self, code: str) -> Any:
+        for name, fetch, status in self._sources():
+            try:
+                navs = _normalize_nav_df(fetch(code))
+            except Exception as exc:
+                logger.warning("[midas_funds] %s failed for %s: %s: %s",
+                               name, code, type(exc).__name__, str(exc)[:200])
+                continue
+            if navs is not None and len(navs) >= _MIN_NAVS:
+                self._source[code] = (name, status)
+                return navs
+        return None
 
-        loop = asyncio.get_event_loop()
-        signals = await loop.run_in_executor(
-            None, self._fetch_fonoloji, symbol, horizon
-        )
-
-        if signals is None:
-            return self._not_configured(
-                symbol, horizon,
-                (
-                    f"Fonoloji returned no NAV data for fund '{symbol}'. "
-                    "Verify ADVISOR_FONOLOJI_API_KEY (X-API-Key) and that the "
-                    "FONKODU is a valid TEFAS fund code. "
-                    "Falling through to the tefas-crawler chain."
-                ),
-            )
-
-        return await self._build_nav_result(
-            symbol, horizon,
-            signals=signals,
-            actual_status=DataSourceStatus.AVAILABLE,
-            data_source_tag="fonoloji",
-            note=(
-                f"NAV via Fonoloji API (fonoloji.com). "
-                f"Fund: {self.KNOWN_FUNDS.get(symbol.upper(), symbol)}. "
-                "No OHLCV -- SMA+RSI only."
-            ),
-        )
-
-    def _fetch_fonoloji(
-        self, symbol: str, horizon: Horizon
-    ) -> Optional[dict]:
-        """
-        Sync fetch via the shared FonolojiClient. Runs in executor.
-        Returns a signals dict or None on any failure (fail-soft).
-
-        Verified contract: GET /funds/{code}/history?period=... ->
-          {code, period, points:[{date, price, total_value, investor_count}]}
-        The `points` list maps date->date, price->close through the shared
-        `_normalize_nav_df`. The client owns caching/backoff/quota; this method
-        just selects the period token and shapes the payload.
-        """
+    def _fetch_fonoloji(self, code: str) -> Any:
         client = FonolojiClient(self.config)
         if not client.enabled:
             return None
+        return _fonoloji_payload_to_df(client.fund_history(code, period="5y"))
 
-        lookback = _LOOKBACK[horizon]
-        period = _fonoloji_period_for_lookback(lookback + 60)
-        code = symbol.upper()
+    async def _advise(self, symbol: str, horizon: Horizon, navs: Any) -> AdviceResult:
+        signals = _compute_fund_signals(navs, _KEEP_BARS[horizon])
+        source, status = self._source[symbol.upper()]
+        rationale, model_id = await self._ai_summary(symbol)
+        return await self._technical_result(
+            symbol, horizon, signals,
+            vote_direction(signals["sma_signal"], signals["rsi_signal"]),
+            source=source, price_decimals=4, status=status, n_votes=2,
+            note=f"Daily NAV via {source}. "
+                 f"Fund: {self.KNOWN_FUNDS.get(symbol.upper(), symbol)}.",
+            rationale=rationale, model_id=model_id,
+            extra={"rationale_source": "fonoloji_ai_summary" if rationale else "llm"})
 
-        payload = client.fund_history(code, period=period)
-        df = _fonoloji_payload_to_df(payload)
-        if df is not None and len(df) >= 10:
-            return _compute_fund_signals(df, lookback)
-
-        logger.debug(
-            "[midas_funds] Fonoloji NAV fetch for %r (period=%s) yielded no "
-            "usable series.", code, period,
-        )
-        return None
-
-    async def _fetch_fonoloji_ai_summary(self, symbol: str) -> Optional[dict]:
-        """
-        Fetch the FREE Fonoloji AI fund summary (GET /funds/{code}/ai-summary).
-        Runs the sync client call in an executor. FAIL-SOFT: None on no key /
-        404 (summary not yet warmed) / error, so the caller falls back to the
-        paid build_rationale() path. The client owns the 6h TTL cache + quota.
-        """
-        import asyncio
-
-        def _call():
-            try:
-                client = FonolojiClient(self.config)
-                if not client.enabled:
-                    return None
-                return client.fund_ai_summary(symbol.upper())
-            except Exception as exc:  # never break the advice loop
-                logger.debug(
-                    "[midas_funds] Fonoloji ai-summary fetch failed for %s: %s",
-                    symbol, exc,
-                )
-                return None
-
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(None, _call)
-
-    # ------------------------------------------------------------------
-    # tefas-crawler path (AVAILABLE, primary)
-    # ------------------------------------------------------------------
-
-    async def _analyze_tefas_crawler(
-        self, symbol: str, horizon: Horizon
-    ) -> AdviceResult:
-        """
-        Fetch NAV history via tefas-crawler (pip install tefas-crawler).
-
-        tefas-crawler installs as the 'tefas' package and talks to the
-        2026 tefas.gov.tr/api/funds/ JSON API (per-fund history, up to 5y).
-
-        VERIFIED tefas-crawler API (PyPI tefas-crawler>=0.6.0, README contract):
-          from tefas import Crawler
-          crawler = Crawler()
-          # Fund code goes in `name`; period via `start`/`end` (NOT start_date/
-          # end_date). Returns one row per business day with `date` + `price`.
-          df = crawler.fetch(
-              start="2024-01-01", end="2026-06-01",
-              name="TPP", columns=["code", "date", "price"],
-          )
-          # Returned DataFrame columns: code, date, price (+ title in some
-          # versions). Schema maps tefas JSON `tarih`->date, `fiyat`->price.
-
-        The 0.6.0 line talks to the new tefas.gov.tr/api/funds/ JSON API
-        internally, so the legacy /api/DB/BindHistoryInfo 404 does not apply
-        to this path.
-
-        Import-guarded: if not installed, caller falls back to tefasfon.
-        """
-        import asyncio
-
-        loop = asyncio.get_event_loop()
-        signals = await loop.run_in_executor(
-            None, self._fetch_tefas_crawler, symbol, horizon
-        )
-
-        if signals is None:
-            # Propagate NOT_CONFIGURED so caller can try next fallback
-            return self._not_configured(
-                symbol, horizon,
-                (
-                    f"tefas-crawler returned no NAV data for fund '{symbol}'. "
-                    "Possible causes: invalid FONKODU, tefas.gov.tr unreachable, "
-                    "or API change. Trying tefasfon/legacy fallback. "
-                    "Look up FONKODU at https://www.tefas.gov.tr."
-                ),
-            )
-
-        return await self._build_nav_result(
-            symbol, horizon,
-            signals=signals,
-            actual_status=DataSourceStatus.AVAILABLE,
-            data_source_tag="tefas_crawler",
-            note=(
-                f"NAV via tefas-crawler (tefas.gov.tr 2026 API). "
-                f"Fund: {self.KNOWN_FUNDS.get(symbol.upper(), symbol)}. "
-                "No OHLCV -- SMA+RSI only."
-            ),
-        )
-
-    def _fetch_tefas_crawler(
-        self, symbol: str, horizon: Horizon
-    ) -> Optional[dict]:
-        """
-        Sync fetch via tefas-crawler. Runs in executor.
-        Returns signals dict or None on any failure.
-        """
+    async def _ai_summary(self, symbol: str) -> tuple:
+        """Fonoloji's free fund summary as (rationale, model), or (None, "").
+        It replaces a paid LLM call."""
+        if not (_fonoloji_api_key(self.config)
+                and _flag(self.config, "advisor_fonoloji_ai_summary_enabled", True)):
+            return None, ""
         try:
-            from tefas import Crawler  # import guard (pip install tefas-crawler)
-        except ImportError:
-            logger.debug(
-                "[midas_funds] tefas-crawler not installed. "
-                "pip install tefas-crawler to enable AVAILABLE data source."
-            )
-            return None
-
-        try:
-            import pandas as pd
-        except ImportError:
-            return None
-
-        lookback = _LOOKBACK[horizon]
-        end_dt = datetime.utcnow()
-        start_dt = end_dt - timedelta(days=lookback + 60)
-
-        code = symbol.upper()
-        start_s = start_dt.strftime("%Y-%m-%d")
-        end_s = end_dt.strftime("%Y-%m-%d")
-
-        # CORRECT tefas-crawler signature (>=0.6.0):
-        #   fetch(start=, end=, name=<FONKODU>, columns=[...])
-        # The previous code used the non-existent start_date=/end_date= kwargs
-        # and a positional symbol, which raised TypeError on every call and
-        # silently fell through to the 404ing legacy scrape. We try the
-        # documented keyword form first, then a positional-`start` form for
-        # older releases, before giving up.
-        df = None
-        last_exc: Optional[Exception] = None
-        for attempt in (
-            lambda c: c.fetch(
-                start=start_s, end=end_s, name=code,
-                columns=["code", "date", "price"],
-            ),
-            lambda c: c.fetch(
-                start_s, end_s, name=code,
-                columns=["code", "date", "price"],
-            ),
-            # Last-ditch: minimal columns in case 'code' is rejected.
-            lambda c: c.fetch(start=start_s, end=end_s, name=code),
-        ):
-            try:
-                df = attempt(Crawler())
-                if df is not None and not getattr(df, "empty", True):
-                    break
-            except TypeError as exc:
-                last_exc = exc  # signature mismatch -> try next form
-                continue
-            except Exception as exc:
-                last_exc = exc
-                break
-
-        if df is None or getattr(df, "empty", True):
-            logger.warning(
-                "[midas_funds] tefas-crawler.fetch(name=%r) returned no data%s",
-                code,
-                f" (last error: {last_exc})" if last_exc else "",
-            )
-            return None
-
-        df = _normalize_nav_df(df)
-        if df is None or len(df) < 10:
-            logger.warning(
-                "[midas_funds] tefas-crawler returned no usable NAV series "
-                "for %r (after normalize).",
-                symbol,
-            )
-            return None
-
-        return _compute_fund_signals(df, lookback)
-
-    # ------------------------------------------------------------------
-    # tefasfon path (DEGRADED, secondary fallback)
-    # ------------------------------------------------------------------
-
-    async def _analyze_tefasfon(
-        self, symbol: str, horizon: Horizon
-    ) -> AdviceResult:
-        """
-        Fetch NAV history via tefasfon (pip install tefasfon).
-
-        tefasfon is an alternative lightweight wrapper for tefas.gov.tr.
-        Used as a secondary fallback when tefas-crawler is absent or fails.
-        """
-        import asyncio
-
-        loop = asyncio.get_event_loop()
-        signals = await loop.run_in_executor(
-            None, self._fetch_tefasfon, symbol, horizon
-        )
-
-        if signals is None:
-            return self._not_configured(
-                symbol, horizon,
-                (
-                    f"tefasfon returned no NAV data for fund '{symbol}'. "
-                    "Possible causes: invalid FONKODU or tefas.gov.tr unreachable. "
-                    "Set advisor_midas_data_source='manual' as last resort."
-                ),
-            )
-
-        return await self._build_nav_result(
-            symbol, horizon,
-            signals=signals,
-            actual_status=DataSourceStatus.DEGRADED,
-            data_source_tag="tefasfon",
-            note=(
-                f"NAV via tefasfon (tefas.gov.tr fallback wrapper). "
-                f"Fund: {self.KNOWN_FUNDS.get(symbol.upper(), symbol)}. "
-                "No OHLCV -- SMA+RSI only. "
-                "For AVAILABLE status: pip install tefas-crawler."
-            ),
-        )
-
-    def _fetch_tefasfon(
-        self, symbol: str, horizon: Horizon
-    ) -> Optional[dict]:
-        """
-        Sync fetch via tefasfon. Runs in executor.
-        Returns signals dict or None on any failure.
-
-        tefasfon API (pip install tefasfon). Two known shapes are supported
-        defensively (library versions differ):
-          # Module-level function form (documented README, dd.mm.yyyy dates):
-          from tefasfon import get_funds
-          df = get_funds(fund_type="YAT", start_date="01.04.2026",
-                         end_date="30.04.2026", fund_codes=["TPP"])
-          # -> DataFrame columns: fonKodu, fiyat, tarih, borsaBultenFiyat, ...
-          # Class form (older releases):
-          from tefasfon import Tefas
-          df = Tefas().get_fund(code, start_date=..., end_date=...)
-        """
-        try:
-            import tefasfon  # import guard (pip install tefasfon)
-        except ImportError:
-            logger.debug(
-                "[midas_funds] tefasfon not installed. "
-                "pip install tefasfon for a secondary TEFAS data source."
-            )
-            return None
-
-        try:
-            import pandas as pd
-        except ImportError:
-            return None
-
-        lookback = _LOOKBACK[horizon]
-        end_dt = datetime.utcnow()
-        start_dt = end_dt - timedelta(days=lookback + 60)
-        code = symbol.upper()
-        # tefasfon's documented function form expects dd.mm.yyyy.
-        s_dot = start_dt.strftime("%d.%m.%Y")
-        e_dot = end_dt.strftime("%d.%m.%Y")
-        s_iso = start_dt.strftime("%Y-%m-%d")
-        e_iso = end_dt.strftime("%Y-%m-%d")
-
-        df = None
-        last_exc: Optional[Exception] = None
-
-        # 1) Module-level get_funds(...) -- documented current API.
-        get_funds = getattr(tefasfon, "get_funds", None)
-        if callable(get_funds):
-            # fund_type defaults to securities funds (YAT). Tefas funds the
-            # operator tracks via Midas are predominantly YAT; if a code is a
-            # pension fund this returns empty and we fall through.
-            for ftype in ("YAT", "EMK", "BYF"):
-                try:
-                    df = get_funds(
-                        fund_type=ftype,
-                        start_date=s_dot,
-                        end_date=e_dot,
-                        fund_codes=[code],
-                    )
-                    if df is not None and not getattr(df, "empty", True):
-                        break
-                except Exception as exc:  # signature/network/parse
-                    last_exc = exc
-                    df = None
-
-        # 2) Class form Tefas().get_fund(...) -- older releases.
-        if df is None or getattr(df, "empty", True):
-            Tefas = getattr(tefasfon, "Tefas", None)
-            if Tefas is not None:
-                for kwargs in (
-                    {"start_date": s_iso, "end_date": e_iso},
-                    {"start_date": s_dot, "end_date": e_dot},
-                ):
-                    try:
-                        df = Tefas().get_fund(code, **kwargs)
-                        if df is not None and not getattr(df, "empty", True):
-                            break
-                    except Exception as exc:
-                        last_exc = exc
-                        df = None
-
-        if df is None or getattr(df, "empty", True) or len(df) < 10:
-            if last_exc is not None:
-                logger.warning(
-                    "[midas_funds] tefasfon fetch for %r failed: %s",
-                    symbol, last_exc,
-                )
-            return None
-
-        df = _normalize_nav_df(df)
-        if df is None or len(df) < 10:
-            logger.warning(
-                "[midas_funds] tefasfon returned no usable NAV series for %r "
-                "(after normalize).",
-                symbol,
-            )
-            return None
-
-        return _compute_fund_signals(df, lookback)
-
-    # ------------------------------------------------------------------
-    # Legacy tefas.gov.tr POST scrape (DEGRADED, last free-lib fallback)
-    # ------------------------------------------------------------------
-
-    async def _analyze_tefas_scrape(
-        self, symbol: str, horizon: Horizon
-    ) -> AdviceResult:
-        import asyncio
-
-        loop = asyncio.get_event_loop()
-        signals = await loop.run_in_executor(
-            None, self._fetch_tefas_scrape, symbol, horizon
-        )
-
-        if signals is None:
-            return self._not_configured(
-                symbol,
-                horizon,
-                (
-                    f"Tefas scrape returned no NAV data for fund '{symbol}'. "
-                    "Possible causes: invalid FONKODU, tefas.gov.tr unreachable, "
-                    "or CSRF/API change. "
-                    "Recommended fix: pip install tefas-crawler (AVAILABLE source). "
-                    "Last resort: set advisor_midas_data_source='manual' "
-                    "and enter NAV via /advisor/portfolio."
-                ),
-            )
-
-        return await self._build_nav_result(
-            symbol, horizon,
-            signals=signals,
-            actual_status=DataSourceStatus.DEGRADED,
-            data_source_tag="tefas_scrape",
-            note=(
-                f"NAV via tefas.gov.tr POST scrape (fragile/undocumented). "
-                f"Fund: {self.KNOWN_FUNDS.get(symbol.upper(), symbol)}. "
-                "No OHLCV -- SMA+RSI only. "
-                "Upgrade: pip install tefas-crawler for stable AVAILABLE source."
-            ),
-        )
-
-    def _fetch_tefas_scrape(
-        self, symbol: str, horizon: Horizon
-    ) -> Optional[dict]:
-        """
-        Scrape historical NAV from tefas.gov.tr (undocumented POST endpoint).
-        Runs in executor (sync). Legacy fallback.
-
-        Endpoint: POST /api/DB/BindHistoryInfo
-        Legacy form (lowercase): fontip=YAT&fonkod=<CODE>&bastarih=<dd.mm.yyyy>
-            &bittarih=<dd.mm.yyyy>  (the prior FONKODU/BASTARIH casing was wrong)
-        Response: {"data": [{"TARIH": <epoch_ms str>, "FONKODU": ..., "FIYAT": ...}]}
-        Cookies/anti-CSRF primed via a homepage GET first.
-
-        This endpoint is undocumented and frequently 404s / is WAF-blocked; it is
-        the LAST resort behind tefas-crawler and tefasfon.
-        """
-        try:
-            import requests
-            import pandas as pd
-        except ImportError:
-            raise RuntimeError("requests/pandas not installed")
-
-        lookback = _LOOKBACK[horizon]
-        end_dt = datetime.utcnow()
-        start_dt = end_dt - timedelta(days=lookback + 60)
-
-        date_fmt = "%d.%m.%Y"
-        start_str = start_dt.strftime(date_fmt)
-        end_str = end_dt.strftime(date_fmt)
-
-        session = requests.Session()
-        session.headers.update(_TEFAS_HEADERS)
-
-        try:
-            home_resp = session.get(
-                f"{_TEFAS_BASE}/TarihselVeriler.aspx", timeout=10
-            )
-            home_resp.raise_for_status()
+            answer = await asyncio.to_thread(
+                FonolojiClient(self.config).fund_ai_summary, symbol.upper())
+            text = str(answer["summary"] or "").strip() if isinstance(answer, dict) else ""
         except Exception as exc:
-            self.logger.warning("[midas_funds] Tefas homepage GET failed: %s", exc)
-            return None
-
-        csrf_token = _extract_tefas_csrf(home_resp.text)
-
-        # Legacy BindHistoryInfo expects lowercase fontip/fonkod/bastarih/bittarih
-        # (fontip=YAT for securities funds). The fonkod is the 3-letter FONKODU.
-        form_data = {
-            "fontip": "YAT",
-            "fonkod": symbol.upper(),
-            "bastarih": start_str,
-            "bittarih": end_str,
-        }
-        if csrf_token:
-            form_data["__RequestVerificationToken"] = csrf_token
-
-        try:
-            api_resp = session.post(
-                _TEFAS_HISTORY_API,
-                data=form_data,
-                headers=_TEFAS_HEADERS,
-                timeout=15,
-            )
-            api_resp.raise_for_status()
-            payload = api_resp.json()
-        except Exception as exc:
-            # Tefas POST commonly 404s (undocumented endpoint changes); 10 funds
-            # x retries flooded advisor_errors.log. Log ONE warning per 5 min,
-            # demote the rest to debug. If Tefas stays down, disable midas_funds
-            # in enabled_markets — it produces no advice anyway.
-            import time as _t
-            now = _t.monotonic()
-            if now - getattr(self, "_tefas_warn_ts", 0.0) >= 300.0:
-                self._tefas_warn_ts = now
-                self.logger.warning(
-                    "[midas_funds] Tefas API unavailable (e.g. %s: %s) — further "
-                    "occurrences suppressed 5m. Disable midas_funds in "
-                    "enabled_markets if Tefas stays down.", symbol, exc
-                )
-            else:
-                self.logger.debug(
-                    "[midas_funds] Tefas API POST failed for %s: %s", symbol, exc
-                )
-            return None
-
-        records = payload if isinstance(payload, list) else payload.get("data", [])
-        if not records:
-            self.logger.debug(
-                "[midas_funds] Tefas scrape returned empty data for %s", symbol
-            )
-            return None
-
-        try:
-            df = pd.DataFrame(records)
-            col_map = {}
-            for c in df.columns:
-                cu = str(c).upper()
-                if cu in ("TARIH", "DATE"):
-                    col_map[c] = "date"
-                elif cu in ("FIYAT", "PRICE", "NAV", "BORSABULTENFIYAT"):
-                    col_map[c] = "close"
-            df = df.rename(columns=col_map)
-            df = df.loc[:, ~df.columns.duplicated()]
-            if "date" not in df.columns or "close" not in df.columns:
-                self.logger.warning(
-                    "[midas_funds] Unexpected Tefas scrape columns: %s",
-                    list(df.columns),
-                )
-                return None
-            # BindHistoryInfo TARIH is epoch-milliseconds (numeric/str). Older
-            # variants return dd.mm.yyyy strings. Try ms first, then dd.mm.yyyy.
-            raw_date = df["date"]
-            num_date = pd.to_numeric(raw_date, errors="coerce")
-            if num_date.notna().mean() > 0.5:
-                df["date"] = pd.to_datetime(num_date, unit="ms", errors="coerce")
-            else:
-                df["date"] = pd.to_datetime(
-                    raw_date, dayfirst=True, errors="coerce"
-                )
-            df["close"] = pd.to_numeric(df["close"], errors="coerce")
-            df = df.dropna(subset=["date", "close"])
-            df = df.set_index("date").sort_index()
-        except Exception as exc:
-            self.logger.warning(
-                "[midas_funds] Tefas scrape parse failed for %s: %s", symbol, exc
-            )
-            return None
-
-        if len(df) < 10:
-            return None
-
-        return _compute_fund_signals(df, lookback)
-
-    # ------------------------------------------------------------------
-    # Manual entry path (DEGRADED, last resort)
-    # ------------------------------------------------------------------
+            logger.debug("[midas_funds] no Fonoloji summary for %s: %s", symbol, exc)
+            return None, ""
+        if not text:
+            return None, ""
+        return ("[Fonoloji AI ozeti — yatirim tavsiyesi DEGILDIR / ADVICE-ONLY] " + text,
+                f"fonoloji:{answer.get('model', 'ai-summary')}")
 
     async def _analyze_manual(self, symbol: str, horizon: Horizon) -> AdviceResult:
         """
@@ -895,7 +198,7 @@ class MidasFundsAnalyzer(BaseAnalyzer):
 
         last_nav = await self._read_last_manual_nav(symbol)
         if last_nav:
-            self.last_price[symbol] = last_nav
+            self.remember_price(symbol, last_nav)
 
         return AdviceResult(
             market=self.market,
@@ -944,189 +247,51 @@ class MidasFundsAnalyzer(BaseAnalyzer):
             )
         return None
 
-    # ------------------------------------------------------------------
-    # Shared AdviceResult builder for NAV-series paths
-    # ------------------------------------------------------------------
 
-    async def _build_nav_result(
-        self,
-        symbol: str,
-        horizon: Horizon,
-        signals: dict,
-        actual_status: DataSourceStatus,
-        data_source_tag: str,
-        note: str,
-    ) -> AdviceResult:
-        """Build AdviceResult from a NAV signals dict (async, awaits rationale)."""
-        direction = _signals_to_direction_fund(signals)
-        # Funds: only SMA + RSI vote (no BB on NAV-only series) -> n_votes=2.
-        confidence = signal_confidence(
-            signals, horizon, config=self.config, n_votes=2
-        )
-        last_nav = signals.get("close", 0)
+def _fetch_tefas_crawler(code: str) -> Any:
+    from tefas import Crawler
 
-        self.last_price[symbol] = last_nav
-
-        # Rationale source selection. When a Fonoloji key is present AND
-        # advisor_fonoloji_ai_summary_enabled (default true), use the FREE
-        # Fonoloji AI fund summary as the rationale INSTEAD of build_rationale()
-        # — which would spend the paid Anthropic budget. This makes Turkish-fund
-        # narration cost ZERO paid LLM. FAIL-SOFT: 404 (summary not yet warmed) /
-        # disabled / no key => fall back to the existing build_rationale() path.
-        rationale = None
-        model_id = self.config.get("advisor_anthropic_model", "claude-opus-4-5")
-        ai_summary_used = False
-        if (
-            _fonoloji_api_key(self.config)
-            and _flag(self.config, "advisor_fonoloji_ai_summary_enabled", True)
-        ):
-            ai = await self._fetch_fonoloji_ai_summary(symbol)
-            summary_text = (ai or {}).get("summary") if isinstance(ai, dict) else None
-            if summary_text and str(summary_text).strip():
-                rationale = (
-                    "[Fonoloji AI ozeti — yatirim tavsiyesi DEGILDIR / ADVICE-ONLY] "
-                    + str(summary_text).strip()
-                )
-                model_id = "fonoloji:" + str((ai or {}).get("model", "ai-summary"))
-                ai_summary_used = True
-                self.logger.debug(
-                    "[midas_funds] Using Fonoloji AI summary for %s "
-                    "(paid LLM skipped).", symbol,
-                )
-
-        if rationale is None:
-            rationale = await build_rationale(
-                symbol=symbol,
-                market=self.market,
-                horizon=horizon,
-                signals=signals,
-                direction=direction,
-                config=self.config,
-                caller_logger=self.logger,
-            )
-
-        extra = {
-            "klines_df": signals.get("df"),
-            "data_source": data_source_tag,
-            "rationale_source": "fonoloji_ai_summary" if ai_summary_used else "llm",
-        }
-
-        entry_low, entry_high, target, stop = horizon_levels(
-            signals, direction, horizon, config=self.config, price_decimals=4
-        )
-
-        return AdviceResult(
-            market=self.market,
-            symbol=symbol,
-            horizon=horizon,
-            direction=direction,
-            entry_low=entry_low,
-            entry_high=entry_high,
-            target_price=target,
-            stop_price=stop,
-            confidence=confidence,
-            rationale=rationale,
-            model_id=model_id,
-            data_source_status=actual_status,
-            data_source_note=note,
-            sim_enabled=str(self.config.get("sim_default_enabled", "false")).lower() == "true",
-            sim_amount_usd=float(self.config.get("sim_default_amount_usd", 1000)),
-            extra=extra,
-        )
+    end = datetime.now(timezone.utc)
+    start = end - timedelta(days=HISTORY_DAYS)
+    return Crawler().fetch(
+        start=start.strftime("%Y-%m-%d"), end=end.strftime("%Y-%m-%d"),
+        name=code, columns=["code", "date", "price"])
 
 
-# ---------------------------------------------------------------------------
-# Fund signal computation (no BB / vol_ratio -- single-price NAV series)
-# ---------------------------------------------------------------------------
+def _fetch_tefasfon(code: str) -> Any:
+    from tefasfon import get_funds
 
-def _compute_fund_signals(df, lookback: int) -> Optional[dict]:
-    """
-    Compute SMA + RSI from a NAV price DataFrame.
-    bb_signal and vol_ratio are zeroed/neutral (no OHLCV for funds).
-    """
+    end = datetime.now(timezone.utc)
+    start = end - timedelta(days=HISTORY_DAYS)
+    for fund_type in ("YAT", "EMK", "BYF"):  # securities, pension, exchange traded
+        df = get_funds(
+            fund_type=fund_type, fund_codes=[code],
+            start_date=start.strftime("%d.%m.%Y"), end_date=end.strftime("%d.%m.%Y"))
+        if df is not None and not getattr(df, "empty", True):
+            return df
+    return None
+
+
+def _compute_fund_signals(df: Any, keep_bars: int) -> dict:
+    """SMA and RSI of a NAV series. There is no OHLCV, so no Bollinger vote and
+    the volatility unit is the deviation of daily returns instead of ATR."""
     close = df["close"]
-
-    sma20 = close.rolling(min(20, len(close))).mean()
-    sma50 = close.rolling(min(50, len(close))).mean()
-    sma_signal = 1 if sma20.iloc[-1] > sma50.iloc[-1] else -1
-
-    rsi_period = min(14, len(close) - 1)
-    if rsi_period < 3:
-        rsi_signal = 0
-        rsi_val = 50.0
-    else:
-        rsi_val = _rsi(close, rsi_period).iloc[-1]
-        if rsi_val > 70:
-            rsi_signal = -1
-        elif rsi_val < 30:
-            rsi_signal = 1
-        else:
-            rsi_signal = 0
-
-    last_close = close.iloc[-1]
-    return_bars = min(lookback, len(df))
-
-    # NAV daily-return stdev as the volatility unit (no OHLCV -> no true ATR).
-    # This lets horizon_levels scale fund target/stop by the fund's own vol.
-    atr_pct = _nav_vol_pct(close)
-
+    sma20 = float(close.rolling(20, min_periods=1).mean().iloc[-1])
+    sma50 = float(close.rolling(50 if len(close) >= 50 else 20, min_periods=1).mean().iloc[-1])
+    rsi_value = float(rsi(close).iloc[-1])
+    volatility = float(close.pct_change().tail(20).std())
     return {
-        "close": last_close,
-        "sma20": sma20.iloc[-1],
-        "sma50": sma50.iloc[-1],
-        "rsi": rsi_val,
-        # No BB for single-price series (no OHLCV)
-        "sma_signal": sma_signal,
-        "rsi_signal": rsi_signal,
-        "bb_signal": 0,       # neutral -- no Bollinger on NAV-only series
-        "vol_ratio": 1.0,     # no volume for mutual funds
-        "atr_pct": atr_pct,
-        "df": df[["close"]].tail(return_bars),
+        "close": float(close.iloc[-1]),
+        "sma20": sma20,
+        "sma50": sma50,
+        "rsi": rsi_value,
+        "sma_signal": sma_vote(sma20, sma50),
+        "rsi_signal": rsi_vote(rsi_value),
+        "bb_signal": 0,
+        "vol_ratio": 1.0,
+        "atr_pct": volatility if volatility > 0 else None,
+        "df": df[["close"]].tail(keep_bars),
     }
-
-
-def _nav_vol_pct(close, window: int = 20) -> Optional[float]:
-    """
-    Daily NAV-return standard deviation (fractional) over the last `window` bars.
-    Serves as the volatility unit for funds (which have no OHLCV/ATR). None on
-    insufficient/NaN data so levels.py falls back to the configured vol floor.
-    """
-    try:
-        import math as _math
-        rets = close.pct_change().dropna()
-        if len(rets) < 5:
-            return None
-        vol = float(rets.tail(window).std())
-        if vol is None or _math.isnan(vol) or vol <= 0:
-            return None
-        return vol
-    except Exception:
-        return None
-
-
-# ---------------------------------------------------------------------------
-# Fund-specific helpers (pure functions)
-# ---------------------------------------------------------------------------
-
-def _rsi(series, period: int = 14):
-    delta = series.diff()
-    gain = (delta.where(delta > 0, 0)).rolling(period).mean()
-    loss = (-delta.where(delta < 0, 0)).rolling(period).mean()
-    rs = gain / (loss + 1e-10)
-    return 100 - (100 / (1 + rs))
-
-
-def _signals_to_direction_fund(signals: dict) -> Direction:
-    """
-    For funds: only SMA + RSI vote (no reliable BB on NAV-only series).
-    Tie (0 votes) = NEUTRAL.
-    """
-    votes = signals.get("sma_signal", 0) + signals.get("rsi_signal", 0)
-    if votes > 0:
-        return Direction.LONG
-    elif votes < 0:
-        return Direction.SHORT
-    return Direction.NEUTRAL
 
 
 def _fonoloji_payload_to_df(payload):
@@ -1232,23 +397,6 @@ def _normalize_nav_df(df):
     return df if not df.empty else None
 
 
-def _extract_tefas_csrf(html: str) -> Optional[str]:
-    """
-    Extract __RequestVerificationToken from Tefas HTML.
-    ASP.NET anti-CSRF token in a hidden input field.
-    Returns None if not found (many requests succeed without it).
-    """
-    import re
-    match = re.search(
-        r'<input[^>]+name="__RequestVerificationToken"[^>]+value="([^"]+)"',
-        html,
-        re.IGNORECASE,
-    )
-    if match:
-        return match.group(1)
-    return None
-
-
 # ---------------------------------------------------------------------------
 # Guarded offline self-test (mock payloads through the parse/rename path).
 # Run: python -m modules.advisor.core.analyzers.midas_funds
@@ -1293,11 +441,11 @@ def _self_test() -> int:
             print(f"FAIL[{name}]: normalize produced no usable close series")
             failures += 1
             continue
-        sig = _compute_fund_signals(norm, lookback=180)
+        sig = _compute_fund_signals(norm, 180)
         ok = (
             sig is not None
             and abs(sig["close"] - prices[-1]) < 1e-6
-            and sig["sma_signal"] in (-1, 1)
+            and sig["sma_signal"] == 0
             and "df" in sig
         )
         print(

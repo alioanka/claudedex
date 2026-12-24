@@ -35,19 +35,17 @@ import asyncio
 import json
 import logging
 import time
-from datetime import date, datetime, timezone, timedelta
-from typing import Any, Dict, List, Optional
+from datetime import date
+from typing import List, Optional
 
 from modules.advisor.core.kap.kap_store import upsert_disclosure, upsert_company_profile
 from modules.advisor.core.kap.kap_listener import (
     _pykap_available,
     _normalise_pykap_item,
     _normalise_kap_rest_item,
-    _parse_kap_date,
     _rate_limit,
     _USER_AGENT,
     _KAP_BASE,
-    _MIN_REQUEST_GAP_S,
 )
 
 logger = logging.getLogger("advisor.kap.crawler")
@@ -234,6 +232,8 @@ async def crawl_ticker(ticker: str, since: date, until: date,
             )
             if row:
                 extra = row["extra"] or {}
+                if isinstance(extra, str):
+                    extra = json.loads(extra)
                 last_crawl = extra.get("last_crawl_date")
                 if last_crawl:
                     last_dt = date.fromisoformat(str(last_crawl))
@@ -257,7 +257,7 @@ async def crawl_ticker(ticker: str, since: date, until: date,
             None, _crawl_ticker_rest_sync, None, since, until, rate_state
         )
         disclosures = [d for d in disclosures
-                       if d.get("ticker", "").upper() == bare]
+                       if (d.get("ticker") or "").upper() == bare]
 
     # Deduplicate
     seen: set = set()

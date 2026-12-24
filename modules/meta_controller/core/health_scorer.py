@@ -229,13 +229,11 @@ def decide(
 ) -> MetaDecision:
     """Transparent decision rules, evaluated in order:
 
-    1. INSUFFICIENT DATA: total window trades < min_trades -> KEEP
-       (confidence 0, never actuated).
-    2. HARD LOSS RULE: LIVE window P&L < -pause_loss_usd -> PAUSE
-       (this fires regardless of score; losing real money outranks any
-       blended signal). Dry-only modules trip the same rule at 2x the
-       threshold (paper losses matter less, but a badly bleeding dry
-       track wastes attention and signals a broken edge).
+    1. HARD LOSS: LIVE window P&L < -pause_loss_usd -> PAUSE, whatever the
+       sample size or score.
+    2. INSUFFICIENT DATA: total window trades < min_trades -> KEEP
+       (confidence 0, never actuated). A dry-only module past 2x the loss
+       threshold is a PAUSE, subject to the confidence rule below.
     3. SCORE BAND with hysteresis:
          health <= pause_score                       -> PAUSE
          health >= activate_score AND paused         -> ACTIVATE
@@ -248,45 +246,39 @@ def decide(
     n_total = perf.dry.closed_trades + perf.live.closed_trades
     health, conf, components = score_module_health(perf, th)
 
-    if n_total < th.min_trades or health is None:
-        return MetaDecision(
-            module=perf.module, decision=DECISION_KEEP,
-            health_score=health if health is not None else 0.0,
-            confidence=0.0,
-            reason=(
-                f"Insufficient data: {n_total} closed trades in window "
-                f"(need >= {th.min_trades}). KEEP current state."
-            ),
-            components={**components, "rule": "insufficient_data"},
-        )
-
-    # Hard loss rule.
+    # Lost money needs no minimum sample: one trade can do it.
     live_pnl = perf.live.total_pnl_usd
-    dry_pnl = perf.dry.total_pnl_usd
     if perf.live.closed_trades > 0 and live_pnl < -th.pause_loss_usd:
         return MetaDecision(
             module=perf.module, decision=DECISION_PAUSE,
-            health_score=health, confidence=max(conf, 0.9),
+            health_score=health or 0.0, confidence=max(conf, 0.9),
             reason=(
                 f"HARD LOSS RULE: LIVE P&L ${live_pnl:.2f} over window "
                 f"breaches -${th.pause_loss_usd:.2f}. PAUSE."
             ),
             components={**components, "rule": "hard_loss_live"},
         )
-    if perf.live.closed_trades == 0 and dry_pnl < -2.0 * th.pause_loss_usd:
+    if n_total < th.min_trades or health is None:
+        paused_note = (" A paused module produces no new trades, so only the operator "
+                       "can resume it." if currently_paused else "")
         return MetaDecision(
-            module=perf.module, decision=DECISION_PAUSE,
-            health_score=health, confidence=conf,
+            module=perf.module, decision=DECISION_KEEP,
+            health_score=health if health is not None else 0.0,
+            confidence=0.0,
             reason=(
-                f"HARD LOSS RULE (dry track): DRY_RUN P&L ${dry_pnl:.2f} "
-                f"breaches -${2.0 * th.pause_loss_usd:.2f} (2x live "
-                f"threshold). PAUSE — edge looks broken even on paper."
+                f"Insufficient data: {n_total} closed trades in window "
+                f"(need >= {th.min_trades}). KEEP current state.{paused_note}"
             ),
-            components={**components, "rule": "hard_loss_dry"},
+            components={**components, "rule": "insufficient_data"},
         )
 
     # Score band with hysteresis.
-    if health <= th.pause_score:
+    dry_pnl = perf.dry.total_pnl_usd
+    if perf.live.closed_trades == 0 and dry_pnl < -2.0 * th.pause_loss_usd:
+        decision, rule = DECISION_PAUSE, "hard_loss_dry"
+        reason = (f"HARD LOSS RULE (dry track): DRY_RUN P&L ${dry_pnl:.2f} "
+                  f"breaches -${2.0 * th.pause_loss_usd:.2f} (2x the live threshold). PAUSE.")
+    elif health <= th.pause_score:
         decision, rule = DECISION_PAUSE, "score_below_pause"
         reason = (
             f"Health {health:.3f} <= pause threshold {th.pause_score:.2f} "
@@ -314,7 +306,7 @@ def decide(
             f"confidence {conf:.2f} < {th.min_confidence:.2f}. Downgraded "
             f"to KEEP (advisory only)."
         )
-        decision, rule = DECISION_KEEP, f"low_confidence_downgrade"
+        decision, rule = DECISION_KEEP, "low_confidence_downgrade"
 
     return MetaDecision(
         module=perf.module, decision=decision,

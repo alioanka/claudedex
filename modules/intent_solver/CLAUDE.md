@@ -81,15 +81,10 @@ port 8102 (env override: `INTENT_SOLVER_HEALTH_PORT`).
 ## DB tables (migration 130)
 `intent_fill_opportunities` — simulated fill ledger (`is_simulated` default TRUE).
 
-## Wave-F5 ingest fix (2026-07): CoW 403-block + log spam
-CoW's Cloudflare front 403-blocked the default aiohttp User-Agent on every
-call since Jun 15 (28,589 log lines, `intent_fill_opportunities` 0 rows
-ever). Fixes in `clients.py`: (a) browser-class `User-Agent` on all client
-requests; (b) dead-source backoff — after 3 CONSECUTIVE 403s on a path the
-client warns ONCE and re-probes only hourly (recoverable without restart).
-`main_intent_solver.py` additionally suppresses repeated identical
-source-fetch warnings to once/hour. Mig 143 conditionally raises the DB
-`poll_interval_s` 60 → 3600 (only while still at the seeded default).
+## Source access
+The client identifies itself honestly. CoW has answered 403 to every production
+call, so no opportunity has ever been recorded; after 3 straight 403s a path is
+retried hourly. Recorded edge is an UPPER bound: it ignores competing solvers.
 
 ## Data-source matrix (all free, no keys, no RPC)
 | Path | Source | Key |

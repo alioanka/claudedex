@@ -4,10 +4,9 @@
 Unified historical market-data store. A slow ingest loop periodically captures
 normalized OHLCV candles + realized perp funding-rate history for the symbols
 the bot trades from FREE public sources (Binance/Bybit public REST — no API
-keys) into compact, deduplicated Postgres tables, so consumer modules
-(backtest_replay, regime_allocator, param_tuner, options_vol, advisor/ML
-retraining, TCA post-mortems) read ONE consistent history instead of each
-re-fetching. **PURE DATA — never trades, never signs, holds no secrets.**
+keys) into compact, deduplicated Postgres tables. **No module reads the warehouse yet**:
+enable it only to collect history for research.
+**PURE DATA — never trades, never signs, holds no secrets.**
 The failure mode is wasted disk, not lost money.
 
 ## Entry point
@@ -49,8 +48,8 @@ backtest window** — gap-free history is not guaranteed.
   high<low, OHLC bounds, ts flooring), dedup on the storage key. Self-tested:
   `python -m modules.market_data_warehouse.core.normalizer`.
 - `core/sources.py` — fail-soft public-REST fetchers (Binance spot klines,
-  Binance USD-M funding, Bybit v5 linear klines + funding). Return `[]` on any
-  error, never raise. Adding a source = one fetcher + one registry entry.
+  Binance USD-M funding, Bybit v5 linear klines + funding). Raise on any
+  error; the engine counts it in `/status` and goes on. Adding a source = one fetcher + one registry entry.
 - `core/warehouse_engine.py` — ingest tick: per-key high-water mark from the
   DB → fetch only what is new (minus one bar so the previously in-progress
   candle is corrected) → idempotent upsert; per-tick request budget +
@@ -96,11 +95,3 @@ Writes only `market_candles` + `market_series`. No executor imports, no keys,
 no LLM spend, no order paths. Rate-limited + fail-soft on every source: a dead
 endpoint is skipped and the tick continues.
 
-## Orchestrator wiring still needed (NOT done by this module — report items)
-- `main.py`: launch `modules/market_data_warehouse/main_market_data_warehouse.py`
-  when `MARKET_DATA_WAREHOUSE_MODULE_ENABLED=true` (mirror the meta_controller
-  block).
-- `.env.example`: `MARKET_DATA_WAREHOUSE_MODULE_ENABLED=false` and
-  `MARKET_DATA_WAREHOUSE_HEALTH_PORT=8095`.
-- Root `CLAUDE.md` module table + health-port map: 8095 = market_data_warehouse.
-- Optional dashboard: coverage panel reading `/status` + `reader.list_symbols`.

@@ -87,10 +87,9 @@ async def main() -> None:
 
     # Advisory-only — but honor the killswitch poll so the dashboard can stop it.
     from core.dry_run import start_killswitch_poller
-    try:
-        start_killswitch_poller()
-    except Exception:
-        pass
+    from core.heartbeat import start_heartbeat
+    start_killswitch_poller()
+    start_heartbeat()
 
     import asyncpg
     db_host = os.getenv('DB_HOST', 'postgres')
@@ -154,4 +153,7 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:  # how main.py stops a module; main() has cleaned up
+        pass

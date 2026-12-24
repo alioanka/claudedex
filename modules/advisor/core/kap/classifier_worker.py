@@ -39,7 +39,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Optional
+from datetime import datetime, timedelta, timezone
 
 from modules.advisor.core.kap.classifier import classify
 from modules.advisor.core.kap.kap_store import get_unclassified, store_classification
@@ -51,6 +51,9 @@ _DEFAULT_INTERVAL_S = 60
 _DEFAULT_BATCH_LIMIT = 100
 _DEFAULT_ALERT_MIN_CONF = 0.5
 _DEFAULT_ALERT_MAX_PER_CYCLE = 10
+# Older news (a backlog after downtime, or a re-queued row) is classified but
+# raises no alert and opens no simulated position: the price has moved on.
+_ACT_WITHIN = timedelta(hours=6)
 # Wave-F5 fix 7: re-queue budget-starved UNCLASSIFIED stamps after this many
 # hours (0 disables). Bounded: kap_store returns never-classified rows FIRST,
 # the batch LIMIT caps the cycle, and every attempt re-stamps classified_at so
@@ -108,7 +111,7 @@ class KapClassifierWorker:
     @property
     def interval_s(self) -> int:
         try:
-            return int(self.config.get("advisor_kap_classify_interval_s", _DEFAULT_INTERVAL_S))
+            return max(10, int(self.config.get("advisor_kap_classify_interval_s", _DEFAULT_INTERVAL_S)))
         except (ValueError, TypeError):
             return _DEFAULT_INTERVAL_S
 
@@ -230,7 +233,8 @@ class KapClassifierWorker:
             }
 
             # classify() never raises: LLM failure -> rule/UNCLASSIFIED fallback.
-            result = classify(disclosure, config=self.config, caller_logger=logger)
+            result = await asyncio.to_thread(
+                classify, disclosure, config=self.config, caller_logger=logger)
             # Mark attempted REGARDLESS of store success below — a failed store
             # must not cause the same disclosure to be re-classified next cycle.
             self._attempted_ids.add(row_id)
@@ -260,6 +264,9 @@ class KapClassifierWorker:
                     "Classified disclosures will NOT be re-LLM'd this run "
                     "(loop-guard active), but classifications are not persisting."
                 )
+
+            if datetime.now(timezone.utc) - row["disclosed_at"] > _ACT_WITHIN:
+                continue
 
             # Polarity-prior alert (non-NEUTRAL, high-confidence only).
             if (

@@ -4,10 +4,8 @@ Pure functions — no DB calls, no async, easy to unit-test. The
 orchestrator engine collects raw inputs from DB + market data, hands
 them to score_module(), and writes the resulting recommendation row.
 
-The score is deliberately simple at this stage: a weighted sum of
-four readable signals. We can swap in something fancier (gradient-
-boosted on features the operator labels via approval/rejection) once
-we have enough labeled history.
+The score is a weighted sum of readable signals. It ranks modules; it does not
+decide. 'to_live' needs every gate below to pass, including day-level evidence.
 
 Signal weights are tuned for the "DRY_RUN tells us what to ship live"
 question. They are NOT tuned for live performance attribution.
@@ -29,19 +27,26 @@ class ModuleScoreInputs:
     closed_trades: int
     winning_trades: int
     total_pnl_usd: float
-    total_volume_usd: float       # used for fee/gas ratio if available
     # Live (non-simulated) row counts. If non-zero we DOWNGRADE any
     # to_live recommendation (operator already on it).
     live_trades: int
+    live_pnl_usd: float = 0.0
+    # Paper P&L per active day over the evidence window (longer than the
+    # scoring window). One good day proves nothing.
+    daily_paper_pnls: List[float] = field(default_factory=list)
     # Per-trade pnl series for the window — used to compute Sharpe
     # (mean / stdev). When empty, sharpe_signal contributes neutral.
     trade_pnls: List[float] = field(default_factory=list)
-    # Sniper-specific extras (None for other modules).
-    detection_p95_ms: Optional[float] = None
-    jupiter_fallback_hits: Optional[int] = None
-    # Market regime — fed from /api/dashboard/summary's external feed.
     btc_24h_change_pct: Optional[float] = None
-    eth_24h_change_pct: Optional[float] = None
+
+
+def t_statistic(values: List[float]) -> Optional[float]:
+    """t of "the mean is above zero". None when it cannot be estimated."""
+    if len(values) < 3:
+        return None
+    mean = sum(values) / len(values)
+    var = sum((x - mean) ** 2 for x in values) / (len(values) - 1)
+    return mean / math.sqrt(var / len(values)) if var > 0 else None
 
 
 def _sharpe(pnls: List[float]) -> Optional[float]:
@@ -66,7 +71,7 @@ class ModuleScore:
     confidence: float       # 0.0..1.0
     recommended: str        # 'enable' | 'disable' | 'to_dry' | 'to_live' | 'hold'
     reason: str
-    components: dict        # breakdown of the four signals for audit
+    components: dict        # breakdown of the signals for audit
 
 
 # Thresholds that determine the recommendation. Adjustable via config
@@ -74,6 +79,11 @@ class ModuleScore:
 _MIN_TRADES_FOR_LIVE_RECOMMENDATION = 100
 _MIN_WIN_RATE_FOR_LIVE = 0.55
 _MIN_PNL_USD_FOR_LIVE = 10.0
+# Day-level evidence. Trades within a day are correlated, so days are the
+# sample. The bar is above the usual t=2 because seven modules are tested again
+# on every tick, and one of them passing by luck is likely.
+_MIN_ACTIVE_DAYS_FOR_LIVE = 14
+_MIN_DAILY_T_FOR_LIVE = 2.5
 _MAX_LOSS_FOR_DISABLE_RECOMMENDATION = -50.0
 
 
@@ -168,42 +178,50 @@ def score_module(inputs: ModuleScoreInputs) -> ModuleScore:
             components=components,
         )
 
-    if (
-        inputs.closed_trades >= _MIN_TRADES_FOR_LIVE_RECOMMENDATION
-        and win_rate >= _MIN_WIN_RATE_FOR_LIVE
-        and inputs.total_pnl_usd >= _MIN_PNL_USD_FOR_LIVE
-        and inputs.live_trades == 0
-    ):
-        return ModuleScore(
-            score=score,
-            confidence=confidence,
-            recommended='to_live',
-            reason=(
-                f"DRY_RUN stats: {inputs.closed_trades} trades, "
-                f"win_rate={win_rate*100:.1f}%, P&L=${inputs.total_pnl_usd:.2f} "
-                f"— PAPER evidence only (no real-fill validation); confirm "
-                f"execution quality (TCA) and net-of-cost edge before approving"
-            ),
-            components=components,
-        )
+    if inputs.live_trades > 0:
+        if inputs.live_pnl_usd < 0:
+            return ModuleScore(
+                score=score,
+                confidence=min(inputs.live_trades / _MIN_TRADES_FOR_LIVE_RECOMMENDATION, 1.0),
+                recommended='to_dry',
+                reason=(f"Live P&L is ${inputs.live_pnl_usd:.2f} over "
+                        f"{inputs.live_trades} trades in the window."),
+                components=components,
+            )
+        return ModuleScore(score=score, confidence=confidence, recommended='hold',
+                           reason=(f"Live and not losing (${inputs.live_pnl_usd:.2f} over "
+                                   f"{inputs.live_trades} trades)."),
+                           components=components)
 
-    # Pulled back from live: live_trades > 0 AND total_pnl negative
-    if inputs.live_trades > 0 and inputs.total_pnl_usd < 0:
-        return ModuleScore(
-            score=score,
-            confidence=confidence,
-            recommended='to_dry',
-            reason=(
-                f"Live P&L over window negative (${inputs.total_pnl_usd:.2f}); "
-                f"recommend reverting to DRY_RUN to avoid further loss."
-            ),
-            components=components,
-        )
-
+    days = inputs.daily_paper_pnls
+    t = t_statistic(days)
+    components['evidence_days'] = len(days)
+    components['daily_t_stat'] = round(t, 3) if t is not None else None
+    missing = [text for failed, text in (
+        (inputs.closed_trades < _MIN_TRADES_FOR_LIVE_RECOMMENDATION,
+         f"{inputs.closed_trades}/{_MIN_TRADES_FOR_LIVE_RECOMMENDATION} trades"),
+        (win_rate < _MIN_WIN_RATE_FOR_LIVE,
+         f"win rate {win_rate:.0%} < {_MIN_WIN_RATE_FOR_LIVE:.0%}"),
+        (inputs.total_pnl_usd < _MIN_PNL_USD_FOR_LIVE,
+         f"P&L ${inputs.total_pnl_usd:.2f} < ${_MIN_PNL_USD_FOR_LIVE:.0f}"),
+        (len(days) < _MIN_ACTIVE_DAYS_FOR_LIVE,
+         f"{len(days)}/{_MIN_ACTIVE_DAYS_FOR_LIVE} active days"),
+        (t is None or t < _MIN_DAILY_T_FOR_LIVE,
+         f"daily P&L t={'n/a' if t is None else format(t, '.2f')} < {_MIN_DAILY_T_FOR_LIVE}"),
+    ) if failed]
+    if missing:
+        return ModuleScore(score=score, confidence=confidence, recommended='hold',
+                           reason="Stay in DRY_RUN: " + ", ".join(missing) + ".",
+                           components=components)
     return ModuleScore(
         score=score,
         confidence=confidence,
-        recommended='hold',
-        reason='Within thresholds; no action recommended.',
+        recommended='to_live',
+        reason=(
+            f"Paper only: {inputs.closed_trades} trades in the window, win rate "
+            f"{win_rate:.0%}, P&L ${inputs.total_pnl_usd:.2f}; daily P&L t={t:.2f} over "
+            f"{len(days)} days. Paper fills are not real fills: check execution "
+            f"quality before approving."
+        ),
         components=components,
     )

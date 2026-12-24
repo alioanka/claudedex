@@ -81,15 +81,14 @@ async def _start_health_server(port: int) -> None:
 
 
 async def main() -> None:
-    logger.info("🧠 Meta Controller Module Starting...")
+    logger.info("Meta Controller Module Starting...")
     logger.info(f"   Working dir: {Path.cwd()}")
 
     # Never trades — but honor the killswitch poll so the dashboard can stop it.
     from core.dry_run import start_killswitch_poller
-    try:
-        start_killswitch_poller()
-    except Exception:
-        pass
+    from core.heartbeat import start_heartbeat
+    start_killswitch_poller()
+    start_heartbeat()
 
     import asyncpg
     db_host = os.getenv('DB_HOST', 'postgres')
@@ -114,7 +113,7 @@ async def main() -> None:
     health_port = int(os.getenv('META_CONTROLLER_HEALTH_PORT', '8090'))
     await _start_health_server(health_port)
 
-    from modules.meta_controller.core.meta_engine import run_loop, load_meta_config, run_tick
+    from modules.meta_controller.core.meta_engine import run_loop, load_meta_config
 
     async def get_config():
         cfg = await load_meta_config(pool)
@@ -144,4 +143,7 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:  # how main.py stops a module; main() has cleaned up
+        pass

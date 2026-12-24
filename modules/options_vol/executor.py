@@ -24,9 +24,12 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import uuid
 from typing import Any, Dict, Optional
+
+from modules.options_vol.hedge_advisor import MIN_CONTRACTS
 
 logger = logging.getLogger("OptionsVolModule.Executor")
 
@@ -43,6 +46,18 @@ class OptionsVolExecutor:
     # ------------------------------------------------------------------
     # Gate chain
     # ------------------------------------------------------------------
+    async def live_hedged_delta_usd(self) -> float:
+        """Delta already covered by unexpired live puts, so that a standing
+        exposure is not hedged again every hour."""
+        async with self.db_pool.acquire() as conn:
+            return float(await conn.fetchval(
+                """
+                SELECT COALESCE(SUM(contracts * ABS(delta) * index_price), 0)
+                FROM options_vol_suggestions
+                WHERE is_simulated = FALSE AND status = 'live_submitted'
+                  AND side = 'BUY' AND option_type = 'put' AND expiry > NOW()
+                """))
+
     async def _month_live_premium_usd(self) -> float:
         """LIVE premium spent this calendar month (BUY legs only). Fail-CLOSED:
         a DB error returns +inf so the budget gate refuses live."""
@@ -160,6 +175,11 @@ class OptionsVolExecutor:
             instrument=instrument, premium_usd=premium_usd)
         if skip_reason is None and (not instrument or float(leg.get("contracts") or 0) <= 0):
             skip_reason = "missing_instrument_or_size"
+        # Round down to whole lots; never up, which would break the premium cap.
+        step = MIN_CONTRACTS.get(currency)
+        lots = math.floor(float(leg.get("contracts") or 0) / step + 1e-9) if step else 0
+        if skip_reason is None and lots < 1:
+            skip_reason = "below_min_order_size"
 
         status, order_id, is_simulated = "simulated", None, True
         if skip_reason is None:
@@ -168,14 +188,11 @@ class OptionsVolExecutor:
                 skip_reason = "exchange_client_unavailable"
             else:
                 try:
-                    amount = float(leg["contracts"])
-                    # Limit BUY at current mark in coin terms (Deribit options
-                    # are quoted in the base coin). usd_mark/index = coin price.
-                    index_price = float(signal.get("index_price") or 0.0)
-                    coin_price = (premium_usd / amount / index_price
-                                  if index_price > 0 and amount > 0 else None)
+                    amount = round(lots * step, 8)
+                    premium_usd *= amount / float(leg["contracts"])
+                    leg = {**leg, "contracts": amount, "premium_usd": premium_usd}
                     order = await exchange.create_order(
-                        instrument, "limit", "buy", amount, coin_price)
+                        instrument, "limit", "buy", amount, leg["limit_price_coin"])
                     order_id = (order or {}).get("id")
                     status, is_simulated = "live_submitted", False
                     self.live_orders += 1

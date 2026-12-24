@@ -29,22 +29,18 @@ from modules.execution_quality.core.cost_model import (
     compute_trade_cost,
 )
 
+from modules.orchestrator_ai.core.orchestrator_engine import _MODULE_QUERIES, trade_filter
+
 logger = logging.getLogger("execution_quality")
 
 _LOGS = Path("logs")
 _KILLSWITCH = _LOGS / ".killswitch"
 _PAUSE = _LOGS / ".pause_execution_quality"
 
-# Single-source table/time-col names against orchestrator_ai where possible so
-# the meta layers never drift. Import is fail-soft: TCA has its own map.
-try:
-    from modules.orchestrator_ai.core.orchestrator_engine import _MODULE_QUERIES
-except Exception:  # pragma: no cover — orchestrator absent in some deploys
-    _MODULE_QUERIES = {}
-
 # Metadata keys modules may use for intent capture / costs. First hit wins.
 _QUOTE_ENTRY_KEYS = ("quoted_entry_price", "expected_entry_price",
-                     "expected_price", "quote_price", "quoted_price")
+                     "expected_price", "quote_price", "quoted_price",
+                     "entry_market_price")
 _QUOTE_EXIT_KEYS = ("quoted_exit_price", "expected_exit_price")
 _GAS_KEYS = ("gas_cost_usd", "gas_usd", "gas_cost", "gas_fee_usd")
 _FEE_KEYS = ("fees_usd", "fee_usd", "total_fees_usd")
@@ -86,6 +82,10 @@ def _meta_f(meta: Dict[str, Any], keys) -> Optional[float]:
 # ───────────────────────── per-module normalizers ─────────────────────────
 # Each returns TradeCostInputs or None (row unusable). Fail-soft per row.
 
+def _sum_meta(meta: Dict[str, Any], *keys: str) -> float:
+    return sum(_f(meta.get(k)) or 0.0 for k in keys)
+
+
 def _common_quotes(meta: Dict[str, Any]) -> Dict[str, Optional[float]]:
     return {
         "quoted_entry_price": _meta_f(meta, _QUOTE_ENTRY_KEYS),
@@ -95,27 +95,19 @@ def _common_quotes(meta: Dict[str, Any]) -> Dict[str, Optional[float]]:
 
 def _norm_dex(r) -> Optional[TradeCostInputs]:
     meta = _meta(r)
-    notional = _f(r["usd_value"]) or 0.0
-    gas = _meta_f(meta, _GAS_KEYS)
-    components: Dict[str, Any] = {}
-    if gas is None:
-        # Legacy column; unit not guaranteed USD — say so instead of hiding it.
-        gas = _f(r["gas_fee"]) or 0.0
-        if gas:
-            components["gas_unit_assumed"] = "usd_from_gas_fee_column"
-    rec_slip = _f(r["slippage"])  # DECIMAL(5,4) fraction -> bps
-    gross = _f(r["profit_loss"])
+    gas = _f(r["gas_fee"]) or 0.0
+    fee = _meta_f(meta, _FEE_KEYS) or 0.0
+    net = _f(r["profit_loss"])
+    slip = _f(r["slippage"])  # fraction
     return TradeCostInputs(
         module="dex", trade_ref=str(r["trade_id"]), venue=str(r["chain"] or ""),
-        side=str(r["side"] or "buy"), is_simulated=True,  # table has no flag
-        notional_usd=notional,
+        side=str(r["side"] or "buy"), is_simulated=bool(r["simulated"]),
+        notional_usd=_f(r["usd_value"]) or 0.0,
         entry_price=_f(r["entry_price"]), exit_price=_f(r["exit_price"]),
-        recorded_entry_slippage_bps=None if rec_slip is None else rec_slip * 10_000.0,
-        fee_usd=_meta_f(meta, _FEE_KEYS) or 0.0, gas_usd=gas or 0.0,
-        extra_cost_usd=_meta_f(meta, _EXTRA_KEYS) or 0.0,
-        gross_pnl_usd=gross, net_pnl_usd=gross,
-        trade_time=r["trade_time"], components=components,
-        **_common_quotes(meta),
+        recorded_entry_slippage_bps=None if slip is None else slip * 10_000.0,
+        fee_usd=fee, gas_usd=gas,
+        gross_pnl_usd=None if net is None else net + gas + fee, net_pnl_usd=net,
+        trade_time=r["trade_time"], **_common_quotes(meta),
     )
 
 
@@ -128,8 +120,8 @@ def _norm_solana(r) -> Optional[TradeCostInputs]:
         fee_usd = (_f(r["fees_sol"]) or 0.0) * sol_usd
     net = _f(r["pnl_usd"])
     return TradeCostInputs(
-        module="solana", trade_ref=str(r["trade_ref"]), venue="solana",
-        side=str(r["side"] or "buy"), is_simulated=bool(r["is_simulated"]),
+        module="solana", trade_ref=str(r["trade_id"] or r["id"]), venue="solana",
+        side=str(r["side"] or "buy"), is_simulated=bool(r["simulated"]),
         notional_usd=notional,
         entry_price=_f(r["entry_price"]), exit_price=_f(r["exit_price"]),
         fee_usd=fee_usd or 0.0, gas_usd=_meta_f(meta, _GAS_KEYS) or 0.0,
@@ -144,13 +136,13 @@ def _norm_solana(r) -> Optional[TradeCostInputs]:
 def _norm_futures(r) -> Optional[TradeCostInputs]:
     meta = _meta(r)
     return TradeCostInputs(
-        module="futures", trade_ref=str(r["trade_ref"]),
+        module="futures", trade_ref=str(r["id"]),
         venue=str(r["exchange"] or ""), side=str(r["side"] or "long"),
-        is_simulated=bool(r["is_simulated"]),
+        is_simulated=bool(r["simulated"]),
         notional_usd=_f(r["notional_value"]) or 0.0,
         entry_price=_f(r["entry_price"]), exit_price=_f(r["exit_price"]),
         fee_usd=_f(r["fees"]) or 0.0, gas_usd=0.0,
-        extra_cost_usd=_meta_f(meta, _EXTRA_KEYS) or 0.0,
+        extra_cost_usd=max(0.0, -(_f(meta.get("funding_usd")) or 0.0)),  # funding paid
         gross_pnl_usd=_f(r["pnl"]), net_pnl_usd=_f(r["net_pnl"]),
         trade_time=r["trade_time"], components={},
         **_common_quotes(meta),
@@ -173,7 +165,7 @@ def _norm_arbitrage(r) -> Optional[TradeCostInputs]:
     return TradeCostInputs(
         module="arbitrage", trade_ref=str(r["trade_id"]),
         venue=str(r["chain"] or ""), side=str(r["side"] or "buy"),
-        is_simulated=bool(r["is_simulated"]),
+        is_simulated=bool(r["simulated"]),
         notional_usd=_f(r["entry_usd"]) or 0.0,
         entry_price=_f(r["entry_price"]), exit_price=_f(r["exit_price"]),
         fee_usd=_meta_f(meta, _FEE_KEYS) or 0.0, gas_usd=gas,
@@ -189,96 +181,49 @@ def _norm_generic_usd(module: str):
     def norm(r) -> Optional[TradeCostInputs]:
         meta = _meta(r)
         net = _f(r["profit_loss"])
-        fee = _meta_f(meta, _FEE_KEYS) or 0.0
+        fee = _meta_f(meta, _FEE_KEYS)
+        if fee is None:
+            fee = _sum_meta(meta, "entry_fee_usd", "exit_fee_usd")
+        if module == "sniper":
+            fee += _sum_meta(meta, "exit_fee_sol") * (_f(r["native_price_at_exit"]) or 0.0)
+            if r["side"] != "sell":  # the entry fee belongs to the final row, once
+                fee += _sum_meta(meta, "entry_fees_sol") * (_f(r["native_price_at_entry"]) or 0.0)
+        gas = _meta_f(meta, _GAS_KEYS) or 0.0
+        extra = _meta_f(meta, _EXTRA_KEYS) or 0.0
         return TradeCostInputs(
-            module=module, trade_ref=str(r["trade_id"]),
-            venue=str(r["chain"] or ""), side=str(r["side"] or "buy"),
-            is_simulated=bool(r["is_simulated"]) if r["is_simulated"] is not None else True,
+            module=module, trade_ref=str(r["trade_id"]), venue=str(r["chain"] or ""),
+            # A sniper partial exit is stored as side='sell', but its entry was a buy.
+            side="buy" if module == "sniper" else str(r["side"] or "buy"),
+            is_simulated=bool(r["simulated"]),
             notional_usd=_f(r["entry_usd"]) or 0.0,
             entry_price=_f(r["entry_price"]), exit_price=_f(r["exit_price"]),
-            fee_usd=fee, gas_usd=_meta_f(meta, _GAS_KEYS) or 0.0,
-            extra_cost_usd=_meta_f(meta, _EXTRA_KEYS) or 0.0,
-            gross_pnl_usd=None if net is None else net + fee, net_pnl_usd=net,
-            trade_time=r["trade_time"], components={},
-            **_common_quotes(meta),
+            fee_usd=fee, gas_usd=gas, extra_cost_usd=extra,
+            gross_pnl_usd=None if net is None else net + fee + gas + extra,
+            net_pnl_usd=net, trade_time=r["trade_time"], **_common_quotes(meta),
         )
     return norm
 
 
-# module -> (table, SELECT sql with {hours}/$1=limit, normalizer)
-_TCA_SOURCES: Dict[str, Dict[str, Any]] = {
-    "dex": {
-        "table": "trades",
-        "sql": ("SELECT trade_id, chain, side, entry_price, exit_price, usd_value, "
-                "gas_fee, slippage, profit_loss, metadata, "
-                "entry_timestamp AS trade_time FROM trades "
-                "WHERE status='closed' AND entry_timestamp > NOW() - INTERVAL '{hours} hours' "
-                "ORDER BY entry_timestamp DESC LIMIT $1"),
-        "norm": _norm_dex,
-    },
-    "solana": {
-        "table": "solana_trades",
-        "sql": ("SELECT COALESCE(trade_id, id::text) AS trade_ref, side, strategy, "
-                "entry_price, exit_price, amount_sol, sol_price_usd, fees_sol, "
-                "pnl_usd, is_simulated, metadata, entry_time AS trade_time "
-                "FROM solana_trades "
-                "WHERE entry_time > NOW() - INTERVAL '{hours} hours' "
-                "ORDER BY entry_time DESC LIMIT $1"),
-        "norm": _norm_solana,
-    },
-    "futures": {
-        "table": "futures_trades",
-        "sql": ("SELECT id::text AS trade_ref, exchange, side, entry_price, "
-                "exit_price, notional_value, fees, pnl, net_pnl, is_simulated, "
-                "metadata, entry_time AS trade_time FROM futures_trades "
-                "WHERE entry_time > NOW() - INTERVAL '{hours} hours' "
-                "ORDER BY entry_time DESC LIMIT $1"),
-        "norm": _norm_futures,
-    },
-    "arbitrage": {
-        "table": "arbitrage_trades",
-        "sql": ("SELECT trade_id, chain, side, entry_price, exit_price, entry_usd, "
-                "profit_loss, is_simulated, metadata, "
-                "entry_timestamp AS trade_time FROM arbitrage_trades "
-                "WHERE status='closed' AND entry_timestamp > NOW() - INTERVAL '{hours} hours' "
-                "ORDER BY entry_timestamp DESC LIMIT $1"),
-        "norm": _norm_arbitrage,
-    },
-    "sniper": {
-        "table": "sniper_trades",
-        "sql": ("SELECT trade_id, chain, side, entry_price, exit_price, entry_usd, "
-                "profit_loss, is_simulated, metadata, "
-                "entry_timestamp AS trade_time FROM sniper_trades "
-                "WHERE status='closed' AND entry_timestamp > NOW() - INTERVAL '{hours} hours' "
-                "ORDER BY entry_timestamp DESC LIMIT $1"),
-        "norm": _norm_generic_usd("sniper"),
-    },
-    "copy_trading": {
-        "table": "copytrading_trades",
-        "sql": ("SELECT trade_id, chain, side, entry_price, exit_price, entry_usd, "
-                "profit_loss, is_simulated, metadata, "
-                "entry_timestamp AS trade_time FROM copytrading_trades "
-                "WHERE status='closed' AND entry_timestamp > NOW() - INTERVAL '{hours} hours' "
-                "ORDER BY entry_timestamp DESC LIMIT $1"),
-        "norm": _norm_generic_usd("copy_trading"),
-    },
-    "ai": {
-        "table": "ai_trades",
-        "sql": ("SELECT trade_id, chain, side, entry_price, exit_price, entry_usd, "
-                "profit_loss, is_simulated, metadata, "
-                "entry_timestamp AS trade_time FROM ai_trades "
-                "WHERE status='closed' AND entry_timestamp > NOW() - INTERVAL '{hours} hours' "
-                "ORDER BY entry_timestamp DESC LIMIT $1"),
-        "norm": _norm_generic_usd("ai"),
-    },
+_NORMALIZERS: Dict[str, Callable] = {
+    "dex": _norm_dex,
+    "solana": _norm_solana,
+    "futures": _norm_futures,
+    "arbitrage": _norm_arbitrage,
+    "sniper": _norm_generic_usd("sniper"),
+    "copy_trading": _norm_generic_usd("copy_trading"),
+    "ai": _norm_generic_usd("ai"),
 }
 
-# Drift guard against orchestrator_ai's schema map (warn-only, never fatal).
-for _m, _spec in _TCA_SOURCES.items():
-    _ref = _MODULE_QUERIES.get(_m)
-    if _ref and _ref.get("table") != _spec["table"]:
-        logger.warning("TCA table drift for %s: tca=%s orchestrator=%s",
-                       _m, _spec["table"], _ref.get("table"))
+
+async def _fetch_closed(conn, module: str, hours: int, limit: int):
+    schema = _MODULE_QUERIES[module]
+    when = schema["time_col"]
+    utc = when if schema["time_is_tz"] else f"({when} AT TIME ZONE 'UTC')"
+    return await conn.fetch(
+        f"SELECT *, {utc} AS trade_time, {schema['sim_expr']} AS simulated "
+        f"FROM {schema['table']} WHERE {trade_filter(schema)} "
+        f"AND {when} > NOW() - make_interval(hours => $1) ORDER BY {when} DESC LIMIT $2",
+        hours, limit)
 
 
 # ───────────────────────────── config / persist ─────────────────────────────
@@ -369,38 +314,34 @@ async def run_tick(pool, cfg: dict) -> Dict[str, Any]:
         "rows_skipped_bad": 0, "modules": {},
     }
 
-    for module, spec in _TCA_SOURCES.items():
+    for module, normalize in _NORMALIZERS.items():
         try:
             async with pool.acquire() as conn:
-                rows = await conn.fetch(spec["sql"].format(hours=hours), limit)
+                rows = await _fetch_closed(conn, module, hours, limit)
                 results: List[TradeCostResult] = []
+                inserted = 0
                 for row in rows:
                     try:
-                        inp = spec["norm"](row)
-                        if inp is None:
-                            summary["rows_skipped_bad"] += 1
+                        inp = normalize(row)
+                        if inp.is_simulated and not include_sim:
                             continue
-                        if not include_sim and inp.is_simulated:
-                            continue
-                        results.append(
-                            compute_trade_cost(inp, sandwich_suspect_bps=sandwich_bps)
-                        )
+                        res = compute_trade_cost(inp, sandwich_suspect_bps=sandwich_bps)
+                        inserted += await _persist_trade_cost(conn, res)
+                        results.append(res)
                     except Exception as exc:
+                        if not summary["rows_skipped_bad"]:
+                            logger.warning("%s trade skipped: %s", module, exc)
                         summary["rows_skipped_bad"] += 1
-                        logger.debug("TCA %s row skipped: %s", module, exc)
 
-                inserted = 0
-                for res in results:
-                    try:
-                        if await _persist_trade_cost(conn, res):
-                            inserted += 1
-                    except Exception as exc:
-                        logger.debug("TCA %s persist skipped: %s", module, exc)
-
-                card = aggregate_scorecard(results, thresholds=thresholds,
+                # Paper costs are modelled and live costs are measured, so the
+                # two never share an average.
+                live = [r for r in results if not r.is_simulated]
+                scored, track = (live, "live") if live else (results, "paper")
+                card = aggregate_scorecard(scored, thresholds=thresholds,
                                            min_trades_for_breaches=min_trades)
                 await _persist_scorecard(conn, module, hours, card, {
-                    "rows_fetched": len(rows),
+                    "track": track, "rows_fetched": len(rows),
+                    "truncated": len(rows) >= limit,
                     "include_simulated": include_sim,
                     "sandwich_suspect_bps": sandwich_bps,
                 })
@@ -409,35 +350,33 @@ async def run_tick(pool, cfg: dict) -> Dict[str, Any]:
             summary["trades_scored"] += card["trades_scored"]
             summary["rows_inserted"] += inserted
             summary["modules"][module] = {
-                "trades": card["trades_scored"],
+                "trades": card["trades_scored"], "track": track,
                 "coverage_pct": card["quote_coverage_pct"],
                 "avg_total_cost_bps": card["avg_total_cost_bps"],
                 "breaches": len(card["breaches"]),
             }
             if card["breaches"]:
-                logger.warning("TCA breach %s: %s", module, card["breaches"])
+                logger.warning("TCA breach %s (%s): %s", module, track, card["breaches"])
         except Exception as exc:
-            logger.error("TCA tick failed for %s (fail-soft): %s", module, exc)
+            logger.error("TCA tick failed for %s: %s", module, exc)
 
     return summary
 
 
 async def run_loop(pool, *, get_config: Optional[Callable] = None) -> None:
     """Forever: load config, run a tick, sleep tick_interval_seconds."""
+    cfg: dict = {}
     while True:
-        cfg = await get_config() if get_config else {}
-        if _KILLSWITCH.exists():
-            logger.info("killswitch present — TCA tick skipped")
-        elif _PAUSE.exists():
-            logger.info("execution_quality paused — tick skipped")
-        else:
-            try:
+        try:
+            if get_config:
+                cfg = await get_config()
+            if _KILLSWITCH.exists() or _PAUSE.exists():
+                logger.info("kill switch or pause is set: tick skipped")
+            else:
                 s = await run_tick(pool, cfg)
-                logger.info(
-                    "TCA tick: modules=%d trades=%d new_rows=%d bad_rows=%d",
-                    s["modules_scored"], s["trades_scored"],
-                    s["rows_inserted"], s["rows_skipped_bad"],
-                )
-            except Exception as exc:
-                logger.error("TCA tick failed (fail-soft): %s", exc)
-        await asyncio.sleep(int((cfg or {}).get("tick_interval_seconds", 1800)))
+                logger.info("tick: modules=%d trades=%d new_rows=%d bad_rows=%d",
+                            s["modules_scored"], s["trades_scored"],
+                            s["rows_inserted"], s["rows_skipped_bad"])
+        except Exception as exc:
+            logger.error("tick failed: %s", exc)
+        await asyncio.sleep(int(cfg.get("tick_interval_seconds", 1800)))

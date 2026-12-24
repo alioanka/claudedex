@@ -136,16 +136,24 @@ def parse_registry(cfg: dict) -> List[dict]:
 
 # ───────────────────────────── DB helpers ──────────────────────────────────
 
-async def _read_current_value(conn, ctype: str, key: str) -> Optional[float]:
+async def _read_current_value(conn, ctype: str, key: str):
+    """(value, updated_at) of one knob, or (None, None) when absent or not a number."""
+    row = await conn.fetchrow(
+        "SELECT value, updated_at FROM config_settings WHERE config_type=$1 AND key=$2",
+        ctype, key)
     try:
-        raw = await conn.fetchval(
-            "SELECT value FROM config_settings WHERE config_type=$1 AND key=$2",
-            ctype, key,
-        )
-        return None if raw is None else float(raw)
-    except (TypeError, ValueError) as exc:
-        logger.warning("current value of %s/%s is non-numeric: %s", ctype, key, exc)
-        return None
+        return (float(row["value"]), row["updated_at"]) if row else (None, None)
+    except (TypeError, ValueError):
+        logger.warning("%s/%s is not a number", ctype, key)
+        return None, None
+
+
+def _older_than(when: Optional[datetime], hours: float) -> bool:
+    if when is None:
+        return True
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return datetime.now(timezone.utc) - when >= timedelta(hours=hours)
 
 
 async def _load_state(conn, entry: dict) -> bandit.BanditState:
@@ -190,12 +198,7 @@ async def _reward_due(conn, entry: dict, reward_window_hours: float) -> bool:
         "WHERE config_type=$1 AND key=$2",
         entry["config_type"], entry["key"],
     )
-    if last is None:
-        return True
-    now = datetime.now(timezone.utc)
-    if last.tzinfo is None:
-        last = last.replace(tzinfo=timezone.utc)
-    return now - last >= timedelta(hours=reward_window_hours)
+    return _older_than(last, reward_window_hours)
 
 
 # ───────────────────────────── reward ──────────────────────────────────────
@@ -253,12 +256,7 @@ async def _cooldown_ok(conn, ctype: str, key: str, cooldown_hours: float) -> boo
         "WHERE config_type=$1 AND key=$2 AND status='auto_applied'",
         ctype, key,
     )
-    if last is None:
-        return True
-    now = datetime.now(timezone.utc)
-    if last.tzinfo is None:
-        last = last.replace(tzinfo=timezone.utc)
-    return now - last >= timedelta(hours=cooldown_hours)
+    return _older_than(last, cooldown_hours)
 
 
 async def try_auto_apply(conn, entry: dict, p: bandit.Proposal,
@@ -294,27 +292,22 @@ async def try_auto_apply(conn, entry: dict, p: bandit.Proposal,
                        entry["config_type"], entry["key"])
         return False
     new_value = f"{value:g}"
-    await conn.execute(
-        "UPDATE config_settings SET value=$3, updated_at=NOW(), "
-        "updated_by='param_tuner' WHERE config_type=$1 AND key=$2",
-        entry["config_type"], entry["key"], new_value,
-    )
-    await conn.execute(
-        "UPDATE param_proposals SET status='auto_applied', applied_at=NOW(), "
-        "components = components || $2::jsonb WHERE id=$1",
-        proposal_id, json.dumps({"old_value": old, "new_value": new_value}),
-    )
-    try:  # audit trail for the dashboard's existing config-history view
+    # updated_by / changed_by are user ids; the tuner is not a user.
+    async with conn.transaction():
         await conn.execute(
-            "INSERT INTO config_history (config_type, key, old_value, "
-            " new_value, change_source, changed_by, reason, timestamp) "
-            "VALUES ($1,$2,$3,$4,'param_tuner','param_tuner',$5, NOW())",
+            "UPDATE config_settings SET value=$3, updated_at=NOW(), updated_by=NULL "
+            "WHERE config_type=$1 AND key=$2",
+            entry["config_type"], entry["key"], new_value)
+        await conn.execute(
+            "UPDATE param_proposals SET status='auto_applied', applied_at=NOW(), "
+            "components = components || $2::jsonb WHERE id=$1",
+            proposal_id, json.dumps({"old_value": old, "new_value": new_value}))
+        await conn.execute(
+            "INSERT INTO config_history (config_type, key, old_value, new_value, "
+            " change_source, changed_by_username, reason) "
+            "VALUES ($1,$2,$3,$4,'param_tuner','param_tuner',$5)",
             entry["config_type"], entry["key"], old, new_value,
-            f"bandit auto-apply (proposal {proposal_id}); revert by "
-            f"restoring old_value",
-        )
-    except Exception as exc:
-        logger.warning("config_history insert fail-soft: %s", exc)
+            f"bandit auto-apply (proposal {proposal_id}); revert by restoring old_value")
     logger.warning("AUTO-APPLIED %s/%s: %s -> %s (proposal %d, bounds [%g, %g])",
                    entry["config_type"], entry["key"], old, new_value,
                    proposal_id, lo, hi)
@@ -340,7 +333,7 @@ async def run_tick(pool, cfg: dict) -> dict:
         for entry in registry:
             try:
                 summary["tunables"] += 1
-                current = await _read_current_value(
+                current, changed_at = await _read_current_value(
                     conn, entry["config_type"], entry["key"])
                 if current is None:
                     logger.info("%s/%s has no numeric value — skipped",
@@ -349,7 +342,9 @@ async def run_tick(pool, cfg: dict) -> dict:
                 st = await _load_state(conn, entry)
 
                 rewarded = False
-                if await _reward_due(conn, entry, reward_window_hours):
+                # A window counts once, and only if this value was in force for all of it.
+                if _older_than(changed_at, lookback_hours) and await _reward_due(
+                        conn, entry, max(reward_window_hours, lookback_hours)):
                     reward = await compute_reward(
                         conn, entry["module"], lookback_hours,
                         n_target, reward_min_trades)
@@ -428,19 +423,18 @@ async def _emit_proposal(conn, entry: dict, p: bandit.Proposal, cfg: dict,
 
 async def run_loop(pool, *, get_config=None) -> None:
     """Forever: load config, run a tick, sleep tick_interval_seconds."""
+    cfg: dict = {}
     while True:
-        cfg = await get_config() if get_config else {}
-        if _KILLSWITCH.exists():
-            logger.info("killswitch present — param_tuner tick skipped")
-        elif _PAUSE_FLAG.exists():
-            logger.info("param_tuner paused — tick skipped")
-        else:
-            try:
+        try:
+            if get_config:
+                cfg = await get_config()
+            if _KILLSWITCH.exists() or _PAUSE_FLAG.exists():
+                logger.info("kill switch or pause is set: tick skipped")
+            else:
                 s = await run_tick(pool, cfg)
-                logger.info(
-                    "tick: tunables=%d rewarded=%d proposed=%d applied=%d "
-                    "auto_apply=%s", s["tunables"], s["rewarded"],
-                    s["proposed"], s["applied"], s["auto_apply"])
-            except Exception as exc:
-                logger.error("param_tuner tick failed (fail-soft): %s", exc)
-        await asyncio.sleep(int((cfg or {}).get("tick_interval_seconds", 3600)))
+                logger.info("tick: tunables=%d rewarded=%d proposed=%d applied=%d auto_apply=%s",
+                            s["tunables"], s["rewarded"], s["proposed"], s["applied"],
+                            s["auto_apply"])
+        except Exception as exc:
+            logger.error("tick failed: %s", exc)
+        await asyncio.sleep(int(cfg.get("tick_interval_seconds", 3600)))

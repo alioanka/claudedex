@@ -3,34 +3,33 @@
 ## What it does
 Standalone financial advisor — **ADVICE-ONLY, no trade execution**. Generates Long/Short/Neutral signals for CRYPTO, US equities (NASDAQ/NYSE), BIST (Borsa Istanbul), FX including metals (XAU/XAG), and Turkish Midas funds. Operator executes manually on Midas exchange. Completely isolated from all trading modules.
 
-## Wave-F5 repairs (2026-07-06, migration 138)
-Five stacked defects fixed (analysis: `docs/agents/wave-f5/06_advisor_bist.md`):
-1. **Midas total outage**: `midas_funds.py` returned the bare coroutine from the async
-   `_build_nav_result` at all four call sites — every fund, every source, every cycle
-   errored. Now awaited; all Midas fund advice revived.
-2. **Sim-cap publish blocker**: a FULL sim channel used to reject the ADVICE itself in
-   `risk_engine.should_publish` gate 4 — with all channels saturated (75/75) the bot
-   published 0 advice/day for every market. The gate now publishes the advice with
-   `sim_enabled=False` (`extra['sim_skipped_reason']` records why); only the sim open is
-   capped. Publish-gate rejects + sim demotions are logged at INFO once per cycle.
-   Mig 138 conditionally reseeds `sim_horizon_days_long` 365→90 (only `WHERE value='365'`)
-   so LONG sims stop squatting slots for a year.
-3. **NaN-safe JSON**: `/api/advisor/advice` + `/api/advisor/simulations` serialize via a
-   shared NaN→null dumps (`allow_nan=False` backstop); `levels.horizon_levels` rejects
-   non-finite close/vol; `portfolio_engine` refuses non-finite entry/mark prices; mig 138
-   one-off-cleans stored `'NaN'::numeric` rows (NaN-entry open sims closed as
-   `nan_entry_cleanup`).
-4. **Fonoloji HTTP 451 circuit breaker** + BIST source swap — see the BIST source chain
-   section below. borsapy is now baked into the Docker image (was in requirements.txt
-   only, never installed).
-5. **BIST universe**: default now the curated `bist50` snapshot (mig 138 conditional —
-   the old `auto` live list was ~88% garbage: Midas-US symbols like AAPLUS/AAPLO/ADBEUS
-   plus funds/options/ISINs). `universes._fonoloji_bist_list` now drops Midas-US rows
-   (row market/exchange field authoritative; else known-US-base + US/O/N suffix rule;
-   BIST-50 names like PGSUS always protected) and the over-cap fill rotates daily
-   (UTC day-of-year) instead of alphabetical head-fill. Plus: KAP re-queue (below),
-   scheme-aware sliding session cookie (`monitoring/auth_routes.py`), and the per-symbol
-   "All BIST data sources failed" WARNs aggregated into one summary line per cycle.
+## How a cycle works
+1. Config is reloaded from the database into the same dict every component holds
+   (no restart needed, except for the Kronos keys). On a database error the last
+   good config stays.
+2. Every watchlist symbol and horizon is analysed. All horizons of a symbol share
+   one bar download. Bars older than 12 days (delisted, halted) are no price.
+3. The gate stores the advice; `sim_enabled` advice opens a simulated position.
+4. Open simulations are marked and closed at target, stop or horizon end.
+5. Telegram hears only about advice whose DIRECTION changed (also across restarts):
+   the strongest `advisor_telegram_max_alerts_per_cycle` (10) in full, the rest in
+   one digest. A full digest goes out once a day after
+   `advisor_telegram_digest_hour` (8, Europe/Istanbul).
+A failed cycle is retried after 5 minutes. Advice older than
+`advisor_advice_retention_days` (90) with no simulation or notes is deleted daily.
+
+## Simulated positions: what the PnL means (migration 163)
+- One open position per symbol, market, horizon and channel (unique index).
+  NEUTRAL advice and shorts of a fund open nothing.
+- Net of a round-trip cost, `sim_cost_bps_<market>` (crypto 20, us_equities 10,
+  bist 40, fx 6, midas_funds 0).
+- BIST and Midas positions are USD positions: USDTRY at entry is stored in
+  `entry_fx` and lira moves count. No rate, no position.
+- A target fills at the target, a stop at the observed price. A position that
+  expires without a recent price is closed as `expired_no_price` with NULL PnL.
+- Not modelled: FX carry, dividends withheld, borrow cost. BIST shorts are
+  hypothetical for a retail account.
+- Rows from before migration 163 have no FX or cost in their PnL.
 
 ## BIST source chain (Wave-F5)
 Order inside `BISTAnalyzer._analyze_internal`, preference decided by
@@ -45,8 +44,7 @@ endpoints have returned HTTP 451 (legally restricted) since 2026-07-01. On the f
 the client WARNs once ("HTTP 451 legally restricted — BIST price data disabled by
 provider") and short-circuits further price/chart calls for the rest of the UTC day so
 the 3,000/day budget is not burned on dead endpoints. `bist_price_451_active()` is
-consulted by `activation.prefer_fonoloji_bist` AND `prefer_fonoloji_prices` (KAP price
-path), so **yfinance/borsapy are tried first for BIST price series while the 451
+consulted by `activation.prefer_fonoloji_bist`, so **yfinance/borsapy are tried first for BIST price series while the 451
 persists**. The breaker re-arms at UTC midnight — when the provider restores the
 endpoints, the Fonoloji preference is auto-restored with no operator action. All
 NON-price Fonoloji uses (stocks/list universe, screener/movers discovery, fund NAV,
@@ -103,7 +101,7 @@ conf      = base * horizon_factor (short 1.00 / mid 0.92 / long 0.85)
 conf      = clamp(conf, levels_conf_floor, levels_conf_ceiling)   # default [0.05, 0.95]
 ```
 Every term is continuous, so confidence varies per symbol AND per horizon — it is no
-longer a constant. **Dual-advice DISAGREE lowers confidence:** `AdviceEngine._overlay_dual_advice`
+longer a constant. **Dual-advice DISAGREE lowers confidence:** `AdviceEngine._apply_disagreement`
 subtracts `levels_conf_disagree_penalty` (default 0.20) from `result.confidence` when the
 anthropic vs openai directions disagree, before the `min_confidence` risk gate runs
 (pre-disagree value stored in `extra['confidence_pre_disagree']`).
@@ -125,7 +123,7 @@ ADVICE-ONLY: no orders are placed. Self-check: `python -m modules.advisor.core.a
 ## Key config (DB-backed, config_type='advisor_config')
 | Key | Type | Default | What it does |
 |---|---|---|---|
-| `advisor_anthropic_model` | string | `claude-opus-4-5` | Anthropic model for LLM rationale. Loud WARN on 404; never silent fallback. |
+| `advisor_anthropic_model` | string | `claude-opus-4-8` | Anthropic model for LLM rationale. Loud WARN on 404; never silent fallback. |
 | `enabled_markets` | string | `crypto,us_equities` | Comma-sep active markets: `crypto\|us_equities\|bist\|fx\|midas_funds` |
 | `enabled_horizons` | string | `short,mid,long` | Time horizons to generate advice for |
 | `run_interval_minutes` | int | 60 | Advice cycle cadence |
@@ -146,19 +144,19 @@ ADVICE-ONLY: no orders are placed. Self-check: `python -m modules.advisor.core.a
 | `advisor_crypto_exchange` | string | binance | ccxt exchange for crypto OHLCV |
 | `advisor_bist_data_source` | string | (empty) | `yfinance` (degraded) or `matriks` (paid) |
 | `advisor_fx_data_source` | string | yfinance | `yfinance` or `alphavantage` |
-| `advisor_midas_data_source` | string | (empty) | `tefas_scrape` or `manual` |
+| `advisor_midas_data_source` | string | (empty) | empty = automatic: Fonoloji (with key), then tefas-crawler, then tefasfon; or `manual` |
 | `advisor_telegram_enabled` | bool | true | Advisor Telegram bot master toggle |
 | `advisor_telegram_bot_token` | string | (empty) | SEPARATE bot token (Secure Credentials) |
 | `advisor_telegram_chat_id` | string | (empty) | Target chat ID |
 | `advisor_kronos_enabled` | bool | false | Enable Kronos K-line forecast overlay |
 | `advisor_kronos_variant` | string | Kronos-mini | mini (4.1M) / small (24.7M) / base (102.3M) |
 | `advisor_kronos_device` | string | cpu | `cpu` or `cuda` |
-| `advisor_ml_enabled` | bool | false | ML self-improvement loop (Wave-22) |
+| `advisor_ml_enabled` | bool | false | ML confidence, see below |
 
 ## Kill switch
-- **Global**: `logs/.killswitch` — polled by BaseModule via `core.dry_run.start_killswitch_poller`.
+- **Global**: `logs/.killswitch` — polled via `core.dry_run.start_killswitch_poller`.
 - **Per-module**: `logs/.pause_advisor` — written by dashboard pause/resume.
-- **Effect**: advice cycle stops; no partial cycle published.
+- **Effect**: no new cycle, KAP workers stopped; health stays up with `status: paused`. A cycle already running finishes.
 
 ## Logs
 `logs/advisor/` — `advisor.log` (all), `advisor_errors.log` (WARNING+).
@@ -182,7 +180,7 @@ operator must press **Start** on the advisor bot DM once.
 | BIST (full) | Matriks API | NO (paid) | `ADVISOR_BIST_API_KEY` in Secure Credentials |
 | FX / Metals | yfinance (default) | YES | None |
 | FX / Metals | Alpha Vantage | NO (free tier 25 req/day) | `ADVISOR_FX_ALPHAVANTAGE_KEY` in Secure Credentials |
-| MIDAS FUNDS | tefas.gov.tr scrape | YES (fragile) | None (CSRF scraping, undocumented API) |
+| MIDAS FUNDS | Fonoloji NAV, then the tefas-crawler / tefasfon packages | YES (fragile) | `ADVISOR_FONOLOJI_API_KEY` for the first |
 | MIDAS FUNDS | Manual operator entry | N/A | None (operator enters NAV in dashboard) |
 
 ## Secrets the operator must configure (Secure Credentials panel)
@@ -227,13 +225,8 @@ deps/weights/tokenizer or any runtime error → `predict()` returns `None` and t
 advice cycle continues. Never raises into the loop. Runtime deps (image Stage 7b):
 `torch`, `einops`, `huggingface_hub`, `safetensors`, `numpy`, `pandas`, `tqdm`.
 
-**Close-only klines (Wave-F6):** some analyzer sources (NAV feeds, degraded
-BIST paths) hand Kronos a close-only DataFrame, which used to raise
-`klines missing OHLC columns; have ['close']` ~550×/day into
-`advisor_errors.log`. `_prepare_ohlcv` now synthesises the missing columns
-(open = previous close; high/low = open↔close envelope) with a single DEBUG
-line — degenerate but shape-valid bars; a frame without even `close` still
-raises (fail-soft to a None signal as before).
+Close-only series (fund NAV) get synthetic open/high/low. Loading and inference run
+in a thread so the event loop stays free.
 
 **TWO downloads required** (model repo AND a separate tokenizer repo). Verified
 Model Zoo pairing: mini→`Kronos-Tokenizer-2k` (ctx 2048); small/base→
@@ -269,9 +262,9 @@ market yields `[]` and the watchlist advice is untouched.
     (`day_gainers`, `most_actives`, `undervalued_growth_stocks`; configurable).
     Screen: min price floor (anti-penny), min dollar-volume, min abs %move.
     CAVEAT: Yahoo endpoint is undocumented/rate-limited — 401/429 → `[]`.
-  - bist: borsapy listing-method probe (version-dependent, defensive) + optional
-    operator JSON `advisor_discovery_bist_scrape_url`. DEGRADED/fragile by design;
-    commonly returns `[]`, which is acceptable.
+  - bist: Fonoloji movers (with key), then the operator JSON
+    `advisor_discovery_bist_scrape_url` (public https only, no redirects), then the
+    BIST-50 list without movement data.
 - **Integration** (`advice_engine._run_discovery_pass`): runs AFTER the watchlist
   pass, GATED by `advisor_discovery_enabled=true` AND a slow cadence
   (`advisor_discovery_refresh_hours`, default 12 — NOT every cycle; last-run is
@@ -285,7 +278,7 @@ market yields `[]` and the watchlist advice is untouched.
   cannot blow the budget. Local screening + signals are free.
 - **Schema**: `advisor_advice.origin VARCHAR(16) DEFAULT 'watchlist'`
   (migration 076; existing rows backfilled; discovered rows write `'discovery'`).
-  Persist is fail-soft to a pre-076 DB (retries without the column).
+  
 - **Config keys** (migration `076_advisor_discovery.sql`, all DEFAULT OFF/safe;
   surface in Advisor Settings): `advisor_discovery_enabled` (bool, false),
   `advisor_discovery_markets` (`crypto,us_equities,bist`),
@@ -311,8 +304,10 @@ KAP disclosure ingestion + classification + alerts + advice-overlay + dashboard,
 `advisor_kap_enabled` (advisor_config, default `false`). ADVICE-ONLY; emits a documented
 base_polarity PRIOR only — no market-impact score (impact stats accumulate over months in `kap_returns`).
 - **Ingestion**: `core/kap/kap_listener.py` (`KapListener.run()`), polite rate-limited.
-- **Classification worker**: `core/kap/classifier_worker.py` (`KapClassifierWorker.run()`) — third
-  `_kap_tasks` entry in `main_advisor.py`. Every `advisor_kap_classify_interval_s` (default 60) pulls
+- **Forward returns**: `core/kap/forward_return_accumulator.py`, daily at 06:00 Istanbul. Anchor = open
+  of the first session after the news, windows counted in real sessions, today's bar excluded.
+- **Classification worker**: `core/kap/classifier_worker.py` (`KapClassifierWorker.run()`). News older
+  than 6 hours is classified but raises no alert and opens no simulation. Every `advisor_kap_classify_interval_s` (default 60) pulls
   `kap_store.get_unclassified`, runs `classifier.classify` (rule + LLM fallback, fail-soft), persists
   via `kap_store.store_classification`.
 - **Telegram alerts**: `AdvisorTelegramBot.send_kap_alert(...)` — fires for non-NEUTRAL disclosures
@@ -349,8 +344,7 @@ self-tested via `python -m modules.advisor.core.models`):
 **Schema** (migration 077): `advisor_sim_positions.channel VARCHAR(16)` (indexed).
 Existing rows backfilled `channel=market`, and any sim whose advice has
 `origin='discovery'` → `'gems'`. `portfolio_engine.open_sim_position` writes the
-channel at open (fail-soft to a pre-077 DB) and `count_open_sims_by_channel()`
-groups by it; `count_open_sims_by_market()` is retained. The cap gate is in
+channel at open and `count_open_sims_by_channel()` groups by it. The cap gate is in
 `risk_engine.should_publish(..., channel=...)` using `sim_cap_per_channel`.
 
 **gems channel.** The old discovery `sim_enabled=False` stopgap is removed: gems
@@ -364,8 +358,8 @@ classifies a disclosure with a STRONG polarity — `STRONG_POSITIVE` → LONG or
 (default 0.5), and `advisor_kap_sim_enabled='true'` (default), it opens a dry-run
 BIST sim for that ticker in the `kap` channel. Entry/target/stop come from the
 EXISTING BIST analyzer (real current price) with the KAP-implied direction applied
-via the shared `levels.horizon_levels()` (synthetic ±band fallback if BIST data is
-thin; SKIP if no usable price). Respects the 15-slot kap cap + per-ticker dedupe
+via the shared `levels.horizon_levels()` (a band around the last price if the
+indicators are missing; SKIP if no usable price). Respects the 15-slot kap cap + per-ticker dedupe
 (no duplicate open kap sim for the same ticker). **Fully FAIL-SOFT**: any error in
 the hook NEVER breaks the classifier worker. `main_advisor` wires the shared
 portfolio engine + BIST analyzer into `KapClassifierWorker`. CAVEAT: KAP-driven
@@ -388,22 +382,11 @@ Settings): `advisor_sim_cap_per_channel` (int, 15), `advisor_kap_sim_enabled`
 - `advisor_portfolio` — operator-reported holdings (manual entry via dashboard)
 - `config_settings` rows with `config_type='advisor_config'` — all knobs above
 
-## Architecture summary
-```
-main_advisor.py
-  └── AdvisorApplication
-        ├── AdvisorConfigManager         (loads advisor_config from DB)
-        ├── AdviceEngine                 (orchestrates cycle)
-        │     ├── CryptoAnalyzer         (ccxt — FREE)
-        │     ├── USEquitiesAnalyzer     (yfinance — FREE, reference impl)
-        │     ├── BISTAnalyzer           (stub — needs data source config)
-        │     ├── FXAnalyzer             (yfinance default — FREE)
-        │     └── MidasFundsAnalyzer     (stub — tefas scrape or manual)
-        ├── KronosForecaster             (fail-soft — weights not auto-downloaded)
-        ├── AdvisorRiskEngine            (advice gate: confidence, blocklist, sim cap)
-        ├── AdvisorPortfolioEngine       (sim positions + operator holdings)
-        └── AdvisorTelegramBot           (SEPARATE bot, STUB formatting Wave-21)
-```
+## ML confidence (default OFF)
+`core/advisor_ml.py` retrains every `advisor_ml_retrain_days` on closed simulations
+(min 50, newest 20% held out). A model is activated only if it beats always guessing
+the more common outcome on the held-out part; otherwise `advisor_ml_version` records
+`accepted: false` and heuristic confidence stays.
 
 ## Isolation guarantee
 This module does NOT import or modify:
@@ -417,11 +400,7 @@ It DOES reuse (read-only):
 - `core/dry_run.py` — for killswitch polling
 - `config_settings` table — `config_type='advisor_config'` rows only
 
-## Wave status
-- Wave-20 (current): scaffold + interfaces + US equities reference analyzer + migration.
-- Wave-21: wire ccxt crypto analyzer, BIST data, FX data, Midas tefas scrape, Kronos inference, Telegram rich formatting.
-- Wave-22: ML daily learning loop.
-
 ## See also
 - Architecture doc: `docs/agents/wave20/advisor_architecture.md`
-- Migration: `migrations/058_advisor_module.sql`
+- Migrations: `058_advisor_module.sql`, `163_advisor_polymarket_accounting.sql`
+- Tests: `tests/unit/test_g_advisor_engine.py`

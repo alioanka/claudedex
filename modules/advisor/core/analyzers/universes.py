@@ -121,14 +121,14 @@ def _is_midas_us_row(sym: str, row=None) -> bool:
 BIST_30: List[str] = [
     "AKBNK", "ALARK", "ARCLK", "ASELS", "ASTOR", "BIMAS", "BRSAN", "EKGYO",
     "ENKAI", "EREGL", "FROTO", "GARAN", "GUBRF", "HEKTS", "ISCTR", "KCHOL",
-    "KONTR", "KOZAL", "KRDMD", "ODAS", "OYAKC", "PETKM", "PGSUS", "SAHOL",
+    "KONTR", "KRDMD", "ODAS", "OYAKC", "PETKM", "PGSUS", "SAHOL",
     "SASA", "SISE", "TCELL", "THYAO", "TOASO", "TUPRS",
 ]
 
 # BIST-50 = BIST-30 + next 20 liquid names (snapshot 2026-06).
 _BIST_50_EXTRA: List[str] = [
     "AEFES", "AGHOL", "AKSEN", "ALFAS", "BERA", "CIMSA", "DOHOL", "ENJSA",
-    "GESAN", "HALKB", "ISMEN", "KOZAA", "MGROS", "MIATK", "SMRTG", "TAVHL",
+    "GESAN", "HALKB", "ISMEN", "MGROS", "MIATK", "SMRTG", "TAVHL",
     "TSKB", "TTKOM", "VAKBN", "YKBNK",
 ]
 
@@ -285,9 +285,11 @@ def expand_bist_universe(config: dict, watchlist: List[str]) -> List[str]:
         preset = []  # custom-only; rely on the custom list
     # 'watchlist' / unknown -> no preset (watchlist-only behaviour)
 
-    # Strip any .IS the operator added so the universe is consistent (analyzer
-    # re-adds .IS for yfinance). Watchlist is appended verbatim + always kept.
-    merged = preset + custom + list(watchlist or [])
+    # Bare tickers everywhere, or 'THYAO' and 'THYAO.IS' are analysed twice.
+    # The analyzer adds .IS where yfinance needs it.
+    watchlist = [w.strip().upper().removesuffix(".IS") for w in watchlist or []]
+    custom = [c.upper().removesuffix(".IS") for c in custom]
+    merged = preset + custom + watchlist
     out = _dedupe_preserve(merged)
     cap = _max(config)
     if len(out) > cap:

@@ -112,6 +112,9 @@ def evaluate_fill(order: dict, quote_amount: int, *, now_ts: float,
       gas_bps = gas_cost_usd / notional_usd (or fallback_gas_bps if unpriced)
     recordable iff net_edge_bps >= min_edge_bps
                 AND (edge_usd unknown OR edge_usd >= min_edge_usd).
+
+    The edge is an upper bound: solvers bid it away in the auction, and nothing
+    here models losing that auction.
     """
     res = {
         "order_uid": order.get("order_uid"), "fillable": False,

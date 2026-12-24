@@ -8,18 +8,6 @@ wallet, and logs alerts. It **NEVER signs, NEVER transfers, NEVER decrypts a
 key, and NEVER touches `logs/.killswitch`**. Phase 2 (gas top-up / profit
 sweep) is a separate, separately-gated build — none of it exists here.
 
-## Wave-F5 fix (2026-07): secrets init was missing → 20 days of zero snapshots
-`main_treasury.py` created the DB pool but never called
-`secrets.initialize(pool)` (the options_vol/copy_trading pattern), so every
-PK-based address derivation returned None and — with the env address
-fallbacks unset — `discover_wallets()` was `[]` on all 5,730 ticks since
-Jun 15 (`treasury_snapshots` 0 rows ever). Fixed: secrets manager is now
-initialized right after the pool (fail-soft to env addresses with a clear
-WARNING), and derivation failures log a ONE-SHOT WARNING instead of DEBUG so
-this failure class stays visible. Downstream: **yield_treasury idles on the
-same outage** (it only reads fresh `treasury_snapshots`) and **self-heals
-with no change of its own** once treasury writes its first snapshots.
-
 ## Entry point
 `modules/treasury/main_treasury.py` — launched by `main.py` when
 `TREASURY_MODULE_ENABLED=true` (default **false**). Health server on port 8093
@@ -54,10 +42,10 @@ with `report_success` / `report_failure` / `report_rate_limit` after every read
 | `reconcile_drift` | abs(stable balance − previous snapshot) > `reconcile_drift_usd` | WARNING (unexplained flow — reconcile vs ledgers) |
 | `ledger_unbacked` | ledgers imply open LIVE positions but wallet native ≤ `native_dust` and stables ≤ $1 | ERROR (ledger/on-chain mismatch) |
 
-Ledger reconcile reads (fail-soft, LIVE rows only where the schema marks DRY):
-`positions` (dex), `sniper_positions`, `arbitrage_positions`,
-`copytrading_positions`, `ai_positions` (all `status='open'` + chain), and
-`solana_positions` (`NOT is_simulated`; whole table = open solana positions).
+Ledger reconcile counts open LIVE positions only, from each module's real
+table; a table that cannot be read is logged, not counted as empty. A stable balance
+that cannot be read is NULL, never 0. With no wallet address configured the
+module says so once and in `/status`.
 
 ## Key config (DB-backed, config_type='treasury'; migration 121)
 | Key | Default | What it does |

@@ -24,22 +24,26 @@ is not consistently positive over weeks, the honest action is to leave it off.
 `python -m modules.clmm_lp.fee_il_math`.
 ```
 M        = 2*sqrt(P) / (2*sqrt(P) - P/sqrt(Pb) - sqrt(Pa))   # concentration factor
-fee_apr  = M * (volume_24h * fee_rate / TVL * 365) * fee_decay_factor
+fee_apr  = L_position/L_active * volume_24h * fee_rate * 365 / size * fee_decay_factor
 il_apr   = M * sigma^2 / 8                                   # LVR run-rate
 rebal    = sigma^2/(ln(P/Pa)*ln(Pb/P)) * rebalance_cost_frac # expected exits/yr * cost
 net_apr  = fee_apr - il_apr - rebal
 ```
-Fees and IL scale with the SAME `M`, so the model cannot present a narrow range
-as free yield. Realized vol (quadratic-variation estimator on poll prices) is
+`L_active` is the pool's in-range liquidity, read on-chain for EVM pools. TVL
+is no substitute: other LPs are concentrated too. When it cannot be read (Orca,
+RPC down) the position is assumed as concentrated as its peers: pool fees / TVL. Realized vol (quadratic-variation estimator on poll prices) is
 **floored at `default_annual_vol` while samples are sparse** — underestimating
 vol overstates net APR. Mark-to-market: `il_usd = position_value(P) -
 hodl_value(P)`; fees accrue only while in range at the current pool fee
-run-rate; every simulated close books `rebalance_cost_bps`.
+run-rate, and for at most two polls across an outage; every simulated close books `rebalance_cost_bps`.
+
+Pools need a USD-stable quote and a non-stable base. `/status` carries a
+`scorecard` (realised vs expected net); under 30 closed positions it says there
+are too few to judge.
 
 ## Entry point
 `modules/clmm_lp/main_clmm_lp.py` — launched by `main.py` when
-`CLMM_LP_MODULE_ENABLED=true` (default **false**; wiring not yet in main.py —
-see repo-level report). Health server on port **8100**
+`CLMM_LP_MODULE_ENABLED=true` (default **false**). Health server on port **8100**
 (env override: `CLMM_LP_HEALTH_PORT`).
 
 ## LIVE-execution gate (v1 cannot trade at all)
@@ -90,7 +94,7 @@ transaction code** by design until the shadow track earns it.
 | Path | Source | Free? | Key |
 |---|---|---|---|
 | Price / volume / TVL | DexScreener REST | YES | None |
-| EVM fee-tier verify | `eth_call fee()` via PoolEngine.get_endpoint | YES (read-only) | None |
+| EVM fee tier, liquidity, decimals | `eth_call` via PoolEngine.get_endpoint | YES (read-only) | None |
 | Live mint/burn | — none in v1 — | — | — |
 
 ## Isolation

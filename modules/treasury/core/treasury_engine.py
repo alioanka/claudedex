@@ -18,11 +18,13 @@ import asyncio
 import json
 import logging
 import os
-from datetime import datetime
+import time
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from modules.orchestrator_ai.core.orchestrator_engine import _MODULE_QUERIES
 from modules.treasury.core import balance_reader as br
+from security.redaction import redact_secrets
 
 logger = logging.getLogger("treasury")
 
@@ -35,26 +37,16 @@ _NATIVE_SYMBOL = {
     "cronos": "CRO", "pulsechain": "PLS", "monad": "MON", "solana": "SOL",
 }
 
-# Open-position ledgers per chain. usd_col=None -> exposure tracked in native
-# units only (solana_positions stores value_sol). live_filter keeps DRY rows
-# out of the reconcile (simulated fills never touch the wallet).
-_LEDGER_QUERIES = [
-    {"module": "dex", "table": "positions", "chain_col": "chain",
-     "usd_col": "usd_value", "live_filter": ""},
-    {"module": "sniper", "table": "sniper_positions", "chain_col": "chain",
-     "usd_col": "entry_usd", "live_filter": ""},
-    {"module": "arbitrage", "table": "arbitrage_positions", "chain_col": "chain",
-     "usd_col": "entry_usd", "live_filter": ""},
-    {"module": "copy_trading", "table": "copytrading_positions", "chain_col": "chain",
-     "usd_col": "entry_usd", "live_filter": ""},
-    {"module": "ai", "table": "ai_positions", "chain_col": "chain",
-     "usd_col": "entry_usd", "live_filter": ""},
-    # solana_positions: no status/chain columns — every row is an open
-    # solana-chain position; is_simulated marks DRY rows.
-    {"module": "solana", "table": "solana_positions", "chain_col": None,
-     "usd_col": None, "native_col": "value_sol",
-     "live_filter": "NOT is_simulated", "fixed_chain": "solana"},
-]
+# Where each engine keeps its open positions on an on-chain wallet. Paper
+# positions never touch the wallet, so only live ones are reconciled. Futures
+# and ai trade on exchanges; arbitrage is atomic and holds nothing.
+_OPEN_LIVE = {
+    module: (_MODULE_QUERIES[module]["table"], usd_col, "chain = $1 AND status = 'open' AND NOT "
+             + _MODULE_QUERIES[module]["sim_expr"])
+    for module, usd_col in (("dex", "usd_value"), ("sniper", "entry_usd"),
+                            ("copy_trading", "entry_usd"))
+}
+_OPEN_LIVE["solana"] = ("solana_positions", "entry_usd", "$1 = 'solana' AND NOT is_simulated")
 
 
 # ───────────────────────────── config ──────────────────────────────────────
@@ -219,38 +211,20 @@ def discover_wallets(cfg: dict) -> List[dict]:
 # ───────────────────────────── ledger reconcile ─────────────────────────────
 
 async def collect_ledger(conn, chain: str) -> dict:
-    """Open LIVE positions implied by the trade ledgers for one chain.
-    Per-table fail-soft (a missing table/column skips that table)."""
-    out = {"open_positions": 0, "exposure_usd": 0.0,
-           "exposure_native": 0.0, "tables": {}}
-    for q in _LEDGER_QUERIES:
-        if q["chain_col"] is None and q.get("fixed_chain") != chain:
-            continue
+    """Open live positions that should be backed by the wallet on one chain."""
+    out = {"open_positions": 0, "exposure_usd": 0.0, "tables": {}}
+    for module, (table, usd_col, where) in _OPEN_LIVE.items():
         try:
-            filters = []
-            args: list = []
-            if q["chain_col"] is not None:
-                filters.append("status='open'")
-                filters.append(f"{q['chain_col']}=$1")
-                args.append(chain)
-            if q["live_filter"]:
-                filters.append(q["live_filter"])
-            where = " AND ".join(filters) or "TRUE"
-            usd_expr = f"COALESCE(SUM({q['usd_col']}),0)" if q.get("usd_col") else "0"
-            nat_expr = f"COALESCE(SUM({q['native_col']}),0)" if q.get("native_col") else "0"
             row = await conn.fetchrow(
-                f"SELECT COUNT(*) AS n, {usd_expr} AS usd, {nat_expr} AS nat "
-                f"FROM {q['table']} WHERE {where}", *args
-            )
-            n = int(row["n"] or 0)
-            if n > 0:
-                out["open_positions"] += n
-                out["exposure_usd"] += float(row["usd"] or 0)
-                out["exposure_native"] += float(row["nat"] or 0)
-                out["tables"][q["module"]] = {
-                    "open": n, "usd": round(float(row["usd"] or 0), 2)}
+                f"SELECT COUNT(*) AS n, COALESCE(SUM({usd_col}), 0) AS usd "
+                f"FROM {table} WHERE {where}", chain)
         except Exception as exc:
-            logger.debug("ledger %s fail-soft: %s", q["table"], exc)
+            logger.warning("cannot read open %s positions: %s", module, exc)
+            continue
+        if row["n"]:
+            out["open_positions"] += row["n"]
+            out["exposure_usd"] += float(row["usd"])
+            out["tables"][module] = {"open": row["n"], "usd": round(float(row["usd"]), 2)}
     return out
 
 
@@ -265,14 +239,14 @@ async def _read_wallet(session, rpc, rpc_url: str, wallet: dict,
     """Native + key-token balances for one wallet. None if native read failed."""
     chain, addr = wallet["chain"], wallet["address"]
     ptype = _provider_type(chain)
-    started = datetime.utcnow()
+    started = time.monotonic()
     try:
         if chain == "solana":
             native = await br.solana_native_balance(session, rpc_url, addr)
         else:
             native = await br.evm_native_balance(session, rpc_url, addr)
         if rpc:
-            ms = int((datetime.utcnow() - started).total_seconds() * 1000)
+            ms = int((time.monotonic() - started) * 1000)
             await rpc.report_success(ptype, rpc_url, latency_ms=ms)
     except br.RateLimited as exc:
         if rpc:
@@ -280,18 +254,19 @@ async def _read_wallet(session, rpc, rpc_url: str, wallet: dict,
         logger.warning("RPC 429 on %s (%s): %s — chain skipped", chain, ptype, exc)
         return None
     except Exception as exc:
+        # Client errors carry the RPC URL, and the URL carries the API key.
+        error = redact_secrets(f"{type(exc).__name__}: {exc}")[:200]
         if rpc:
-            await rpc.report_failure(ptype, rpc_url,
-                                     error_type="network_error",
-                                     error_message=str(exc)[:200])
+            await rpc.report_failure(ptype, rpc_url, error_type="network_error",
+                                     error_message=error)
         logger.warning("balance read failed on %s (%s): %s — chain skipped",
-                       chain, addr[:10], exc)
+                       chain, addr[:10], error)
         return None
     if native is None:
         return None
 
     tokens: Dict[str, float] = {}
-    stable_usd = 0.0
+    stable_usd: Optional[float] = 0.0  # None = unknown, which is not zero
     token_map = cfg.get("solana_tokens" if chain == "solana" else "evm_tokens", {})
     token_list = token_map.get(chain, []) if isinstance(token_map, dict) else []
     for t in token_list:
@@ -301,13 +276,16 @@ async def _read_wallet(session, rpc, rpc_url: str, wallet: dict,
             else:
                 bal = await br.evm_erc20_balance(
                     session, rpc_url, t["address"], addr, int(t.get("decimals", 18)))
-            if bal is not None:
-                tokens[t["symbol"]] = bal
-                if t.get("stable"):
-                    stable_usd += bal
+            if bal is None:
+                raise ValueError("no balance in the response")
+            tokens[t["symbol"]] = bal
+            if t.get("stable") and stable_usd is not None:
+                stable_usd += bal
         except Exception as exc:
-            logger.debug("token %s read fail-soft on %s: %s",
-                         t.get("symbol"), chain, exc)
+            if t.get("stable"):
+                stable_usd = None
+            logger.warning("%s balance on %s unknown: %s", t.get("symbol"), chain,
+                           redact_secrets(f"{type(exc).__name__}: {exc}")[:200])
     return {"native": native, "tokens": tokens, "stable_usd": stable_usd}
 
 
@@ -322,6 +300,7 @@ def evaluate_alerts(wallet: dict, balances: dict, ledger: dict,
     floor = gas_floor_for(cfg, chain)
     sym = _NATIVE_SYMBOL.get(chain, "NATIVE")
     open_live = ledger["open_positions"]
+    stable = balances["stable_usd"]
 
     if native < floor:
         sev = "error" if open_live > 0 else "warning"
@@ -331,25 +310,25 @@ def evaluate_alerts(wallet: dict, balances: dict, ledger: dict,
         alerts.append({"type": "gas_low", "severity": sev, "message": msg})
 
     ceiling = _cfg_float(cfg, "hot_wallet_ceiling_usd", 1000.0)
-    if balances["stable_usd"] > ceiling:
+    if stable is not None and stable > ceiling:
         alerts.append({
             "type": "hot_wallet_high", "severity": "warning",
             "message": (f"HOT_WALLET_HIGH {chain} {addr}: "
-                        f"{balances['stable_usd']:.2f} USD in stables > ceiling "
+                        f"{stable:.2f} USD in stables > ceiling "
                         f"{ceiling:.2f} — unswept profit sitting as hot-wallet risk"),
         })
 
     drift = _cfg_float(cfg, "reconcile_drift_usd", 250.0)
-    if prev_stable_usd is not None and abs(balances["stable_usd"] - prev_stable_usd) > drift:
+    if None not in (stable, prev_stable_usd) and abs(stable - prev_stable_usd) > drift:
         alerts.append({
             "type": "reconcile_drift", "severity": "warning",
             "message": (f"RECONCILE_DRIFT {chain} {addr}: stable balance moved "
-                        f"{balances['stable_usd'] - prev_stable_usd:+.2f} USD since "
+                        f"{stable - prev_stable_usd:+.2f} USD since "
                         f"last snapshot (threshold {drift:.2f}) — reconcile vs ledgers"),
         })
 
     dust = _cfg_float(cfg, "native_dust", 0.0005)
-    if open_live > 0 and native <= dust and balances["stable_usd"] <= 1.0:
+    if open_live > 0 and native <= dust and stable is not None and stable <= 1.0:
         alerts.append({
             "type": "ledger_unbacked", "severity": "error",
             "message": (f"LEDGER_UNBACKED {chain} {addr}: ledgers imply "
@@ -366,7 +345,7 @@ async def _prev_stable_usd(conn, chain: str, address: str) -> Optional[float]:
     try:
         v = await conn.fetchval(
             "SELECT stable_usd FROM treasury_snapshots "
-            "WHERE chain=$1 AND address=$2 ORDER BY created_at DESC LIMIT 1",
+            "WHERE chain=$1 AND address=$2 AND stable_usd IS NOT NULL ORDER BY created_at DESC LIMIT 1",
             chain, address)
         return float(v) if v is not None else None
     except Exception:
@@ -386,7 +365,7 @@ async def _persist_snapshot(conn, wallet: dict, balances: dict,
             float(balances["native"]),
             _NATIVE_SYMBOL.get(wallet["chain"], "NATIVE"),
             json.dumps(balances["tokens"], default=str),
-            float(balances["stable_usd"]),
+            balances["stable_usd"],
             int(ledger["open_positions"]), float(ledger["exposure_usd"]),
             json.dumps(ledger["tables"], default=str),
             json.dumps(alerts, default=str),
@@ -416,68 +395,80 @@ async def run_tick(pool, cfg: dict) -> dict:
     summary: dict = {"wallets": len(wallets), "observed": 0,
                      "alerts": 0, "detail": {}}
     if not wallets:
-        logger.warning("no wallet addresses discovered (WALLET_ADDRESS / "
-                       "SOLANA_WALLET / SOLANA_MODULE_WALLET unset?) — idle tick")
+        summary["note"] = ("no wallet address: neither a private key in the secrets manager "
+                           "nor WALLET_ADDRESS / SOLANA_WALLET / SOLANA_MODULE_WALLET")
+        _warn_once("no_wallets", "nothing to observe: %s", summary["note"])
         return summary
 
     ledger_cache: Dict[str, dict] = {}
-    async with aiohttp.ClientSession() as session:
-        async with pool.acquire() as conn:
-            for wallet in wallets:
-                chain = wallet["chain"]
-                rpc_url = None
-                if rpc:
-                    try:
-                        rpc_url = await rpc.get_endpoint(_provider_type(chain))
-                    except Exception as exc:
-                        logger.debug("get_endpoint(%s) fail-soft: %s", chain, exc)
-                if not rpc_url:
-                    logger.warning("no RPC endpoint for %s — chain skipped", chain)
-                    continue
+    seen: Dict[tuple, dict] = {}
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+        for wallet in wallets:
+            chain = wallet["chain"]
+            if (chain, wallet["address"]) in seen:
+                continue  # two modules sharing one signer hold one balance
+            rpc_url = None
+            if rpc:
+                try:
+                    rpc_url = await rpc.get_endpoint(_provider_type(chain))
+                except Exception as exc:
+                    logger.warning("no endpoint for %s: %s", chain, redact_secrets(str(exc)))
+            if not rpc_url:
+                _warn_once(f"rpc:{chain}", "no RPC endpoint for %s — chain skipped", chain)
+                continue
+            balances = await _read_wallet(session, rpc, rpc_url, wallet, cfg)
+            if balances is None:
+                continue
+            seen[chain, wallet["address"]] = balances
 
-                balances = await _read_wallet(session, rpc, rpc_url, wallet, cfg)
-                if balances is None:
-                    continue
-
+            async with pool.acquire() as conn:
                 if chain not in ledger_cache:
                     ledger_cache[chain] = await collect_ledger(conn, chain)
                 ledger = ledger_cache[chain]
-
                 prev = await _prev_stable_usd(conn, chain, wallet["address"])
                 alerts = evaluate_alerts(wallet, balances, ledger, prev, cfg)
-                for a in alerts:
-                    log = logger.error if a["severity"] == "error" else logger.warning
-                    log("TREASURY ALERT [%s] %s", a["type"], a["message"])
-
                 await _persist_snapshot(conn, wallet, balances, ledger, alerts)
-                summary["observed"] += 1
-                summary["alerts"] += len(alerts)
-                summary["detail"][f"{wallet['group']}:{chain}"] = {
-                    "native": round(balances["native"], 6),
-                    "stable_usd": round(balances["stable_usd"], 2),
-                    "ledger_open": ledger["open_positions"],
-                    "alerts": [a["type"] for a in alerts],
-                }
+            for a in alerts:
+                _log_alert(chain, wallet["address"], a)
+            summary["observed"] += 1
+            summary["alerts"] += len(alerts)
+            summary["detail"][f"{wallet['group']}:{chain}"] = {
+                "native": round(balances["native"], 6),
+                "stable_usd": balances["stable_usd"],
+                "ledger_open": ledger["open_positions"],
+                "alerts": [a["type"] for a in alerts],
+            }
     return summary
+
+
+_alert_logged_at: Dict[tuple, float] = {}
+
+
+def _log_alert(chain: str, address: str, alert: dict) -> None:
+    """A standing condition is logged once an hour, not on every tick."""
+    key, now = (chain, address, alert["type"]), time.monotonic()
+    if now - _alert_logged_at.get(key, -1e9) >= 3600:
+        _alert_logged_at[key] = now
+        log = logger.error if alert["severity"] == "error" else logger.warning
+        log("TREASURY ALERT [%s] %s", alert["type"], alert["message"])
 
 
 async def run_loop(pool, *, get_config=None) -> None:
     """Forever: load config, observe, sleep poll_interval_seconds."""
+    cfg: dict = {}
     while True:
-        cfg = await get_config() if get_config else {}
-        if _KILLSWITCH.exists():
-            logger.info("killswitch present — treasury tick skipped (observe-only "
-                        "module; it never writes the killswitch)")
-        elif _PAUSE_FLAG.exists():
-            logger.info("treasury paused (logs/.pause_treasury) — tick skipped")
-        else:
-            try:
+        try:
+            if get_config:
+                cfg = await get_config()
+            if _KILLSWITCH.exists() or _PAUSE_FLAG.exists():
+                logger.info("kill switch or pause is set: tick skipped")
+            else:
                 s = await run_tick(pool, cfg)
-                logger.info("treasury tick: observed=%d/%d wallets, alerts=%d",
+                logger.info("tick: observed=%d/%d wallets, alerts=%d",
                             s["observed"], s["wallets"], s["alerts"])
-            except Exception as exc:
-                logger.error("treasury tick failed (fail-soft): %s", exc)
-        await asyncio.sleep(int(_cfg_float(cfg or {}, "poll_interval_seconds", 300)))
+        except Exception as exc:
+            logger.error("tick failed: %s", redact_secrets(str(exc)))
+        await asyncio.sleep(int(_cfg_float(cfg, "poll_interval_seconds", 300)))
 
 
 # ───────────────────────────── self-test (pure parts) ───────────────────────

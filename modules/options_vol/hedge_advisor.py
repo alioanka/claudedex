@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import math
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 from modules.options_vol.vol_math import (
     black_delta, implied_vol, ivrv_ratio, size_protective_put,
@@ -58,19 +58,16 @@ def parse_option_instrument(name: str) -> Optional[Dict[str, Any]]:
         return None
 
 
-def _usd_mark(row: Dict[str, Any], index_price: float) -> Optional[float]:
-    """Inverse-quoted mark (in coin) -> USD per 1-coin contract."""
-    mark = row.get("mark_price")
-    if mark is None:
-        return None
-    underlying = row.get("underlying_price") or index_price
+# Deribit inverse options: smallest order and step, in coins.
+MIN_CONTRACTS = {"BTC": 0.1, "ETH": 1.0}
+
+
+def _positive(value: Any) -> Optional[float]:
     try:
-        mark, underlying = float(mark), float(underlying)
+        value = float(value)
     except (TypeError, ValueError):
         return None
-    if mark <= 0 or underlying <= 0:
-        return None
-    return mark * underlying
+    return value if math.isfinite(value) and value > 0 else None
 
 
 def _quote_quality_ok(row: Dict[str, Any], min_open_interest: float,
@@ -83,6 +80,8 @@ def _quote_quality_ok(row: Dict[str, Any], min_open_interest: float,
         ask = row.get("ask_price")
         mark = row.get("mark_price")
         if bid is None or ask is None or mark is None or float(mark) <= 0:
+            return False
+        if float(bid) <= 0 or float(ask) <= 0:
             return False
         spread_frac = (float(ask) - float(bid)) / float(mark)
         return 0 <= spread_frac <= max_spread_frac
@@ -105,21 +104,29 @@ def enrich_chain(summaries: List[Dict[str, Any]], index_price: float,
         t_years = (meta["expiry"] - now).total_seconds() / (365.0 * 86400.0)
         if t_years <= 0:
             continue
-        usd_mark = _usd_mark(row, index_price)
-        if usd_mark is None:
+        mark = _positive(row.get("mark_price"))
+        # Each expiry has its own forward. Pricing against the spot index would
+        # turn the futures basis into a false skew between puts and calls.
+        forward = _positive(row.get("underlying_price")) or index_price
+        if mark is None:
             continue
-        iv = implied_vol(usd_mark, index_price, meta["strike"], t_years,
+        iv = implied_vol(mark * forward, forward, meta["strike"], t_years,
                          meta["option_type"])
         if iv is None:
             continue
+        # Premium is paid in coin: a buyer pays the ask, a seller gets the bid.
+        ask, bid = _positive(row.get("ask_price")), _positive(row.get("bid_price"))
         out.append({
             **meta,
             "instrument_name": row.get("instrument_name"),
             "t_years": t_years,
             "tenor_days": t_years * 365.0,
-            "usd_mark": usd_mark,
+            "forward": forward,
+            "ask_coin": ask,
+            "usd_ask": ask * index_price if ask else None,
+            "usd_bid": bid * index_price if bid else None,
             "iv": iv,
-            "delta": black_delta(index_price, meta["strike"], t_years, iv,
+            "delta": black_delta(forward, meta["strike"], t_years, iv,
                                  meta["option_type"]),
             "open_interest": row.get("open_interest"),
             "_raw": row,
@@ -137,7 +144,7 @@ def build_surface(chain: List[Dict[str, Any]], index_price: float
     surface: List[Dict[str, Any]] = []
     for expiry, opts in by_expiry.items():
         atm_strike = min((o["strike"] for o in opts),
-                         key=lambda k: abs(k - index_price))
+                         key=lambda k: abs(k - opts[0]["forward"]))
         atm_ivs = [o["iv"] for o in opts if o["strike"] == atm_strike]
         if not atm_ivs:
             continue
@@ -211,7 +218,7 @@ def build_hedge_advisory(*, chain: List[Dict[str, Any]],
 
     contracts, premium, hedged = size_protective_put(
         excess_delta_usd=excess, index_price=index_price,
-        put_delta=put["delta"], put_price_usd=put["usd_mark"],
+        put_delta=put["delta"], put_price_usd=put["usd_ask"],
         coverage_ratio=float(cfg.get("hedge_coverage_ratio", 0.5)),
         max_premium_usd=float(cfg.get("max_premium_per_hedge_usd", 25.0)))
     if contracts <= 0 or premium <= 0:
@@ -222,7 +229,9 @@ def build_hedge_advisory(*, chain: List[Dict[str, Any]],
     structure = "protective_put"
     call = None
     if ratio is not None and ratio > float(cfg.get("collar_min_ivrv", 1.15)):
-        call = pick_leg(chain, option_type="call",
+        # Same expiry: a call that outlives the put would be uncovered by it.
+        call = pick_leg([o for o in chain if o["expiry"] == put["expiry"]],
+                        option_type="call",
                         target_delta=float(cfg.get("call_target_delta", 0.25)),
                         tenor_min_days=tenor_min, tenor_max_days=tenor_max,
                         min_open_interest=min_oi, max_spread_frac=max_spread)
@@ -233,9 +242,10 @@ def build_hedge_advisory(*, chain: List[Dict[str, Any]],
         "leg": "put", "side": "BUY", "instrument_name": put["instrument_name"],
         "option_type": "put", "strike": put["strike"], "expiry": put["expiry"],
         "contracts": round(contracts, 6), "iv": put["iv"], "delta": put["delta"],
-        "premium_usd": round(contracts * put["usd_mark"], 4),
+        "limit_price_coin": put["ask_coin"],
+        "premium_usd": round(contracts * put["usd_ask"], 4),
     }]
-    net_premium = contracts * put["usd_mark"]
+    net_premium = contracts * put["usd_ask"]
     if structure == "collar" and call is not None:
         legs.append({
             "leg": "call", "side": "SELL",
@@ -243,11 +253,15 @@ def build_hedge_advisory(*, chain: List[Dict[str, Any]],
             "strike": call["strike"], "expiry": call["expiry"],
             "contracts": round(contracts, 6), "iv": call["iv"],
             "delta": call["delta"],
-            "premium_usd": round(-contracts * call["usd_mark"], 4),
+            "premium_usd": round(-contracts * call["usd_bid"], 4),
         })
-        net_premium -= contracts * call["usd_mark"]
+        net_premium -= contracts * call["usd_bid"]
 
+    step = MIN_CONTRACTS.get(put["currency"])
     return {
+        # False when the hedge is smaller than one exchange lot: advice only.
+        "executable": step is not None and contracts >= step,
+        "min_contracts": step,
         "structure": structure,
         "legs": legs,
         "contracts": round(contracts, 6),

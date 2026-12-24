@@ -51,12 +51,6 @@ logger.addHandler(error_handler)
 console = logging.StreamHandler()
 console.setFormatter(log_formatter)
 logger.addHandler(console)
-for sub in ("ClmmLpModule.Engine", "ClmmLpModule.Executor", "ClmmLpModule.PoolData"):
-    sub_logger = logging.getLogger(sub)
-    sub_logger.setLevel(logging.INFO)
-    sub_logger.addHandler(main_handler)
-    sub_logger.addHandler(error_handler)
-    sub_logger.addHandler(console)
 
 from modules.clmm_lp.engine import ClmmLpEngine, load_config  # noqa: E402
 
@@ -111,6 +105,8 @@ async def main():
         module_dry_run = resolve_module_dry_run('clmm_lp', default=True)
         logger.info(f"   DRY_RUN (resolved per-module): {module_dry_run}")
         start_killswitch_poller()
+        from core.heartbeat import start_heartbeat
+        start_heartbeat()
     except Exception as e:
         logger.warning(f"   Could not resolve DRY_RUN / start killswitch poller: {e}")
 
@@ -184,4 +180,7 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:  # how main.py stops a module; main() has cleaned up
+        pass
