@@ -60,10 +60,28 @@ async def _check_url(url: str, provider_type: str) -> None:
     except (OSError, UnicodeError):
         return  # not resolvable now, so nothing can be reached either
     for *_, address in found:
-        ip = ipaddress.ip_address(address[0].split('%')[0])
-        ip = getattr(ip, 'ipv4_mapped', None) or ip
-        if ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+        if _is_local_address(address[0]):
             raise web.HTTPBadRequest(text='URL points at this host or a link-local address')
+
+
+def _is_local_address(address: str) -> bool:
+    ip = ipaddress.ip_address(address.split('%')[0])
+    ip = getattr(ip, 'ipv4_mapped', None) or ip
+    return ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast
+
+
+def _probe_socket(addr_info) -> socket.socket:
+    """The address actually connected to. _check_url sees neither a redirect
+    nor a name that resolves differently the second time."""
+    family, kind, proto, _, address = addr_info
+    if _is_local_address(address[0]):
+        raise OSError('URL points at this host or a link-local address')
+    return socket.socket(family, kind, proto)
+
+
+def _probe_session() -> aiohttp.ClientSession:
+    return aiohttp.ClientSession(
+        timeout=_PROBE_TIMEOUT, connector=aiohttp.TCPConnector(socket_factory=_probe_socket))
 
 
 async def _checked_fields(data: Dict, provider_type: str) -> Dict:
@@ -195,7 +213,7 @@ class RPCPoolRoutes:
             provider_type=provider_type, name=name[:100], url=fields['url'],
             api_key=fields.get('api_key'), chain=chain, priority=fields.get('priority', 100))
         if not endpoint_id:
-            return _error('Failed to add endpoint', 500)
+            return _error('Not added. This URL may already be in the list.', 409)
         self.logger.info(f"Endpoint {endpoint_id} ({provider_type}) added by {request['user'].username}")
         return web.json_response({'success': True, 'endpoint_id': endpoint_id,
                                   'message': 'Endpoint added successfully'})
@@ -319,7 +337,7 @@ class RPCPoolRoutes:
         endpoint = await self._endpoint(request)
         if not endpoint:
             return _error('Endpoint not found', 404)
-        async with aiohttp.ClientSession(timeout=_PROBE_TIMEOUT) as session:
+        async with _probe_session() as session:
             return web.json_response(await self._probe_endpoint(endpoint, session))
 
     async def test_all_endpoints(self, request: web.Request) -> web.Response:
@@ -327,7 +345,7 @@ class RPCPoolRoutes:
         endpoints = await self.pool_engine.get_all_endpoints_data()
         slots = asyncio.Semaphore(8)
 
-        async with aiohttp.ClientSession(timeout=_PROBE_TIMEOUT) as session:
+        async with _probe_session() as session:
             async def probe(endpoint):
                 async with slots:
                     return await self._probe_endpoint(endpoint, session)

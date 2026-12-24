@@ -1,103 +1,139 @@
-<!DOCTYPE html>
-<!-- Sent as a file, not rendered by Jinja, so it cannot extend base.html. -->
-<html lang="en" data-bs-theme="dark">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Users - ClaudeDex</title>
-    <link rel="stylesheet" href="/static/vendor/bootstrap.min.css">
-    <link rel="stylesheet" href="/static/vendor/fontawesome/css/all.min.css">
-    <link rel="stylesheet" href="/static/css/ui.css">
-    <script src="/static/js/timezone.js"></script>
-    <script src="/static/js/ui.js"></script>
-</head>
-<body>
-<header class="top-nav"><a class="brand" href="/control-center">ClaudeDex</a><a href="/control-center">Back to the console</a></header>
-<main class="main-content standalone">
-    <div class="page-header">
-        <div>
-            <h1 class="page-title">Users</h1>
-            <p class="page-subtitle">Admins manage everything. Operators run modules and change trading settings. Viewers only read.</p>
-        </div>
+{% extends "base.html" %}
+
+{% block title %}Users - ClaudeDex{% endblock %}
+
+{% block content %}
+<div class="page-header">
+    <div>
+        <h1 class="page-title">Users</h1>
+        <p class="page-subtitle">Admins manage everything. Operators run modules and change trading settings. Viewers only read.</p>
     </div>
+</div>
 
-    <section class="section-card">
-        <div class="table-responsive">
-            <table>
-                <thead><tr><th>Username</th><th>Email</th><th>Role</th><th>Status</th><th>Last login</th><th></th></tr></thead>
-                <tbody id="users"><tr><td colspan="6" class="loading-state">Loading…</td></tr></tbody>
-            </table>
-        </div>
-    </section>
+<section class="section-card">
+    <div class="table-responsive">
+        <table>
+            <thead><tr><th>Username</th><th>Email</th><th>Role</th><th>Two-factor login</th><th>Status</th><th>Last login</th><th></th></tr></thead>
+            <tbody id="users"><tr><td colspan="7" class="loading-state">Loading…</td></tr></tbody>
+        </table>
+    </div>
+</section>
 
-    <section class="section-card">
-        <h2 class="section-title">Add a user</h2>
-        <form id="newUser" class="filters-row">
-            <div class="filter-group"><label class="form-label" for="nuName">Username</label><input class="form-control" id="nuName" required autocomplete="off"></div>
-            <div class="filter-group"><label class="form-label" for="nuEmail">Email (optional)</label><input class="form-control" id="nuEmail" type="email" autocomplete="off"></div>
-            <div class="filter-group"><label class="form-label" for="nuPass">Password</label><input class="form-control" id="nuPass" type="password" required autocomplete="new-password"></div>
-            <div class="filter-group"><label class="form-label" for="nuRole">Role</label>
-                <select class="form-select" id="nuRole"><option>viewer</option><option>operator</option><option>admin</option></select></div>
-            <button class="btn btn-primary">Add user</button>
-        </form>
-    </section>
-</main>
-<div class="toast-stack" id="toastContainer" aria-live="polite"></div>
+<section class="section-card">
+    <h2 class="section-title">Add a user</h2>
+    <form id="newUser" class="filters-row">
+        <div class="filter-group"><label class="form-label" for="nuName">Username</label><input class="form-control" id="nuName" required minlength="3" maxlength="50" pattern="[A-Za-z0-9_.@\-]+" title="Letters, digits, _ . @ -" autocomplete="off"></div>
+        <div class="filter-group"><label class="form-label" for="nuEmail">Email (optional)</label><input class="form-control" id="nuEmail" type="email" autocomplete="off"></div>
+        <div class="filter-group"><label class="form-label" for="nuPass">Password</label><input class="form-control" id="nuPass" type="password" required minlength="12" autocomplete="new-password" aria-describedby="nuPassHelp"></div>
+        <div class="filter-group"><label class="form-label" for="nuRole">Role</label>
+            <select class="form-select" id="nuRole"><option>viewer</option><option>operator</option><option>admin</option></select></div>
+        <div class="filter-group"><label class="form-label" for="nu2fa">Two-factor login</label>
+            <select class="form-select" id="nu2fa"><option value="">Off</option><option value="1">On</option></select></div>
+        <button class="btn btn-primary">Add user</button>
+    </form>
+    <p class="form-text" id="nuPassHelp">Passwords need at least 12 characters and must not contain the username. Two-factor login asks for a code from an authenticator app at every login.</p>
+</section>
 
+<dialog class="ui-dialog" id="totp">
+    <h2>Set up the authenticator app</h2>
+    <p>Enter this key in an authenticator app for <strong id="totpUser"></strong> (type: time-based), or open the link on the phone that has the app.</p>
+    <p><code id="totpKey"></code></p>
+    <p><a id="totpLink">Open in the authenticator app</a></p>
+    <p class="alert alert-warning">This key is shown only once. Without it the next login fails until an admin turns two-factor login off.</p>
+    <div class="ui-dialog-actions"><button type="button" class="btn btn-secondary" id="totpCopy">Copy key</button><button type="button" class="btn btn-primary" id="totpDone">The app shows a code</button></div>
+</dialog>
+{% endblock %}
+
+{% block extra_js %}
 <script>
-const ROLES = ['viewer', 'operator', 'admin'];
-const $ = id => document.getElementById(id);
+(function () {
+    const ROLES = ['viewer', 'operator', 'admin'];
+    const $ = id => document.getElementById(id);
 
-async function call(method, path, body, done) {
-    try {
-        const d = await apiRequest('/api/auth/users' + path, { method, body: body && JSON.stringify(body) });
-        if (!d.success) throw new Error(d.error || 'request refused');
-        showToast('success', done);
-        load();
-        return true;
-    } catch (e) {
-        showToast('error', e.message);
-        return false;
+    async function call(method, path, body, done) {
+        try {
+            const d = await apiRequest('/api/auth/users' + path, { method, body: body && JSON.stringify(body) });
+            if (!d.success) throw new Error(d.error || 'request refused');
+            showToast('success', done);
+            load();
+            return d;
+        } catch (e) {
+            showToast('error', e.message);
+            return null;
+        }
     }
-}
 
-async function load() {
-    try {
-        const d = await apiGet('/api/auth/users');
-        if (!d.success) throw new Error(d.error || 'request refused');
-        $('users').innerHTML = d.users.map(u => `<tr data-id="${escHtml(u.id)}" data-name="${escHtml(u.username)}">
-            <td>${escHtml(u.username)}</td>
-            <td>${escHtml(u.email || '—')}</td>
-            <td><select class="form-select form-select-sm" aria-label="Role of ${escHtml(u.username)}">${ROLES.map(r =>
-                `<option${r === u.role ? ' selected' : ''}>${r}</option>`).join('')}</select></td>
-            <td>${u.is_active === false ? 'Inactive' : 'Active'}</td>
-            <td>${escHtml(u.last_login ? formatDate(u.last_login) : 'Never')}</td>
-            <td><button class="btn btn-sm btn-secondary">Deactivate</button></td></tr>`).join('')
-            || '<tr><td colspan="6" class="empty-state">No users.</td></tr>';
-    } catch (e) {
-        $('users').innerHTML = `<tr><td colspan="6" class="error-state">Users could not be loaded: ${escHtml(e.message)}</td></tr>`;
+    function showKey(name, uri) {
+        $('totpUser').textContent = name;
+        $('totpKey').textContent = new URL(uri).searchParams.get('secret').replace(/(.{4})/g, '$1 ').trim();
+        $('totpLink').href = uri;
+        $('totp').showModal();
     }
-}
+    function clearKey() { $('totpKey').textContent = ''; $('totpLink').removeAttribute('href'); }
+    $('totpCopy').onclick = e => copyTokenAddress(e, $('totpKey').textContent.replace(/ /g, ''));
+    $('totpDone').onclick = () => $('totp').close();
+    $('totp').onclose = clearKey;
 
-$('users').addEventListener('change', async e => {
-    const { id, name } = e.target.closest('tr').dataset;
-    const role = e.target.value;
-    if (!(await uiConfirm(`Change the role of ${name} to ${role}?`)) || !(await call('PUT', '/' + id, { role }, `${name} is now ${role}`))) load();
-});
+    async function load() {
+        try {
+            const d = await apiGet('/api/auth/users');
+            if (!d.success) throw new Error(d.error || 'request refused');
+            $('users').innerHTML = d.users.map(u => `<tr data-id="${escHtml(u.id)}" data-name="${escHtml(u.username)}">
+                <td>${escHtml(u.username)}</td>
+                <td>${escHtml(u.email || '—')}</td>
+                <td><select class="form-select form-select-sm" aria-label="Role of ${escHtml(u.username)}">${ROLES.map(r =>
+                    `<option${r === u.role ? ' selected' : ''}>${r}</option>`).join('')}</select></td>
+                <td>${u.require_2fa ? 'On' : 'Off'} <button class="btn btn-sm btn-secondary" data-2fa="${u.require_2fa ? 'off' : 'on'}">Turn ${u.require_2fa ? 'off' : 'on'}</button></td>
+                <td>${u.is_active === false ? 'Inactive' : 'Active'}</td>
+                <td class="nowrap">${escHtml(u.last_login ? formatDate(u.last_login) : 'Never')}</td>
+                <td class="nowrap"><button class="btn btn-sm btn-secondary" data-act="password">Set password</button>${u.is_active === false ? '' : '<button class="btn btn-sm btn-secondary" data-act="off">Deactivate</button>'}</td></tr>`).join('')
+                || '<tr><td colspan="7" class="empty-state">No users.</td></tr>';
+        } catch (e) {
+            $('users').innerHTML = `<tr><td colspan="7" class="error-state">Users could not be loaded: ${escHtml(e.message)}</td></tr>`;
+        }
+    }
 
-$('users').addEventListener('click', async e => {
-    if (!e.target.matches('button')) return;
-    const { id, name } = e.target.closest('tr').dataset;
-    if (await uiConfirm(`Deactivate ${name}?\nThey are logged out and cannot log in again.`)) call('DELETE', '/' + id, undefined, `${name} deactivated`);
-});
+    $('users').addEventListener('change', async e => {
+        const { id, name } = e.target.closest('tr').dataset;
+        const role = e.target.value;
+        if (!(await uiConfirm(`Change the role of ${name} to ${role}?`)) || !(await call('PUT', '/' + id, { role }, `${name} is now ${role}`))) load();
+    });
 
-$('newUser').onsubmit = async e => {
-    e.preventDefault();
-    const body = { username: $('nuName').value.trim(), password: $('nuPass').value, role: $('nuRole').value, email: $('nuEmail').value.trim() || null };
-    if (await call('POST', '', body, `${body.username} added`)) e.target.reset();
-};
+    $('users').addEventListener('click', async e => {
+        const button = e.target.closest('button');
+        if (!button) return;
+        const { id, name } = button.closest('tr').dataset;
+        if (button.dataset.act === 'off') {
+            if (await uiConfirm(`Deactivate ${name}?\nThey are logged out and cannot log in again.`)) call('DELETE', '/' + id, undefined, `${name} deactivated`);
+        } else if (button.dataset.act === 'password') {
+            setPassword(id, name);
+        } else if (button.dataset['2fa'] === 'on') {
+            if (!(await uiConfirm(`Turn on two-factor login for ${name}?\nThe next step shows the key for the authenticator app, once.`))) return;
+            const d = await call('PUT', '/' + id, { require_2fa: true }, `Two-factor login is on for ${name}`);
+            if (d && d.totp_uri) showKey(name, d.totp_uri);
+        } else if (await uiConfirm(`Turn off two-factor login for ${name}?\nThe password alone is then enough. The old key stops working.`)) {
+            call('PUT', '/' + id, { require_2fa: false }, `Two-factor login is off for ${name}`);
+        }
+    });
 
-load();
+    async function setPassword(id, name) {
+        const password = await confirmDialog({ title: `New password for ${name}`, ok: 'Set password',
+            body: 'At least 12 characters, without the username. Their other sessions end.', input: { label: 'New password', type: 'password' } });
+        if (password) call('PUT', '/' + id, { password }, `Password of ${name} changed`);
+    }
+
+    $('newUser').onsubmit = async e => {
+        e.preventDefault();
+        const form = e.target;
+        const body = { username: $('nuName').value.trim(), password: $('nuPass').value, role: $('nuRole').value,
+            email: $('nuEmail').value.trim() || null, require_2fa: $('nu2fa').value === '1' };
+        const d = await call('POST', '', body, `${body.username} added`);
+        if (!d) return;
+        form.reset();
+        if (d.totp_uri) showKey(body.username, d.totp_uri);
+    };
+
+    load();
+})();
 </script>
-</body>
-</html>
+{% endblock %}

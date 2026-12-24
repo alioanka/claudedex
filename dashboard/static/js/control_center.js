@@ -5,8 +5,7 @@
  *  - ONE batched fetch per panel (no per-module N+1 from the browser).
  *  - Fail-soft: fetch errors show a retry state; empty data shows an
  *    empty state; the meta panel hides itself when the table is absent.
- *  - PnL units differ per module — values always render with their unit
- *    and are never summed across modules.
+ *  - PnL is USD. Real and paper results are labelled and never added up.
  */
 (function () {
     'use strict';
@@ -355,7 +354,7 @@
                         grid: { color: 'rgba(148,163,184,0.08)' },
                         title: {
                             display: true, color: '#64748b',
-                            text: 'Cumulative PnL (per-module units — shapes comparable, magnitudes not)'
+                            text: 'Cumulative PnL in USD'
                         }
                     }
                 }

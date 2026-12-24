@@ -268,7 +268,7 @@ function displayPositions(positions) {
         return `
             <tr>
                 <td>
-                    <strong>${escHtml(pos.token_symbol || 'Unknown')}</strong>
+                    <strong>${escHtml(pos.token_symbol || 'Unknown')}</strong>${positionBadge(pos)}
                     <br>
                     <small class="text-muted">${escHtml((pos.token_address || '').substring(0, 10))}...</small>
                 </td>

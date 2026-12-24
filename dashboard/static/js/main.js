@@ -18,6 +18,10 @@
         return r.json();
     }
 
+    // ---- role: controls the server would refuse are not offered (ui.css) ----
+
+    getJson('/api/auth/session').then(d => document.body.classList.add('role-' + d.user.role)).catch(() => {});
+
     // ---- trading mode ----
 
     // LIVE if any enabled module resolves to live. A failed read is UNKNOWN,
@@ -85,7 +89,7 @@
         const banner = $('cb-alert-banner');
         banner.hidden = !trips.length;
         if (trips.length) {
-            $('cb-alert-banner-text').textContent = 'Circuit breaker tripped, moved to DRY RUN: '
+            $('cb-alert-banner-text').textContent = 'Circuit breaker tripped, new entries paused: '
                 + trips.map(t => t.module + ' (' + Number(t.pct_loss).toFixed(2) + '% loss)').join(', ');
         }
         const frozen = breaker && breaker.entries_frozen;
@@ -93,7 +97,7 @@
         $('freeze-banner-text').textContent = frozen || '';
         if (frozen) items.push({ level: 'error', title: 'New live entries are frozen', text: frozen, href: '/module/capital_guard' });
         trips.forEach(t => items.push({ level: 'error', title: 'Circuit breaker: ' + t.module,
-            text: Number(t.pct_loss).toFixed(2) + '% loss, module moved to DRY RUN', href: '/proposals#orchestrator', at: t.tripped_at }));
+            text: Number(t.pct_loss).toFixed(2) + '% loss, new entries paused', href: '/proposals#orchestrator', at: t.tripped_at }));
 
         const table = ((sentinel && sentinel.tables) || []).find(t => t.table === 'sentinel_anomalies');
         ((table && table.rows) || []).filter(r => !r.resolved_at && !r.acknowledged_at).slice(0, 20)

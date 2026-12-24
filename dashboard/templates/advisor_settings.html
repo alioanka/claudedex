@@ -1,493 +1,161 @@
 {% extends "base.html" %}
-{% block title %}Advisor — Settings{% endblock %}
 
-{% block extra_css %}
-<style>
-  .settings-tabs .nav-link { color: var(--text-secondary); border-radius: 8px 8px 0 0; }
-  .settings-tabs .nav-link.active { color: var(--text-primary); background: rgba(0,143,251,.18); border-color: rgba(0,143,251,.4) rgba(0,143,251,.4) transparent; }
-  .settings-tabs .nav-link:hover:not(.active) { color: var(--text-primary); }
-
-  .tab-section-title {
-    font-size:.7rem; text-transform:uppercase; letter-spacing:.07em; color:var(--text-muted);
-    margin: 1.4rem 0 .6rem; padding-bottom:.3rem; border-bottom:1px solid rgba(255,255,255,.07);
-  }
-  .form-label-sm { font-size:.8rem; color:var(--text-secondary); }
-
-  .guide-block {
-    background:rgba(255,255,255,.03); border:1px solid rgba(255,255,255,.07);
-    border-radius:8px; padding:1rem 1.2rem; margin-bottom:1rem;
-  }
-  .guide-block h6 { font-size:.82rem; color:var(--text-secondary); margin-bottom:.4rem; }
-  .guide-block p  { font-size:.8rem; color:var(--text-muted); margin:0; }
-  .guide-block .guide-default { color:var(--accent-success); font-size:.78rem; }
-  .guide-block .guide-recommended { color:var(--accent-primary); font-size:.78rem; }
-
-  .token-notice {
-    background:rgba(254,176,25,.1); border:1px solid rgba(254,176,25,.3);
-    border-radius:8px; padding:.6rem 1rem; font-size:.8rem; color:var(--accent-warning);
-    margin-bottom:.8rem;
-  }
-</style>
-{% endblock %}
+{% block title %}Advisor settings - ClaudeDex{% endblock %}
 
 {% block content %}
-
-<div class="container-fluid py-3">
-  <div style="background:var(--bg-secondary);border:1px solid var(--border-color);border-radius:8px;padding:10px 14px;margin-bottom:14px;font-size:.85rem;color:var(--text-secondary)">
-    💡 <strong>All Settings:</strong> the <a href="/config/advisor_config" style="color:var(--accent-primary);text-decoration:underline">unified settings editor</a> lists <em>every</em> key for this module with inline docs &amp; validation. This page is a curated view.
-  </div>
-  <div class="d-flex justify-content-between align-items-center mb-3">
-    <h5 class="mb-0"><i class="fas fa-cog me-2 text-secondary"></i>Advisor Settings</h5>
-    <a href="/advisor/dashboard" class="btn btn-sm btn-outline-secondary">
-      <i class="fas fa-arrow-left me-1"></i>Overview
-    </a>
-  </div>
-
-  <!-- Tabs -->
-  <ul class="nav nav-tabs settings-tabs mb-3" id="settingsTabs">
-    <li class="nav-item">
-      <a class="nav-link active" href="#" onclick="switchTab('settings',this); return false;">
-        <i class="fas fa-sliders-h me-1"></i>Settings
-      </a>
-    </li>
-    <li class="nav-item">
-      <a class="nav-link" href="#" onclick="switchTab('guide',this); return false;">
-        <i class="fas fa-book me-1"></i>Guide
-      </a>
-    </li>
-  </ul>
-
-  <div id="tabSettings">
-    <div class="row">
-      <!-- Left column -->
-      <div class="col-md-6">
-
-        <div class="tab-section-title">LLM &amp; Engine</div>
-
-        <div class="mb-3">
-          <label class="form-label form-label-sm">Anthropic Model ID</label>
-          <input type="text" class="form-control form-control-sm" id="s_advisor_anthropic_model"
-                 placeholder="claude-opus-4-5">
-          <div class="form-text">Model used for LLM rationale generation. Loud WARN on 404 — no silent fallback.</div>
-        </div>
-
-        <div class="mb-3">
-          <label class="form-label form-label-sm">OpenAI Dual-Advice (second opinion)</label>
-          <select class="form-select form-select-sm" id="s_advisor_dual_advice_mode">
-            <option value="off">Off — Anthropic only (default)</option>
-            <option value="both">Both — show Anthropic + OpenAI rationale side by side</option>
-            <option value="consensus">Consensus — combine both into one verdict</option>
-          </select>
-          <div class="form-text">Requires <code>ADVISOR_OPENAI_API_KEY</code> in Secure Credentials. If the key is missing, dual-advice is silently skipped and Anthropic-only is used.</div>
-        </div>
-
-        <div class="mb-3">
-          <label class="form-label form-label-sm">OpenAI Model ID</label>
-          <input type="text" class="form-control form-control-sm" id="s_advisor_openai_model"
-                 placeholder="gpt-4o">
-          <div class="form-text">Model used for the OpenAI second opinion when dual-advice is on. Default: gpt-4o.</div>
-        </div>
-
-        <div class="mb-3">
-          <label class="form-label form-label-sm">Advice Cycle (minutes)</label>
-          <input type="number" class="form-control form-control-sm" id="s_run_interval_minutes"
-                 min="5" max="1440" step="5">
-          <div class="form-text">How often the advice engine runs. Default: 60 min.</div>
-        </div>
-
-        <div class="mb-3">
-          <label class="form-label form-label-sm">Minimum Confidence to Publish</label>
-          <input type="number" class="form-control form-control-sm" id="s_min_confidence"
-                 min="0" max="1" step="0.01">
-          <div class="form-text">Advice below this confidence is suppressed. Default: 0.35.</div>
-        </div>
-
-        <div class="tab-section-title">Markets &amp; Watchlists</div>
-
-        <div class="mb-3">
-          <label class="form-label form-label-sm">Enabled Markets</label>
-          <input type="text" class="form-control form-control-sm" id="s_enabled_markets"
-                 placeholder="crypto,us_equities">
-          <div class="form-text">Comma-separated: crypto | us_equities | bist | fx | midas_funds</div>
-        </div>
-
-        <div class="mb-3">
-          <label class="form-label form-label-sm">Enabled Horizons</label>
-          <input type="text" class="form-control form-control-sm" id="s_enabled_horizons"
-                 placeholder="short,mid,long">
-          <div class="form-text">Comma-separated: short | mid | long</div>
-        </div>
-
-        <div class="mb-3">
-          <label class="form-label form-label-sm">Crypto Watchlist (ccxt format)</label>
-          <input type="text" class="form-control form-control-sm" id="s_watchlist_crypto"
-                 placeholder="BTC/USDT,ETH/USDT,SOL/USDT">
-        </div>
-
-        <div class="mb-3">
-          <label class="form-label form-label-sm">US Equities Watchlist (yfinance)</label>
-          <input type="text" class="form-control form-control-sm" id="s_watchlist_us_equities"
-                 placeholder="AAPL,MSFT,NVDA,TSLA,AMZN">
-        </div>
-
-        <div class="mb-3">
-          <label class="form-label form-label-sm">BIST Watchlist</label>
-          <input type="text" class="form-control form-control-sm" id="s_watchlist_bist"
-                 placeholder="THYAO.IS,GARAN.IS (yfinance) or THYAO (Matriks)">
-          <div class="form-text">Requires advisor_bist_data_source to be set.</div>
-        </div>
-
-        <div class="mb-3">
-          <label class="form-label form-label-sm">FX &amp; Metals Watchlist</label>
-          <input type="text" class="form-control form-control-sm" id="s_watchlist_fx"
-                 placeholder="EURUSD=X,GBPUSD=X,XAUUSD=X,XAGUSD=X">
-        </div>
-
-        <div class="mb-3">
-          <label class="form-label form-label-sm">Midas Funds (Tefas FONKODU)</label>
-          <input type="text" class="form-control form-control-sm" id="s_watchlist_midas_funds"
-                 placeholder="TPP,AKP">
-        </div>
-
-        <div class="mb-3">
-          <label class="form-label form-label-sm">Blocked Symbols</label>
-          <input type="text" class="form-control form-control-sm" id="s_blocked_symbols"
-                 placeholder="comma-separated, advice suppressed for these">
-        </div>
-
-      </div>
-
-      <!-- Right column -->
-      <div class="col-md-6">
-
-        <div class="tab-section-title">Data Sources</div>
-
-        <div class="mb-3">
-          <label class="form-label form-label-sm">Crypto Exchange (ccxt ID)</label>
-          <select class="form-select form-select-sm" id="s_advisor_crypto_exchange">
-            <option value="binance">binance (default)</option>
-            <option value="coinbase">coinbase</option>
-            <option value="kraken">kraken</option>
-            <option value="bybit">bybit</option>
-            <option value="okx">okx</option>
-          </select>
-        </div>
-
-        <div class="mb-3">
-          <label class="form-label form-label-sm">BIST Data Source</label>
-          <select class="form-select form-select-sm" id="s_advisor_bist_data_source">
-            <option value="">Disabled</option>
-            <option value="yfinance">yfinance (degraded, free)</option>
-            <option value="matriks">Matriks (paid — needs ADVISOR_BIST_API_KEY)</option>
-          </select>
-        </div>
-
-        <div class="mb-3">
-          <label class="form-label form-label-sm">FX Data Source</label>
-          <select class="form-select form-select-sm" id="s_advisor_fx_data_source">
-            <option value="yfinance">yfinance (free, default)</option>
-            <option value="alphavantage">Alpha Vantage (needs ADVISOR_FX_ALPHAVANTAGE_KEY)</option>
-            <option value="stooq">Stooq (free, no SLA)</option>
-          </select>
-        </div>
-
-        <div class="mb-3">
-          <label class="form-label form-label-sm">Midas Funds Data Source</label>
-          <select class="form-select form-select-sm" id="s_advisor_midas_data_source">
-            <option value="">Disabled</option>
-            <option value="tefas_scrape">Tefas scrape (undocumented, fragile)</option>
-            <option value="manual">Manual (operator enters NAV)</option>
-          </select>
-        </div>
-
-        <div class="tab-section-title">Simulations</div>
-
-        <div class="mb-2 form-check form-switch">
-          <input class="form-check-input" type="checkbox" id="s_sim_default_enabled">
-          <label class="form-check-label" for="s_sim_default_enabled" style="font-size:.82rem">
-            Auto-open sim position per published advice
-          </label>
-        </div>
-
-        <div class="mb-3">
-          <label class="form-label form-label-sm">Sim Default Notional (USD)</label>
-          <input type="number" class="form-control form-control-sm" id="s_sim_default_amount_usd"
-                 min="10" step="50">
-          <div class="form-text">USD notional for auto-opened sim positions. Default: 1000.</div>
-        </div>
-
-        <div class="mb-3">
-          <label class="form-label form-label-sm">Max Open Sim Positions</label>
-          <input type="number" class="form-control form-control-sm" id="s_max_sim_positions"
-                 min="1" max="200" step="1">
-          <div class="form-text">Cap on concurrent open sims. Default: 20.</div>
-        </div>
-
-        <div class="tab-section-title">Telegram (Separate Advisor Bot)</div>
-
-        <div class="token-notice">
-          <i class="fas fa-key me-1"></i>
-          <strong>Token/Chat ID</strong> must be set via <a href="/credentials" class="text-warning">Secure Credentials</a>
-          as <code>ADVISOR_TELEGRAM_BOT_TOKEN</code> and <code>ADVISOR_TELEGRAM_CHAT_ID</code>.
-          These fields below will not overwrite a blank value.
-        </div>
-
-        <div class="mb-2 form-check form-switch">
-          <input class="form-check-input" type="checkbox" id="s_advisor_telegram_enabled">
-          <label class="form-check-label" for="s_advisor_telegram_enabled" style="font-size:.82rem">
-            Enable Advisor Telegram Bot
-          </label>
-        </div>
-
-        <div class="mb-3">
-          <label class="form-label form-label-sm">Daily Digest Hour (0–23, local TZ)</label>
-          <input type="number" class="form-control form-control-sm" id="s_advisor_telegram_digest_hour"
-                 min="0" max="23" step="1">
-          <div class="form-text">Hour of day to send the daily market digest. Default: 8 (08:00).</div>
-        </div>
-
-        <div class="mb-3">
-          <label class="form-label form-label-sm">Digest Timezone</label>
-          <input type="text" class="form-control form-control-sm" id="s_advisor_telegram_digest_tz"
-                 placeholder="Europe/Istanbul">
-          <div class="form-text">IANA timezone name for digest schedule. Default: Europe/Istanbul.</div>
-        </div>
-
-        <div class="tab-section-title">Kronos Forecaster</div>
-
-        <div class="mb-2 form-check form-switch">
-          <input class="form-check-input" type="checkbox" id="s_advisor_kronos_enabled">
-          <label class="form-check-label" for="s_advisor_kronos_enabled" style="font-size:.82rem">
-            Enable Kronos K-Line Forecast Overlay
-          </label>
-        </div>
-
-        <div class="mb-3">
-          <label class="form-label form-label-sm">Kronos Variant</label>
-          <select class="form-select form-select-sm" id="s_advisor_kronos_variant">
-            <option value="Kronos-mini">Kronos-mini (4.1M params — CPU, ~50 MB)</option>
-            <option value="Kronos-small">Kronos-small (24.7M — ~100 MB)</option>
-            <option value="Kronos-base">Kronos-base (102.3M — GPU recommended)</option>
-          </select>
-        </div>
-
-        <div class="mb-3">
-          <label class="form-label form-label-sm">Kronos Device</label>
-          <select class="form-select form-select-sm" id="s_advisor_kronos_device">
-            <option value="cpu">cpu (default)</option>
-            <option value="cuda">cuda (GPU)</option>
-          </select>
-        </div>
-
-        <div class="tab-section-title">Advice Levels (horizon-aware)</div>
-        <div class="form-text mb-2">Entry/target/stop distance = asset volatility × these multipliers, scaled per horizon. Raise/lower if targets look unrealistic. (migration 067)</div>
-        <div class="row g-2">
-          <div class="col-4"><label class="form-label form-label-sm">Entry mult — short</label><input type="number" step="0.05" class="form-control form-control-sm" id="s_levels_entry_mult_short"></div>
-          <div class="col-4"><label class="form-label form-label-sm">mid</label><input type="number" step="0.05" class="form-control form-control-sm" id="s_levels_entry_mult_mid"></div>
-          <div class="col-4"><label class="form-label form-label-sm">long</label><input type="number" step="0.05" class="form-control form-control-sm" id="s_levels_entry_mult_long"></div>
-          <div class="col-4"><label class="form-label form-label-sm">Target mult — short</label><input type="number" step="0.5" class="form-control form-control-sm" id="s_levels_target_mult_short"></div>
-          <div class="col-4"><label class="form-label form-label-sm">mid</label><input type="number" step="0.5" class="form-control form-control-sm" id="s_levels_target_mult_mid"></div>
-          <div class="col-4"><label class="form-label form-label-sm">long</label><input type="number" step="0.5" class="form-control form-control-sm" id="s_levels_target_mult_long"></div>
-          <div class="col-4"><label class="form-label form-label-sm">Stop mult — short</label><input type="number" step="0.5" class="form-control form-control-sm" id="s_levels_stop_mult_short"></div>
-          <div class="col-4"><label class="form-label form-label-sm">mid</label><input type="number" step="0.5" class="form-control form-control-sm" id="s_levels_stop_mult_mid"></div>
-          <div class="col-4"><label class="form-label form-label-sm">long</label><input type="number" step="0.5" class="form-control form-control-sm" id="s_levels_stop_mult_long"></div>
-          <div class="col-4"><label class="form-label form-label-sm">Target R:R</label><input type="number" step="0.1" class="form-control form-control-sm" id="s_levels_target_rr"></div>
-          <div class="col-4"><label class="form-label form-label-sm">Vol floor</label><input type="number" step="0.001" class="form-control form-control-sm" id="s_levels_vol_floor"></div>
-          <div class="col-4"><label class="form-label form-label-sm">Vol ceiling</label><input type="number" step="0.01" class="form-control form-control-sm" id="s_levels_vol_ceiling"></div>
-          <div class="col-4"><label class="form-label form-label-sm">Conf floor</label><input type="number" step="0.01" class="form-control form-control-sm" id="s_levels_conf_floor"></div>
-          <div class="col-4"><label class="form-label form-label-sm">Conf ceiling</label><input type="number" step="0.01" class="form-control form-control-sm" id="s_levels_conf_ceiling"></div>
-          <div class="col-4"><label class="form-label form-label-sm">Disagree penalty</label><input type="number" step="0.05" class="form-control form-control-sm" id="s_levels_conf_disagree_penalty"></div>
-        </div>
-
-        <div class="tab-section-title">Signal Weights (composite, should sum ~1.0)</div>
-        <div class="row g-2">
-          <div class="col"><label class="form-label form-label-sm">Trend</label><input type="number" step="0.05" class="form-control form-control-sm" id="s_signal_weight_trend"></div>
-          <div class="col"><label class="form-label form-label-sm">Momentum</label><input type="number" step="0.05" class="form-control form-control-sm" id="s_signal_weight_momentum"></div>
-          <div class="col"><label class="form-label form-label-sm">Volume</label><input type="number" step="0.05" class="form-control form-control-sm" id="s_signal_weight_volume"></div>
-          <div class="col"><label class="form-label form-label-sm">Volatility</label><input type="number" step="0.05" class="form-control form-control-sm" id="s_signal_weight_volatility"></div>
-          <div class="col"><label class="form-label form-label-sm">Regime</label><input type="number" step="0.05" class="form-control form-control-sm" id="s_signal_weight_regime"></div>
-        </div>
-
-        <div class="tab-section-title">Sim Horizon Max-Hold (days)</div>
-        <div class="row g-2">
-          <div class="col"><label class="form-label form-label-sm">Short</label><input type="number" class="form-control form-control-sm" id="s_sim_horizon_days_short"></div>
-          <div class="col"><label class="form-label form-label-sm">Mid</label><input type="number" class="form-control form-control-sm" id="s_sim_horizon_days_mid"></div>
-          <div class="col"><label class="form-label form-label-sm">Long</label><input type="number" class="form-control form-control-sm" id="s_sim_horizon_days_long"></div>
-        </div>
-
-        <div class="tab-section-title">KAP Event Engine (Borsa İstanbul)</div>
-        <div class="mb-2 form-check form-switch">
-          <input class="form-check-input" type="checkbox" id="s_advisor_kap_enabled">
-          <label class="form-check-label" for="s_advisor_kap_enabled" style="font-size:.82rem">Enable KAP disclosure ingestion + classification + alerts</label>
-        </div>
-        <div class="row g-2">
-          <div class="col-6"><label class="form-label form-label-sm">Poll interval (s)</label><input type="number" class="form-control form-control-sm" id="s_advisor_kap_poll_interval_s"></div>
-          <div class="col-6"><label class="form-label form-label-sm">Classify interval (s)</label><input type="number" class="form-control form-control-sm" id="s_advisor_kap_classify_interval_s"></div>
-          <div class="col-6"><label class="form-label form-label-sm">Alert min confidence</label><input type="number" step="0.05" class="form-control form-control-sm" id="s_advisor_kap_alert_min_confidence"></div>
-          <div class="col-6"><label class="form-label form-label-sm">Alert max per cycle</label><input type="number" class="form-control form-control-sm" id="s_advisor_kap_alert_max_per_cycle"></div>
-          <div class="col-6"><label class="form-label form-label-sm">Advice lookback (days)</label><input type="number" class="form-control form-control-sm" id="s_advisor_kap_lookback_days"></div>
-          <div class="col-6"><label class="form-label form-label-sm">Return windows (days, csv)</label><input type="text" class="form-control form-control-sm" id="s_kap_return_windows"></div>
-        </div>
-
-        <div class="tab-section-title">ML Self-Improvement (Wave-22)</div>
-        <div class="mb-2 form-check form-switch">
-          <input class="form-check-input" type="checkbox" id="s_advisor_ml_enabled">
-          <label class="form-check-label" for="s_advisor_ml_enabled" style="font-size:.82rem">Enable ML confidence model (needs ≥ min-samples closed sims first)</label>
-        </div>
-        <div class="mb-2 form-check form-switch">
-          <input class="form-check-input" type="checkbox" id="s_advisor_ml_daily_learning">
-          <label class="form-check-label" for="s_advisor_ml_daily_learning" style="font-size:.82rem">Daily auto-retrain</label>
-        </div>
-        <div class="row g-2">
-          <div class="col-4"><label class="form-label form-label-sm">Min samples</label><input type="number" class="form-control form-control-sm" id="s_advisor_ml_min_samples"></div>
-          <div class="col-4"><label class="form-label form-label-sm">Retrain (days)</label><input type="number" class="form-control form-control-sm" id="s_advisor_ml_retrain_days"></div>
-          <div class="col-4"><label class="form-label form-label-sm">Blend weight</label><input type="number" step="0.05" class="form-control form-control-sm" id="s_advisor_ml_blend_weight"></div>
-        </div>
-
-      </div>
+<div class="page-header">
+    <div>
+        <h1 class="page-title">Advisor settings</h1>
+        <p class="page-subtitle">Analysis and simulated positions only. The advisor never sends an order.</p>
     </div>
-
-    <div class="d-flex gap-2 mt-3">
-      <button class="btn btn-primary" onclick="saveSettings()">
-        <i class="fas fa-save me-2"></i>Save Settings
-      </button>
-      <button class="btn btn-outline-secondary" onclick="loadSettings()">
-        <i class="fas fa-redo me-2"></i>Reload
-      </button>
-    </div>
-    <div id="saveMsg" class="mt-2" style="font-size:.83rem"></div>
-  </div>
-
-  <!-- Guide Tab -->
-  <div id="tabGuide" style="display:none">
-    <div class="guide-block">
-      <h6>LLM Model</h6>
-      <p class="guide-default">Default: <code>claude-opus-4-5</code></p>
-      <p>Controls which Anthropic model generates advice rationale. Bump this key in DB when a new model ships. A loud WARNING is logged on 404 — the module never silently falls back.</p>
-    </div>
-    <div class="guide-block">
-      <h6>Enabled Markets</h6>
-      <p class="guide-default">Default: <code>crypto,us_equities</code></p>
-      <p>Each market needs a data source before enabling. BIST requires <code>advisor_bist_data_source</code>; FX works out-of-box with yfinance; Midas needs <code>tefas_scrape</code> or <code>manual</code>.</p>
-    </div>
-    <div class="guide-block">
-      <h6>Min Confidence</h6>
-      <p class="guide-default">Default: <code>0.35</code></p>
-      <p class="guide-recommended">Recommended: <code>0.30</code>–<code>0.50</code> — live LLM scores cluster around 0.35–0.50.</p>
-      <p>Advice below this threshold is computed but not published to the DB, dashboard, or Telegram.</p>
-    </div>
-    <div class="guide-block">
-      <h6>Sim Auto-Open</h6>
-      <p class="guide-default">Default: <code>off</code></p>
-      <p>When enabled every published advice automatically opens a $<code>sim_default_amount_usd</code> dry-run position. Good for backtesting signal quality. Turn off if you only want the dashboard overview.</p>
-    </div>
-    <div class="guide-block">
-      <h6>Advisor Telegram Bot (separate)</h6>
-      <p>Create a <strong>NEW Telegram bot</strong> via @BotFather. Add the token as <code>ADVISOR_TELEGRAM_BOT_TOKEN</code> in Secure Credentials. Add your chat or group ID as <code>ADVISOR_TELEGRAM_CHAT_ID</code>. This is a completely different bot from the trading module bot.</p>
-      <p>The daily digest sends one message per market with that day's short/mid/long advice at the configured <code>advisor_telegram_digest_hour</code>. De-dup logic prevents re-sending the same advice ID twice.</p>
-    </div>
-    <div class="guide-block">
-      <h6>Kronos Weights</h6>
-      <p>Download weights once: <code>python -c "from huggingface_hub import snapshot_download; snapshot_download('NeoQuasar/Kronos-mini', local_dir='/data/kronos/Kronos-mini')"</code></p>
-      <p>Set <code>ADVISOR_KRONOS_WEIGHTS_PATH=/data/kronos/Kronos-mini</code> in <code>.env</code>. Then enable via the toggle above. Kronos returns <code>None</code> if weights are missing — the advice cycle always continues.</p>
-    </div>
-    <div class="guide-block">
-      <h6>Activation Checklist</h6>
-      <ol style="font-size:.8rem;color:var(--text-secondary);padding-left:1.2rem">
-        <li>Set <code>ADVISOR_ANTHROPIC_API_KEY</code> in Secure Credentials.</li>
-        <li>Set <code>ADVISOR_MODULE_ENABLED=true</code> in <code>.env</code>.</li>
-        <li>Optionally set Telegram bot token + chat ID in Secure Credentials.</li>
-        <li>Restart the dashboard subprocess from Module Control.</li>
-        <li>Check <code>logs/advisor/advisor.log</code> for the first advice cycle.</li>
-      </ol>
-    </div>
-  </div>
 </div>
+<div class="alert alert-info">Turn the module on with <code>ADVISOR_MODULE_ENABLED</code> on the server. API keys and the advisor's own Telegram bot
+    (<code>ADVISOR_TELEGRAM_BOT_TOKEN</code>, <code>ADVISOR_TELEGRAM_CHAT_ID</code>) are stored under <a href="/credentials">Credentials</a>.</div>
+<div id="settingsForm"></div>
+{% endblock %}
 
-<script>
-function switchTab(name, linkEl) {
-  document.getElementById('tabSettings').style.display = name === 'settings' ? '' : 'none';
-  document.getElementById('tabGuide').style.display   = name === 'guide'    ? '' : 'none';
-  document.querySelectorAll('#settingsTabs .nav-link').forEach(l => l.classList.remove('active'));
-  linkEl.classList.add('active');
-}
-
-function setVal(id, val) {
-  const el = document.getElementById(id);
-  if (!el) return;
-  if (el.type === 'checkbox') { el.checked = val === true || val === 'true'; }
-  else { el.value = val != null ? val : ''; }
-}
-
-async function loadSettings() {
-  try {
-    const res = await fetch('/api/advisor/settings');
-    const data = await res.json();
-    if (!data.success) throw new Error(data.error);
-    const s = data.settings;
-    Object.keys(s).forEach(k => setVal('s_' + k, s[k]));
-  } catch(e) {
-    document.getElementById('saveMsg').innerHTML = '<span class="text-danger">Load failed: ' + escHtml(e.message) + '</span>';
-  }
-}
-
-async function saveSettings() {
-  const fields = [
-    'advisor_anthropic_model','advisor_dual_advice_mode','advisor_openai_model',
-    'run_interval_minutes','min_confidence',
-    'enabled_markets','enabled_horizons',
-    'watchlist_crypto','watchlist_us_equities','watchlist_bist',
-    'watchlist_fx','watchlist_midas_funds','blocked_symbols',
-    'advisor_crypto_exchange','advisor_bist_data_source',
-    'advisor_fx_data_source','advisor_midas_data_source',
-    'sim_default_enabled','sim_default_amount_usd','max_sim_positions',
-    'advisor_telegram_enabled','advisor_telegram_digest_hour','advisor_telegram_digest_tz',
-    'advisor_kronos_enabled','advisor_kronos_variant','advisor_kronos_device',
-    // Advice levels (mig 067)
-    'levels_entry_mult_short','levels_entry_mult_mid','levels_entry_mult_long',
-    'levels_target_mult_short','levels_target_mult_mid','levels_target_mult_long',
-    'levels_stop_mult_short','levels_stop_mult_mid','levels_stop_mult_long',
-    'levels_target_rr','levels_vol_floor','levels_vol_ceiling',
-    'levels_conf_floor','levels_conf_ceiling','levels_conf_disagree_penalty',
-    // Signal weights
-    'signal_weight_trend','signal_weight_momentum','signal_weight_volume',
-    'signal_weight_volatility','signal_weight_regime',
-    // Sim horizons
-    'sim_horizon_days_short','sim_horizon_days_mid','sim_horizon_days_long',
-    // KAP engine
-    'advisor_kap_enabled','advisor_kap_poll_interval_s','advisor_kap_classify_interval_s',
-    'advisor_kap_alert_min_confidence','advisor_kap_alert_max_per_cycle',
-    'advisor_kap_lookback_days','kap_return_windows',
-    // ML
-    'advisor_ml_enabled','advisor_ml_daily_learning','advisor_ml_min_samples',
-    'advisor_ml_retrain_days','advisor_ml_blend_weight',
-  ];
-  const payload = {};
-  for (const f of fields) {
-    const el = document.getElementById('s_' + f);
-    if (!el) continue;
-    payload[f] = el.type === 'checkbox' ? el.checked : el.value;
-  }
-  try {
-    const res = await fetch('/api/advisor/settings', {
-      method: 'POST',
-      headers: window.withCsrfHeaders('POST'),
-      body: JSON.stringify(payload),
-    });
-    const data = await res.json();
-    const msgEl = document.getElementById('saveMsg');
-    if (data.success) {
-      msgEl.innerHTML = '<span class="text-success"><i class="fas fa-check me-1"></i>' + escHtml(data.message) + '</span>';
-      setTimeout(() => { msgEl.innerHTML = ''; }, 3000);
-    } else {
-      msgEl.innerHTML = '<span class="text-danger">Error: ' + escHtml(data.error) + '</span>';
-    }
-  } catch(e) {
-    document.getElementById('saveMsg').innerHTML = '<span class="text-danger">Request failed: ' + escHtml(e.message) + '</span>';
-  }
-}
-
-
-loadSettings();
+{% block extra_js %}
+<script type="application/json" id="settingsSpec">
+{"save": "/api/advisor/settings", "type": "advisor_config", "saved": "Saved. Used from the next advice cycle.", "sections": [
+  {"title": "Advice", "fields": [
+    {"k": "run_interval_minutes", "label": "Time between cycles", "d": 60, "unit": "minutes", "int": true, "min": 1},
+    {"k": "min_confidence", "label": "Minimum confidence to publish", "d": 0.35, "help": "0.35 is 35%.", "min": 0, "max": 1},
+    {"k": "enabled_markets", "label": "Markets", "d": "crypto,us_equities", "help": "crypto, us_equities, bist, fx, midas_funds"},
+    {"k": "enabled_horizons", "label": "Horizons", "d": "short,mid,long", "help": "short is up to a week, mid up to 3 months, long beyond that."},
+    {"k": "blocked_symbols", "label": "Blocked symbols", "d": "", "help": "Separated by commas."},
+    {"k": "advisor_universe_max", "label": "Symbols per market", "d": 60, "help": "The watchlist always stays in.", "int": true, "min": 1},
+    {"k": "advisor_advice_retention_days", "label": "Keep advice for", "d": 90, "unit": "days", "int": true, "min": 1}
+  ]},
+  {"title": "Models and cost", "fields": [
+    {"k": "advisor_anthropic_model", "label": "Anthropic model", "d": "claude-opus-4-8", "help": "Model ID from the provider."},
+    {"k": "advisor_dual_advice_mode", "label": "Second opinion from OpenAI", "d": "off", "opts": [["off", "Off"], ["both", "Show both texts"], ["consensus", "Lower the confidence when they disagree"]]},
+    {"k": "advisor_openai_model", "label": "OpenAI model", "d": "gpt-4o", "help": "Model ID from the provider."},
+    {"k": "advisor_llm_daily_max_calls", "label": "Model calls per day", "d": 50, "help": "After that the texts come from rules.", "int": true, "min": 0},
+    {"k": "advisor_llm_rationale_cache_enabled", "label": "Reuse a text while the signal is unchanged", "d": true},
+    {"k": "advisor_llm_rationale_max_age_minutes", "label": "Oldest reused text", "d": 360, "unit": "minutes", "int": true, "min": 0}
+  ]},
+  {"title": "Watchlists", "note": "Symbols separated by commas.", "fields": [
+    {"k": "watchlist_crypto", "label": "Crypto", "d": "BTC/USDT,ETH/USDT,SOL/USDT", "help": "Example: BTC/USDT"},
+    {"k": "watchlist_us_equities", "label": "US shares", "d": "AAPL,MSFT,NVDA,TSLA,AMZN", "help": "Example: AAPL"},
+    {"k": "watchlist_bist", "label": "BIST", "d": "", "help": "Example: THYAO"},
+    {"k": "watchlist_fx", "label": "Currencies and metals", "d": "EURUSD=X,GBPUSD=X,XAUUSD=X,XAGUSD=X", "help": "Example: EURUSD=X"},
+    {"k": "watchlist_midas_funds", "label": "Turkish funds", "d": "", "help": "TEFAS fund codes"},
+    {"k": "advisor_bist_universe", "label": "BIST symbols to scan", "d": "watchlist", "opts": [["watchlist", "Watchlist only"], ["bist30", "BIST 30"], ["bist50", "BIST 50"], ["fonoloji", "All, from Fonoloji"], ["custom", "Own list"]]},
+    {"k": "advisor_bist_universe_custom", "label": "Own BIST list", "d": ""},
+    {"k": "advisor_fx_universe", "label": "Currencies to scan", "d": "watchlist", "opts": [["watchlist", "Watchlist only"], ["majors", "Majors"], ["extended", "Extended"], ["custom", "Own list"]]},
+    {"k": "advisor_fx_universe_custom", "label": "Own currency list", "d": ""}
+  ]},
+  {"title": "Data sources", "fields": [
+    {"k": "advisor_crypto_exchange", "label": "Crypto prices", "d": "binance", "help": "Exchange ID, for example binance or bybit."},
+    {"k": "advisor_bist_data_source", "label": "BIST prices", "d": "", "opts": [["", "Automatic"], ["borsapy", "borsapy"], ["yfinance", "Yahoo Finance"], ["fonoloji", "Fonoloji (key needed)"]]},
+    {"k": "advisor_fx_data_source", "label": "Currency prices", "d": "yfinance", "opts": [["yfinance", "Yahoo Finance"], ["alphavantage", "Alpha Vantage (key needed)"], ["fonoloji", "Fonoloji, current price only (key needed)"]]},
+    {"k": "advisor_midas_data_source", "label": "Fund prices", "d": "", "opts": [["", "Automatic"], ["tefas_crawler", "tefas-crawler"], ["tefasfon", "tefasfon"], ["fonoloji", "Fonoloji (key needed)"], ["manual", "Entered by hand"]]},
+    {"k": "advisor_fonoloji_auto_prefer", "label": "Use Fonoloji first when its key is set", "d": true},
+    {"k": "advisor_fonoloji_ai_summary_enabled", "label": "Use its fund summaries instead of a model", "d": true},
+    {"k": "advisor_bist_use_analyst_recommendations", "label": "Count broker recommendations as a vote", "d": true},
+    {"k": "advisor_fonoloji_market_digest_enabled", "label": "Fetch its daily market summary", "d": false},
+    {"k": "advisor_fonoloji_daily_budget", "label": "Fonoloji requests per day", "d": 3000, "int": true, "min": 0},
+    {"k": "advisor_fonoloji_daily_warn_pct", "label": "Warn at this share of them", "d": 0.8, "help": "0.8 is 80%.", "min": 0, "max": 1},
+    {"k": "advisor_fonoloji_cache_ttl_s", "label": "Reuse its answers for", "d": 10800, "unit": "seconds", "int": true, "min": 0},
+    {"k": "advisor_fonoloji_base_url", "label": "Fonoloji address", "d": "https://fonoloji.com/v1", "help": "Only an admin can change it."},
+    {"k": "advisor_fonoloji_auth_header", "label": "Header for its key", "d": "X-API-Key"}
+  ]},
+  {"title": "Simulated positions", "fields": [
+    {"k": "sim_default_enabled", "label": "Open one for every published advice", "d": false},
+    {"k": "sim_default_amount_usd", "label": "Size", "d": 1000.0, "unit": "USD", "min": 0},
+    {"k": "advisor_sim_cap_per_channel", "label": "Open positions per channel", "d": 15, "help": "Each market, new gems and KAP count separately.", "int": true, "min": 0},
+    {"k": "sim_horizon_days_short", "label": "Longest holding, short term", "d": 7, "unit": "days", "int": true, "min": 1},
+    {"k": "sim_horizon_days_mid", "label": "Longest holding, mid term", "d": 90, "unit": "days", "int": true, "min": 1},
+    {"k": "sim_horizon_days_long", "label": "Longest holding, long term", "d": 90, "unit": "days", "int": true, "min": 1},
+    {"k": "sim_cost_bps_crypto", "label": "Round-trip cost, crypto", "d": 20.0, "help": "100 is 1%.", "unit": "bps", "min": 0},
+    {"k": "sim_cost_bps_us_equities", "label": "Round-trip cost, US shares", "d": 10.0, "help": "100 is 1%.", "unit": "bps", "min": 0},
+    {"k": "sim_cost_bps_bist", "label": "Round-trip cost, BIST", "d": 40.0, "help": "100 is 1%.", "unit": "bps", "min": 0},
+    {"k": "sim_cost_bps_fx", "label": "Round-trip cost, currencies", "d": 6.0, "help": "100 is 1%.", "unit": "bps", "min": 0},
+    {"k": "sim_cost_bps_midas_funds", "label": "Round-trip cost, funds", "d": 0.0, "help": "100 is 1%.", "unit": "bps", "min": 0},
+    {"k": "advisor_perf_lookback_days", "label": "Days shown in the performance panel", "d": 90, "help": "0 is all.", "int": true, "min": 0},
+    {"k": "advisor_perf_equity_max_points", "label": "Points in its chart", "d": 500, "int": true, "min": 10}
+  ]},
+  {"title": "Telegram", "note": "After each cycle only advice whose direction changed is sent, up to the number below in full and the rest in one summary. A full digest is sent once a day after the digest hour.", "fields": [
+    {"k": "advisor_telegram_enabled", "label": "Send messages", "d": true},
+    {"k": "advisor_telegram_max_alerts_per_cycle", "label": "Full messages per cycle", "d": 10, "int": true, "min": 0},
+    {"k": "advisor_telegram_digest_hour", "label": "Digest hour", "d": 8, "help": "0 to 23.", "int": true, "min": 0, "max": 23},
+    {"k": "advisor_telegram_digest_tz", "label": "Time zone of the digest", "d": "Europe/Istanbul", "help": "Example: Europe/Istanbul"}
+  ]},
+  {"title": "KAP disclosures (BIST)", "closed": true, "fields": [
+    {"k": "advisor_kap_enabled", "label": "Read and classify disclosures", "d": false},
+    {"k": "advisor_kap_sim_enabled", "label": "Open simulated positions on strong ones", "d": true},
+    {"k": "advisor_kap_sim_include_moderate", "label": "Also on moderate ones", "d": false},
+    {"k": "advisor_kap_alert_min_confidence", "label": "Minimum confidence to alert", "d": 0.5, "min": 0, "max": 1},
+    {"k": "advisor_kap_alert_max_per_cycle", "label": "Alerts per cycle", "d": 10, "int": true, "min": 0},
+    {"k": "advisor_kap_poll_interval_s", "label": "Time between checks", "d": 60, "unit": "seconds", "int": true, "min": 10},
+    {"k": "advisor_kap_classify_interval_s", "label": "Time between classifications", "d": 60, "unit": "seconds", "int": true, "min": 10},
+    {"k": "advisor_kap_reclassify_after_hours", "label": "Try unclassified ones again after", "d": 24.0, "unit": "hours", "min": 0},
+    {"k": "advisor_kap_lookback_days", "label": "Shown with advice for", "d": 7, "unit": "days", "int": true, "min": 0},
+    {"k": "kap_return_windows", "label": "Return windows", "d": "1,3,5,10,30", "help": "Trading days, separated by commas."}
+  ]},
+  {"title": "Discovery of new symbols", "closed": true, "fields": [
+    {"k": "advisor_discovery_enabled", "label": "Look for new symbols", "d": false},
+    {"k": "advisor_discovery_markets", "label": "Markets", "d": "crypto,us_equities,bist", "help": "crypto, us_equities, bist"},
+    {"k": "advisor_discovery_max_per_market", "label": "New symbols per market", "d": 5, "int": true, "min": 0},
+    {"k": "advisor_discovery_refresh_hours", "label": "Time between searches", "d": 12, "unit": "hours", "int": true, "min": 1},
+    {"k": "advisor_discovery_min_confidence", "label": "Minimum confidence", "d": 0.0, "help": "0 is off.", "min": 0, "max": 1},
+    {"k": "advisor_discovery_llm_max", "label": "Texts written by a model", "d": 0, "help": "0 uses rules only, at no cost.", "int": true, "min": 0},
+    {"k": "advisor_discovery_crypto_min_quote_vol_usd", "label": "Crypto: minimum 24 h volume", "d": 1000000.0, "unit": "USD", "min": 0},
+    {"k": "advisor_discovery_crypto_min_abs_change_pct", "label": "Crypto: minimum 24 h move", "d": 3.0, "unit": "%", "min": 0},
+    {"k": "advisor_discovery_crypto_min_market_cap_usd", "label": "Crypto: minimum market value", "d": 0.0, "help": "0 is off.", "unit": "USD", "min": 0},
+    {"k": "advisor_discovery_crypto_max_market_cap_usd", "label": "Crypto: maximum market value", "d": 0.0, "help": "0 is off.", "unit": "USD", "min": 0},
+    {"k": "advisor_discovery_crypto_universe_cap", "label": "Crypto: pairs looked at", "d": 400, "int": true, "min": 1},
+    {"k": "advisor_discovery_us_min_price", "label": "US: minimum price", "d": 2.0, "unit": "USD", "min": 0},
+    {"k": "advisor_discovery_us_min_dollar_vol", "label": "US: minimum daily volume", "d": 5000000.0, "unit": "USD", "min": 0},
+    {"k": "advisor_discovery_us_min_abs_change_pct", "label": "US: minimum daily move", "d": 2.0, "unit": "%", "min": 0},
+    {"k": "advisor_discovery_us_screen_count", "label": "US: rows per screen", "d": 50, "int": true, "min": 1, "max": 100},
+    {"k": "advisor_discovery_us_screens", "label": "US: Yahoo screens", "d": "day_gainers,most_actives,undervalued_growth_stocks"},
+    {"k": "advisor_discovery_us_fallback_universe", "label": "US: symbols when Yahoo is empty", "d": "", "help": "Blank uses the built-in list."},
+    {"k": "advisor_discovery_bist_min_abs_change_pct", "label": "BIST: minimum daily move", "d": 2.0, "unit": "%", "min": 0},
+    {"k": "advisor_discovery_bist_universe_cap", "label": "BIST: symbols looked at", "d": 100, "int": true, "min": 1},
+    {"k": "advisor_discovery_bist_use_universe", "label": "BIST: use the BIST 50 without a movers feed", "d": true},
+    {"k": "advisor_discovery_bist_scrape_url", "label": "BIST: own movers feed", "d": "", "help": "Address of a JSON list. Only an admin can change it."},
+    {"k": "advisor_discovery_bist_screener_enabled", "label": "BIST: use the Fonoloji screener", "d": true},
+    {"k": "advisor_discovery_bist_screener_limit", "label": "BIST: screener rows", "d": 30, "int": true, "min": 1},
+    {"k": "advisor_discovery_bist_sort_by", "label": "BIST: sort screener by", "d": "roe"},
+    {"k": "advisor_discovery_bist_sort_order", "label": "BIST: sort order", "d": "desc", "opts": [["desc", "Highest first"], ["asc", "Lowest first"]]},
+    {"k": "advisor_discovery_bist_pe_max", "label": "BIST: maximum P/E", "d": 25.0, "help": "Blank is off.", "optional": true},
+    {"k": "advisor_discovery_bist_roe_min", "label": "BIST: minimum ROE", "d": 15.0, "help": "Blank is off.", "optional": true, "unit": "%"},
+    {"k": "advisor_discovery_bist_pb_max", "label": "BIST: maximum P/B", "d": null, "help": "Blank is off.", "optional": true},
+    {"k": "advisor_discovery_bist_div_min", "label": "BIST: minimum dividend yield", "d": null, "help": "Blank is off.", "optional": true, "unit": "%"}
+  ]},
+  {"title": "Signal and price levels", "closed": true, "note": "Distances are multiples of the daily volatility.", "fields": [
+    {"k": "signal_weight_trend", "label": "Weight of trend", "d": 0.3, "min": 0, "max": 1},
+    {"k": "signal_weight_momentum", "label": "Weight of momentum", "d": 0.25, "min": 0, "max": 1},
+    {"k": "signal_weight_volume", "label": "Weight of volume", "d": 0.2, "min": 0, "max": 1},
+    {"k": "signal_weight_volatility", "label": "Weight of volatility", "d": 0.15, "min": 0, "max": 1},
+    {"k": "signal_weight_regime", "label": "Weight of market regime", "d": 0.1, "min": 0, "max": 1},
+    {"k": "levels_entry_mult_short", "label": "Entry range, short term", "d": 0.25, "min": 0},
+    {"k": "levels_entry_mult_mid", "label": "Entry range, mid term", "d": 0.5, "min": 0},
+    {"k": "levels_entry_mult_long", "label": "Entry range, long term", "d": 1.0, "min": 0},
+    {"k": "levels_target_mult_short", "label": "Target distance, short term", "d": 3.0, "min": 0},
+    {"k": "levels_target_mult_mid", "label": "Target distance, mid term", "d": 8.0, "min": 0},
+    {"k": "levels_target_mult_long", "label": "Target distance, long term", "d": 20.0, "min": 0},
+    {"k": "levels_stop_mult_short", "label": "Stop distance, short term", "d": 1.5, "min": 0},
+    {"k": "levels_stop_mult_mid", "label": "Stop distance, mid term", "d": 4.0, "min": 0},
+    {"k": "levels_stop_mult_long", "label": "Stop distance, long term", "d": 10.0, "min": 0},
+    {"k": "levels_target_rr", "label": "Factor on targets", "d": 1.0, "help": "Above 1 moves targets further than stops.", "min": 0},
+    {"k": "levels_vol_floor", "label": "Lowest volatility used", "d": 0.005, "help": "0.005 is 0.5%.", "min": 0, "max": 1},
+    {"k": "levels_vol_ceiling", "label": "Highest volatility used", "d": 0.15, "help": "0.15 is 15%.", "min": 0, "max": 1},
+    {"k": "levels_conf_floor", "label": "Lowest confidence shown", "d": 0.05, "min": 0, "max": 1},
+    {"k": "levels_conf_ceiling", "label": "Highest confidence shown", "d": 0.95, "min": 0, "max": 1},
+    {"k": "levels_conf_disagree_penalty", "label": "Taken off when the models disagree", "d": 0.2, "min": 0, "max": 1}
+  ]},
+  {"title": "Learned models", "closed": true, "fields": [
+    {"k": "advisor_ml_enabled", "label": "Adjust confidence from closed simulations", "d": false, "help": "Needs the minimum number of closed simulations first."},
+    {"k": "advisor_ml_min_samples", "label": "Closed simulations needed", "d": 50, "int": true, "min": 1},
+    {"k": "advisor_ml_retrain_days", "label": "Train again after", "d": 7, "unit": "days", "int": true, "min": 1},
+    {"k": "advisor_ml_blend_weight", "label": "Weight of the learned value", "d": 0.6, "min": 0, "max": 1},
+    {"k": "advisor_kronos_enabled", "label": "Kronos price forecast", "d": false, "help": "Needs the weights at ADVISOR_KRONOS_WEIGHTS_PATH on the server."},
+    {"k": "advisor_kronos_variant", "label": "Kronos size", "d": "Kronos-mini", "opts": [["Kronos-mini", "Mini"], ["Kronos-small", "Small"], ["Kronos-base", "Base"]]},
+    {"k": "advisor_kronos_device", "label": "Kronos runs on", "d": "cpu", "opts": [["cpu", "CPU"], ["cuda", "GPU"]]}
+  ]}
+]}
 </script>
+<script src="/static/js/settings_form.js?v={{ asset_version or 'dev' }}"></script>
 {% endblock %}

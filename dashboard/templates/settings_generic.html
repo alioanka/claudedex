@@ -83,6 +83,7 @@
     const elDirty = document.getElementById('gs-dirty-count');
     const elFilter = document.getElementById('gs-filter');
 
+    const MASK = '********';  // a stored secret, never sent to the browser
     let rows = [];          // server rows for editor view
     let dirty = {};         // key -> new typed value
 
@@ -153,8 +154,10 @@
             return '<textarea class="form-control form-control-sm gs-json gs-input" id="' + id + '"'
                 + ' data-key="' + escHtml(row.key) + '" aria-label="' + escHtml(row.key) + '">' + escHtml(txt) + '</textarea>';
         }
+        const masked = v === MASK;
         return '<input type="text" class="form-control form-control-sm gs-input" id="' + id + '"'
-            + ' data-key="' + escHtml(row.key) + '" value="' + escHtml(v) + '" aria-label="' + escHtml(row.key) + '">';
+            + ' data-key="' + escHtml(row.key) + '" value="' + escHtml(masked ? '' : v) + '" aria-label="' + escHtml(row.key) + '"'
+            + (masked ? ' placeholder="Saved, not shown. Leave blank to keep it."' : '') + '>';
     }
 
     function renderEditor() {
@@ -214,6 +217,7 @@
             try { val = JSON.parse(input.value); } catch (e) { bad = 'Invalid JSON: ' + e.message; }
         } else {
             val = input.value;
+            if (row.value === MASK && !val.trim()) val = MASK;    // blank keeps the stored secret
         }
         const idx = rows.indexOf(row);
         const errEl = document.getElementById('gs-err-' + idx);

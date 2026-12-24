@@ -149,8 +149,7 @@
     <div>
       <h1><i class="fas fa-satellite-dish"></i> Control Center</h1>
       <div class="cc-sub">
-        Every module's honest runtime state, PnL and controls in one place.
-        PnL units differ per module (SOL / USDT / USD) and are never summed.
+        Runtime state, P&amp;L in USD and controls of every module. Each P&amp;L is either real or paper, as marked; the two are never added up.
       </div>
     </div>
   </div>
@@ -168,11 +167,8 @@
   <div class="cc-section">
     <h2><i class="fas fa-chart-line"></i> Cross-Module Performance</h2>
     <div class="hint">
-      Closed trades only. Win rate, expectancy (avg PnL/trade), profit factor,
-      max drawdown and per-trade Sharpe are computed per module in its own
-      PnL unit — compare shapes and ratios, not absolute magnitudes.
-      DRY vs LIVE column shows the module's <em>current</em> mode (historic
-      rows are not mode-tagged except Solana/Polymarket simulations).
+      Closed trades only, in USD. Each row uses one kind of result, real or paper, as marked:
+      real once the module has real trades, paper before that.
     </div>
     <div class="cc-range" id="cc-range" role="group" aria-label="Time range">
       <button data-days="1">Today</button>

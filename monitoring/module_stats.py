@@ -34,6 +34,11 @@ TRADE_SOURCES = {
 # Futures and Solana keep open positions in their own table.
 POSITION_TABLES = {'futures': 'futures_positions', 'solana': 'solana_positions'}
 
+# A live transaction that failed still burned its fee. That loss is part of the
+# P&L, but the row is not a trade. Paper rows never have one.
+_FEE_LOSS = "status = 'failed'"
+FEE_LOSS_MODULES = ('dex', 'sniper', 'arbitrage', 'copy')
+
 NOT_EXCLUDED = "COALESCE(metadata->>'excluded', 'false') <> 'true'"
 
 
@@ -42,25 +47,34 @@ def _finite(column: str) -> str:
     return f"(CASE WHEN {column}::float8 IN ('NaN', 'Infinity', '-Infinity') THEN 0 ELSE {column}::float8 END)"
 
 
+def _realised(module: str, closed: str) -> str:
+    return f"({closed} OR {_FEE_LOSS})" if module in FEE_LOSS_MODULES else f"({closed})"
+
+
+def usd(value) -> str:
+    """-7.5 -> '-$7.50'"""
+    return f"{'-' if value < 0 else ''}${abs(value):,.2f}"
+
+
 def _empty() -> Dict[str, Any]:
     return {'trades': 0, 'wins': 0, 'pnl': 0.0, 'pnl_24h': 0.0, 'pnl_today': 0.0, 'pnl_7d': 0.0, 'open': 0, 'win_rate': 0.0, 'last5': ''}
 
 
 async def _module(conn, module: str) -> Dict[str, Any]:
     table, pnl, closed_at, closed, is_open, paper = TRADE_SOURCES[module]
-    pnl = _finite(pnl)
+    pnl, realised = _finite(pnl), _realised(module, closed)
     result = {'paper': _empty(), 'live': _empty()}
     for row in await conn.fetch(f"""
             SELECT {paper} AS paper,
                    COUNT(*) FILTER (WHERE {closed}) AS trades,
                    COUNT(*) FILTER (WHERE {closed} AND {pnl} > 0) AS wins,
-                   COALESCE(SUM({pnl}) FILTER (WHERE {closed}), 0) AS pnl,
+                   COALESCE(SUM({pnl}) FILTER (WHERE {realised}), 0) AS pnl,
                    COALESCE(SUM({pnl}) FILTER (
-                       WHERE {closed} AND {closed_at} > NOW() - INTERVAL '24 hours'), 0) AS pnl_24h,
+                       WHERE {realised} AND {closed_at} > NOW() - INTERVAL '24 hours'), 0) AS pnl_24h,
                    COALESCE(SUM({pnl}) FILTER (
-                       WHERE {closed} AND {closed_at} >= date_trunc('day', NOW())), 0) AS pnl_today,
+                       WHERE {realised} AND {closed_at} >= date_trunc('day', NOW())), 0) AS pnl_today,
                    COALESCE(SUM({pnl}) FILTER (
-                       WHERE {closed} AND {closed_at} > NOW() - INTERVAL '7 days'), 0) AS pnl_7d,
+                       WHERE {realised} AND {closed_at} > NOW() - INTERVAL '7 days'), 0) AS pnl_7d,
                    COUNT(*) FILTER (WHERE {is_open or 'FALSE'}) AS open
             FROM {table} WHERE {NOT_EXCLUDED} GROUP BY 1"""):
         book = result['paper' if row['paper'] else 'live']
@@ -115,6 +129,9 @@ async def closed_trades(db_pool, module: str, book=None, hours=None, limit: int 
         'futures': ('id::text', 'symbol', 'size', 'entry_time'),
         'solana': ('trade_id', 'token_symbol', 'amount_sol', 'entry_time'),
     }.get(module, ('trade_id', 'token_address', 'amount', 'entry_timestamp'))
+    pct = {'dex': 'profit_loss_percentage', 'futures': 'pnl_pct', 'solana': 'pnl_pct'}.get(module, 'profit_loss_pct')
+    reason = ('exit_reason' if module in ('futures', 'solana', 'sniper', 'ai')
+              else "COALESCE(metadata->>'exit_reason', metadata->>'close_reason')")
     async with db_pool.acquire() as conn:
         if book not in ('paper', 'live'):
             live = await conn.fetchval(f"SELECT EXISTS (SELECT 1 FROM {table} WHERE {where} AND NOT ({paper}))")
@@ -124,6 +141,7 @@ async def closed_trades(db_pool, module: str, book=None, hours=None, limit: int 
                    COALESCE({_finite('entry_price')}, 0) AS entry_price,
                    COALESCE({_finite('exit_price')}, 0) AS exit_price,
                    COALESCE({_finite(size)}, 0) AS size, COALESCE({_finite(pnl)}, 0) AS pnl,
+                   COALESCE({_finite(pct)}, 0) AS pnl_pct, {reason} AS exit_reason,
                    {opened_at} AS opened_at, {closed_at} AS closed_at
             FROM {table}
             WHERE {where} AND ({paper}) = $1
@@ -143,9 +161,10 @@ async def fetch_pnl_buckets(db_pool, book=None):
             async with db_pool.acquire() as conn:
                 rows = await conn.fetch(f"""
                     SELECT date_trunc('hour', {closed_at}) AS ts, {paper} AS paper,
-                           SUM({pnl}) AS pnl, COUNT(*) AS trades, COUNT(*) FILTER (WHERE {pnl} > 0) AS wins
+                           SUM({pnl}) AS pnl, COUNT(*) FILTER (WHERE {closed}) AS trades,
+                           COUNT(*) FILTER (WHERE {closed} AND {pnl} > 0) AS wins
                     FROM {table}
-                    WHERE {NOT_EXCLUDED} AND {closed} AND {closed_at} IS NOT NULL
+                    WHERE {NOT_EXCLUDED} AND {_realised(module, closed)} AND {closed_at} IS NOT NULL
                     GROUP BY 1, 2""")
         except Exception as e:
             logger.warning(f"PnL history of {module} unavailable: {e}")

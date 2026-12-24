@@ -128,6 +128,11 @@
 <script>
 let allTrades = [];
 
+function tradeMeta(trade) {
+    if (typeof trade.metadata !== 'string') return trade.metadata || {};
+    try { return JSON.parse(trade.metadata) || {}; } catch (e) { return {}; }
+}
+
 async function loadTrades() {
     try {
         // ✅ Try recent trades first, then history
@@ -139,7 +144,8 @@ async function loadTrades() {
         }
         
         if (response.success && response.data) {
-            allTrades = response.data;
+            // Only the engine's own marker proves a real fill.
+            allTrades = oneBook(response.data.map(t => ({ ...t, is_simulated: String(tradeMeta(t).is_dry_run) !== 'false' })), loadTrades);
             updateTradeSummary(allTrades);
             displayTrades(allTrades);
         } else {

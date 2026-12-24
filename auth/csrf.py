@@ -19,9 +19,6 @@ CSRF_MAX_AGE = 7 * 24 * 3600
 
 _PROTECTED_METHODS = frozenset(('POST', 'PUT', 'DELETE', 'PATCH'))
 _EXEMPT_PATHS = frozenset(('/api/auth/login', '/api/auth/logout'))
-# Socket.IO long-polling POSTs cannot carry the header; it checks Origin and
-# the session cookie itself.
-_EXEMPT_PREFIXES = ('/socket.io/',)
 
 
 def csrf_token_for(request: web.Request) -> str:
@@ -34,9 +31,12 @@ def csrf_token_for(request: web.Request) -> str:
 async def csrf_middleware_factory(app: web.Application, handler: Callable) -> Callable:
     async def middleware(request: web.Request):
         path = request.path
+        if request.method.upper() == 'POST' and path in _EXEMPT_PATHS and request.content_type != 'application/json':
+            # Without a token to check: another site's form cannot send JSON,
+            # so it can neither sign a browser in nor out.
+            return web.json_response({'error': 'Send application/json'}, status=415)
         if (request.method.upper() in _PROTECTED_METHODS
-                and path not in _EXEMPT_PATHS
-                and not path.startswith(_EXEMPT_PREFIXES)):
+                and path not in _EXEMPT_PATHS):
             cookie = request.cookies.get(CSRF_COOKIE, '').encode('utf-8', 'surrogateescape')
             header = request.headers.get(CSRF_HEADER, '').encode('utf-8', 'surrogateescape')
             if not cookie or not secrets.compare_digest(cookie, header):

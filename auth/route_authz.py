@@ -39,7 +39,7 @@ def audit_mutating_routes(app) -> List[Tuple[str, str]]:
             continue
         resource = route.resource
         path = getattr(resource, 'canonical', None) or str(resource)
-        if path in _EXPECTED_UNGATED or path.startswith('/socket.io'):
+        if path in _EXPECTED_UNGATED:
             continue
         if getattr(route.handler, '__rbac_gate__', None) is None:
             ungated.append((method, path))

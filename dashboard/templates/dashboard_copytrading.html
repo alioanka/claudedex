@@ -273,7 +273,7 @@
         </div>
         <div class="hero-stat cyan">
             <div class="hero-stat-icon"><i class="fas fa-dollar-sign"></i></div>
-            <div class="hero-stat-label">Total P&L</div>
+            <div class="hero-stat-label">Total P&L<span id="stat-pnl-basis"></span></div>
             <div class="hero-stat-value" id="stat-pnl">$0.00</div>
             <div class="hero-stat-sub" id="stat-pnl-sub" style="font-size:0.72em;opacity:0.75;display:none;margin-top:4px"></div>
         </div>
@@ -432,6 +432,7 @@ function updateStats(stats) {
     document.getElementById('stat-winrate').textContent = winRate.toFixed(1) + '%';
 
     const pnl = stats.total_pnl || 0;
+    document.getElementById('stat-pnl-basis').innerHTML = bookBadge(stats.basis);
     const pnlEl = document.getElementById('stat-pnl');
     // Operator complaint: previous template wrote 60+ chars into the
     // hero card and broke the layout. Keep the headline number short,

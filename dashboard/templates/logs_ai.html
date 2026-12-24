@@ -190,8 +190,8 @@
             <div class="stat-value" id="stat-avg-sentiment">0.00</div>
         </div>
         <div class="stat-card">
-            <div class="stat-label">Est. API Cost (24h)</div>
-            <div class="stat-value" id="stat-est-cost">$0.00</div>
+            <div class="stat-label">API cost of these calls</div>
+            <div class="stat-value" id="stat-est-cost">-</div>
         </div>
     </div>
 
@@ -240,32 +240,10 @@ function updateStats(logs) {
     const avgSentiment = logs.reduce((sum, log) => sum + (log.sentiment_score || 0), 0) / logs.length;
     document.getElementById('stat-avg-sentiment').textContent = avgSentiment.toFixed(2);
 
-    // Cost estimate uses a per-model rate table because GPT-3.5's
-    // $0.002/1K is no longer representative (gpt-4o-mini is ~$0.15/1M
-    // in + $0.60/1M out, Claude Haiku ~$0.25/1M in + $1.25/1M out).
-    // Hardcoded blended rate gave wildly wrong dollar figures for any
-    // model other than gpt-3.5-turbo. The blended rate per row is the
-    // average of input + output costs; we don't have token split per
-    // log, so the estimate is necessarily approximate — better than
-    // assuming gpt-3.5 across the board.
-    const COST_PER_1K = {
-        'gpt-3.5-turbo': 0.002,
-        'gpt-4o-mini':   0.000375,   // (0.15 + 0.60) / 2 per 1M -> /1000
-        'gpt-4o':        0.0125,     // (2.50 + 10.00) / 2 per 1M -> /1000
-        'gpt-4-turbo':   0.020,
-        'gpt-4':         0.045,
-        'claude-3-haiku': 0.000750,
-        'claude-3.5-haiku': 0.0020,
-        'claude-3-sonnet': 0.0090,
-        'claude-3.5-sonnet': 0.009,
-        'claude-3-opus':   0.0450,
-    };
-    const estCost = logs.reduce((sum, log) => {
-        const model = (log.model || 'gpt-3.5-turbo').toLowerCase();
-        const rate = COST_PER_1K[model] || 0.002;  // fallback to gpt-3.5
-        return sum + ((log.tokens_used || 0) / 1000) * rate;
-    }, 0);
-    document.getElementById('stat-est-cost').textContent = formatCurrency(estCost, 4);
+    // Rows written before the cost was recorded have none.
+    const priced = logs.filter(log => log.cost_usd !== null && log.cost_usd !== undefined);
+    const cost = priced.reduce((sum, log) => sum + Number(log.cost_usd), 0);
+    document.getElementById('stat-est-cost').textContent = priced.length ? formatCurrency(cost, 4) : '-';
 }
 
 function renderLogs(logs) {
@@ -357,7 +335,7 @@ function showEmptyState() {
     document.getElementById('stat-total-tokens').textContent = '0';
     document.getElementById('stat-avg-response').textContent = '0.0s';
     document.getElementById('stat-avg-sentiment').textContent = '0.00';
-    document.getElementById('stat-est-cost').textContent = '$0.00';
+    document.getElementById('stat-est-cost').textContent = '-';
 }
 
 

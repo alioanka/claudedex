@@ -91,7 +91,7 @@ def performance(trades: List[Dict], starting_balance: float) -> Dict:
 
 
 class AnalyticsRoutes:
-    def __init__(self, analytics_engine=None, jinja_env=None, db_manager=None):
+    def __init__(self, jinja_env=None, db_manager=None):
         self.jinja_env = jinja_env
         self.db = db_manager
 

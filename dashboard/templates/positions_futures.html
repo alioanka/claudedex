@@ -130,16 +130,8 @@ async function loadPositions() {
         if (!response.ok) throw new Error('Failed to fetch positions');
         const data = await response.json();
 
-        if (data.success && data.positions) {
-            updatePositions(data.positions);
-        } else {
-            // Fallback to simulator data
-            const simResponse = await fetch('/api/simulator/data');
-            const simData = await simResponse.json();
-            if (simData.futures && simData.futures.positions) {
-                updatePositions(simData.futures.positions);
-            }
-        }
+        if (!data.success || !data.positions) throw new Error(data.error || 'no answer from the module');
+        updatePositions(data.positions);
     } catch (error) {
         console.error('Error loading positions:', error);
     }
@@ -223,7 +215,7 @@ function updatePositions(positions) {
 
         return `
             <tr data-symbol="${escHtml(symbol)}">
-                <td><strong>${escHtml(symbol)}</strong></td>
+                <td><strong>${escHtml(symbol)}</strong>${positionBadge(pos)}</td>
                 <td><span class="badge badge-${escHtml(side)}">${escHtml(side.toUpperCase())}</span></td>
                 <td>${parseFloat(size).toFixed(6)}</td>
                 <td>${formatCurrency(parseFloat(notionalValue), 2)}</td>

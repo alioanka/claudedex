@@ -277,7 +277,7 @@ function updatePositions(positions) {
                 <td>
                     <div class="token-info">
                         <span class="token-address">${escHtml(shortenAddress(tokenAddress))}</span>
-                        ${symbol ? `<span class="token-symbol">${escHtml(symbol)}</span>` : ''}
+                        ${symbol ? `<span class="token-symbol">${escHtml(symbol)}</span>` : ''}${positionBadge(pos)}
                     </div>
                 </td>
                 <td><span class="chain-badge ${escHtml(chain)}">${escHtml(chain.toUpperCase())}</span></td>

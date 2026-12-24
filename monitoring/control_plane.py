@@ -10,6 +10,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -49,9 +50,17 @@ LIVE_POSITION_TABLES = {
     'ai': ('ai_trades', f"status = 'open' AND {_NOT_SIMULATED}"),
     'stat_arb': ('stat_arb_trades', f"status = 'open' AND {_NOT_SIMULATED}"),
     'polymarket': ('polymarket_trades', "settled_at IS NULL AND is_simulated IS FALSE "
-                                        "AND status IN ('live_filled', 'live_leg2_failed')"),
+                                        "AND status IN ('live_pending', 'live_filled', 'live_leg2_failed')"),
     'options_vol': ('options_vol_suggestions', "is_simulated IS FALSE "
                                                "AND status = 'live_submitted' AND expiry > NOW()"),
+}
+
+# module -> (table, id column of its rows, close-request flag prefix). The
+# modules poll these files every few seconds and sell even while paused.
+FLAG_CLOSES = {
+    'dex': ('trades', 'id::text', '.close_dex_'),
+    'sniper': ('sniper_trades', 'trade_id', '.close_sniper_'),
+    'copy_trading': ('copytrading_trades', 'trade_id', '.close_copy_'),
 }
 
 
@@ -126,6 +135,35 @@ async def _close_all(session: aiohttp.ClientSession, module: str, port_env: str,
         return {'module': module, 'success': False, 'message': f'not reachable ({type(e).__name__})'}
 
 
+async def _close_by_flag(db_pool, module: str, timeout: float) -> Dict[str, Any]:
+    """Ask a module to sell its real positions and wait until it has."""
+    table, id_column, prefix = FLAG_CLOSES[module]
+    flags: Dict[str, Path] = {}
+    try:
+        async with db_pool.acquire() as conn:
+            rows = await conn.fetch(f"SELECT {id_column} AS id FROM {table} WHERE {LIVE_POSITION_TABLES[module][1]}")
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        flags = {r['id']: LOG_DIR / f"{prefix}{r['id']}" for r in rows if re.fullmatch(r'[\w-]+', r['id'])}
+        for flag in flags.values():
+            flag.write_text('1')
+        left, deadline = len(flags), asyncio.get_running_loop().time() + timeout
+        while left and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(1)
+            async with db_pool.acquire() as conn:
+                left = await conn.fetchval(
+                    f"SELECT COUNT(*) FROM {table} WHERE {id_column} = ANY($1::text[]) "
+                    f"AND {LIVE_POSITION_TABLES[module][1]}", list(flags))
+        return {'module': module, 'success': not left,
+                'message': f'{len(flags) - left} of {len(flags)} real positions closed'}
+    except Exception as e:
+        logger.error(f"Closing {module} positions failed: {e}")
+        return {'module': module, 'success': False, 'message': f'close request failed ({type(e).__name__})'}
+    finally:
+        # An unanswered request must not sell later, after the kill switch is reset.
+        for flag in flags.values():
+            flag.unlink(missing_ok=True)
+
+
 async def emergency_exit(db_pool, reason: str, close_timeout: float = 20.0) -> Dict[str, Any]:
     """Close what can be closed, then block all live orders.
 
@@ -134,8 +172,8 @@ async def emergency_exit(db_pool, reason: str, close_timeout: float = 20.0) -> D
     set no matter how it ends. Whatever is still open afterwards is reported.
     """
     closes: List[Dict[str, Any]] = []
-    # A pause blocks closing orders too, so the two modules asked to close are
-    # paused after it. The others must not open anything in the meantime.
+    # Futures and solana are paused after their close request. The others must
+    # not open anything in the meantime; a pause does not stop their sells.
     set_paused(True, [m for m in TRADING_MODULES if m not in ('futures', 'solana')])
     try:
         timeout = aiohttp.ClientTimeout(total=close_timeout)
@@ -143,6 +181,7 @@ async def emergency_exit(db_pool, reason: str, close_timeout: float = 20.0) -> D
             closes = await asyncio.gather(
                 _close_all(session, 'futures', 'FUTURES_HEALTH_PORT', 8081, '/positions/close-all'),
                 _close_all(session, 'solana', 'SOLANA_HEALTH_PORT', 8082, '/close-all-positions'),
+                *(_close_by_flag(db_pool, m, close_timeout) for m in FLAG_CLOSES if db_pool),
             )
     except Exception as e:
         logger.error(f"Emergency close failed: {e}")

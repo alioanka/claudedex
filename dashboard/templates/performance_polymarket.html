@@ -31,9 +31,19 @@
     <div class="honesty-banner">
         <i class="fas fa-exclamation-triangle"></i>
         <strong>Honesty note:</strong> the PnL curve is <em>expected edge on simulated arb pairs</em>
-        (size &times; expected_edge_bps), not realized money — no settlement/redemption accounting exists yet.
-        The forward-return table below is the real evidence: it measures whether signals pointed the right way,
-        LATE-marked at 1h/6h/24h in probability points signed by direction.
+        (size &times; expected_edge_bps), not realized money. Results of settled markets are listed separately below.
+        The forward-return table measures whether signals pointed the right way: marked at 1h/6h/24h in probability
+        points signed by direction, mid to mid and after spread and fees (net).
+    </div>
+
+    <div class="section-card">
+        <div class="section-title"><i class="fas fa-flag-checkered"></i> Settled Results</div>
+        <div style="overflow-x:auto;">
+            <table class="data-table">
+                <thead><tr><th>Book</th><th>Settled</th><th>Won</th><th>Realized PnL</th><th>Still open</th></tr></thead>
+                <tbody id="settlementBody"><tr><td colspan="5" style="text-align:center;">Loading…</td></tr></tbody>
+            </table>
+        </div>
     </div>
 
     <div class="chart-row">
@@ -61,12 +71,12 @@
         <div style="overflow-x:auto;">
             <table class="data-table">
                 <thead><tr>
-                    <th>Signal Type</th>
+                    <th>Signal Type</th><th>Basis</th>
                     <th>n 1h</th><th>avg 1h</th><th>hit 1h</th>
                     <th>n 6h</th><th>avg 6h</th><th>hit 6h</th>
                     <th>n 24h</th><th>avg 24h</th><th>hit 24h</th>
                 </tr></thead>
-                <tbody id="horizonBody"><tr><td colspan="10" style="text-align:center;">Loading…</td></tr></tbody>
+                <tbody id="horizonBody"><tr><td colspan="11" style="text-align:center;">Loading…</td></tr></tbody>
             </table>
         </div>
     </div>
@@ -140,18 +150,21 @@ async function refreshAll() {
             });
         }
 
+        document.getElementById('settlementBody').innerHTML = ['live', 'paper'].map(book => {
+            const s = body.settlement[book];
+            return `<tr><td>${bookBadge(book)}</td><td>${escHtml(s.settled)}</td><td>${escHtml(s.wins)}</td>
+                <td>${s.settled ? formatCurrency(s.realized_pnl) : '—'}</td><td>${escHtml(s.open)}</td></tr>`;
+        }).join('');
+
         // Horizon scorecard table
         const tb = document.getElementById('horizonBody');
         if (!ht.length) {
-            tb.innerHTML = '<tr><td colspan="10" style="text-align:center;">No outcomes marked yet — requires mig 137 + 24h of engine runtime.</td></tr>';
+            tb.innerHTML = '<tr><td colspan="11" style="text-align:center;">No outcomes marked yet. The first appear after 24 h of running.</td></tr>';
         } else {
-            tb.innerHTML = ht.map(r => `
-                <tr>
-                    <td>${escHtml(r.signal_type)}</td>
-                    <td>${escHtml(r.n_1h)}</td><td>${fmtAvg(r.avg_1h)}</td><td>${fmtHit(r.hit_1h)}</td>
-                    <td>${escHtml(r.n_6h)}</td><td>${fmtAvg(r.avg_6h)}</td><td>${fmtHit(r.hit_6h)}</td>
-                    <td>${escHtml(r.n_24h)}</td><td>${fmtAvg(r.avg_24h)}</td><td>${fmtHit(r.hit_24h)}</td>
-                </tr>`).join('');
+            const row = (r, basis, p) => `<tr><td>${escHtml(r.signal_type)}</td><td>${basis}</td>`
+                + ['1h', '6h', '24h'].map(h => `<td>${escHtml(r[`n_${p}${h}`])}</td><td>${fmtAvg(r[`avg_${p}${h}`])}</td>`
+                    + `<td>${fmtHit(r[`hit_${p}${h}`])}</td>`).join('') + '</tr>';
+            tb.innerHTML = ht.map(r => row(r, 'mid', '') + row(r, 'net', 'net_')).join('');
         }
     } catch (e) { /* fail-soft */ }
 }

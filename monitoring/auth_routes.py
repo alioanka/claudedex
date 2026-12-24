@@ -108,7 +108,9 @@ class AuthRoutes:
         return web.FileResponse(_TEMPLATES / 'login.html')
 
     async def users_page(self, request):
-        return web.FileResponse(_TEMPLATES / 'users.html')
+        # The dashboard sets its template environment after these routes exist.
+        template = request.app['jinja_env'].get_template('users.html')
+        return web.Response(text=template.render(page='users'), content_type='text/html')
 
     # ==================== Session ====================
 

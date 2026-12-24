@@ -97,7 +97,7 @@ class EncryptionManager:
         except Exception as e:
             logger.error(f"Decryption failed: {type(e).__name__}: {e}")
             logger.error("This usually means the ENCRYPTION_KEY has changed since the data was encrypted.")
-            logger.error("Solution: Re-run 'python scripts/import_env_secrets.py' to re-encrypt with current key")
+            logger.error("Solution: run 'python scripts/force_reimport_credentials.py' to re-encrypt with the current key")
             raise
             
     def encrypt_api_key(self, api_key: str) -> Dict[str, str]:

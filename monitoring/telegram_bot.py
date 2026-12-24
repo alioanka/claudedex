@@ -20,6 +20,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Set
 import aiohttp
 
 from monitoring import control_plane
+from security.redaction import redact_secrets
 from security.secrets_manager import secrets
 
 logger = logging.getLogger("TelegramBot")
@@ -347,6 +348,7 @@ class TelegramBotController:
     async def notify_error(self, error: str, module: str = None):
         """Send error notification — de-duped via NotificationEngine error topic."""
         mod = module or self.module_name or 'system'
+        error = redact_secrets(str(error))
         # Wave-19: route through notification engine with error de-dup
         try:
             from monitoring.notification_engine import get_engine, format_header, escape_mdv2

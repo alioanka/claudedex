@@ -267,7 +267,7 @@
         <td class="num">${fmtUsd(m.actual_pnl_usd)}</td>
         <td class="num">${fmtUsd(m.counterfactual_pnl_usd)}</td>
         <td class="num" style="color:${d>=0?'#10b981':'#ef4444'};">${fmtUsd(d)}</td>
-        <td class="num">${fmt(m.max_drawdown_pct)}%</td>
+        <td class="num">${fmtUsd(m.max_drawdown_usd)}${m.max_drawdown_pct != null ? ` (${fmt(m.max_drawdown_pct)}%)` : ''}</td>
         <td class="num">${m.sharpe != null ? m.sharpe.toFixed(3) : '—'}</td>
         <td class="num">${escHtml(m.n_trades)}</td>
         <td class="num">${escHtml(m.n_recs_approved)}/${escHtml(m.n_recs_seen)}</td>

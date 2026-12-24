@@ -15,6 +15,8 @@ import aiohttp
 from collections import deque, defaultdict
 import hashlib
 import hmac
+from monitoring.module_stats import usd
+from security.redaction import redact_secrets
 from utils.helpers import retry_async
 
 logger = logging.getLogger(__name__)
@@ -1147,7 +1149,7 @@ class AlertsSystem:
     
     def _format_position_closed(self, position: Dict, pnl: Optional[Decimal]) -> str:
         """Format position closed message"""
-        pnl_str = f"${pnl:.2f}" if pnl else "Unknown"
+        pnl_str = usd(pnl) if pnl is not None else "Unknown"
         pnl_emoji = "🟢" if pnl and pnl > 0 else "🔴"
         
         return (
@@ -1191,7 +1193,7 @@ class AlertsSystem:
             f"**Spread:** {data.get('spread', 0):.2%}\n"
             f"**Est. Profit:** ${data.get('estimated_profit', 0):.2f}\n"
             f"**Gas Cost:** ${data.get('gas_cost', 0):.2f}\n"
-            f"**Net Profit:** ${data.get('net_profit', 0):.2f}"
+            f"**Net Profit:** {usd(data.get('net_profit', 0))}"
         )
     
     def _format_whale_movement(self, data: Dict) -> str:
@@ -1290,11 +1292,11 @@ class AlertsSystem:
         return (
             f"📊 **DAILY SUMMARY** 📊\n"
             f"_{datetime.utcnow().strftime('%Y-%m-%d')}_\n\n"
-            f"**P&L:** {pnl_emoji} ${pnl:+,.2f} ({metrics.get('roi', 0):+.2%})\n"
+            f"**P&L:** {pnl_emoji} {usd(pnl)} ({metrics.get('roi', 0):+.2%})\n"
             f"**Trades:** {metrics.get('total_trades', 0)}\n"
             f"**Win Rate:** {metrics.get('win_rate', 0):.1%}\n"
-            f"**Best Trade:** ${metrics.get('best_trade', 0):+,.2f}\n"
-            f"**Worst Trade:** ${metrics.get('worst_trade', 0):+,.2f}\n"
+            f"**Best Trade:** {usd(metrics.get('best_trade', 0))}\n"
+            f"**Worst Trade:** {usd(metrics.get('worst_trade', 0))}\n"
             f"**Open Positions:** {metrics.get('open_positions', 0)}\n"
             f"**Portfolio Value:** ${metrics.get('portfolio_value', 0):,.2f}\n"
             f"**Daily Volume:** ${metrics.get('volume', 0):,.2f}\n"
@@ -1307,14 +1309,14 @@ class AlertsSystem:
             f"📈 **WEEKLY REPORT** 📈\n"
             f"_Week of {(datetime.utcnow() - timedelta(days=7)).strftime('%Y-%m-%d')}_\n\n"
             f"**Performance**\n"
-            f"• Total P&L: ${metrics.get('weekly_pnl', 0):+,.2f}\n"
+            f"• Total P&L: {usd(metrics.get('weekly_pnl', 0))}\n"
             f"• ROI: {metrics.get('weekly_roi', 0):+.2%}\n"
             f"• Sharpe: {metrics.get('sharpe', 0):.2f}\n\n"
             f"**Trading Stats**\n"
             f"• Total Trades: {metrics.get('total_trades', 0)}\n"
             f"• Win Rate: {metrics.get('win_rate', 0):.1%}\n"
             f"• Avg Win: ${metrics.get('avg_win', 0):.2f}\n"
-            f"• Avg Loss: ${metrics.get('avg_loss', 0):.2f}\n"
+            f"• Avg Loss: {usd(metrics.get('avg_loss', 0))}\n"
             f"• Profit Factor: {metrics.get('profit_factor', 0):.2f}\n\n"
             f"**Risk Metrics**\n"
             f"• Max Drawdown: {metrics.get('max_drawdown', 0):.2%}\n"
@@ -1547,6 +1549,7 @@ class AlertManager:
 
     async def send_error(self, message: str):
         """Send error alert — also routed to NotificationEngine error topic."""
+        message = redact_secrets(str(message))
         await self.send_alert('error', message, 'high')
         # Route to notification engine (error topic with de-dup)
         try:

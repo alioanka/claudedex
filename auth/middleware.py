@@ -155,10 +155,9 @@ MUTATION_ALLOWED_ANY_ROLE = frozenset((
 _MUTATING_METHODS = frozenset(('POST', 'PUT', 'DELETE', 'PATCH'))
 
 
-# Reachable without a session. /health is probed by Docker; Socket.IO checks
-# the session cookie itself in its connect handler.
+# Reachable without a session. /health is probed by Docker.
 PUBLIC_PATHS = frozenset(('/login', '/api/auth/login', '/api/auth/logout', '/health'))
-PUBLIC_PREFIXES = ('/static/', '/socket.io/')
+PUBLIC_PREFIXES = ('/static/',)
 
 
 async def auth_middleware_factory(app: web.Application, handler: Callable) -> Callable:

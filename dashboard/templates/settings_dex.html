@@ -82,8 +82,7 @@
             <p>
                 The DEX module scans DexScreener pairs across EVM chains, scores candidates
                 (volume/liquidity, safety filters, optional ML ensemble), opens spot positions
-                through on-chain swaps, and manages exits via stop-loss / take-profit and a
-                DB-first exit watchdog. It runs as its own subprocess
+                through on-chain swaps, and manages exits via stop-loss and take-profit. It runs as its own subprocess
                 (<code>DEX_MODULE_ENABLED=true</code> in <code>.env</code>) and logs to
                 <code>logs/dex_trading/</code>.
             </p>
@@ -97,25 +96,22 @@
                     <td>Minimum 24h-volume/liquidity ratio to allow a pair into scoring.
                         Blocks ghost pools; active pairs typically run 0.1–1.0. Raising it
                         trades fewer, higher-conviction entries.</td></tr>
-                <tr><td><code>trading.max_trades_per_day</code> (Trading)</td><td>seeded per mig 095</td>
+                <tr><td><code>trading.max_trades_per_day</code> (Trading)</td><td>100</td>
                     <td>Hard daily entry cap; the engine stops opening once hit.</td></tr>
-                <tr><td><code>trading.chain_weights</code> (Trading)</td><td>seeded JSON</td>
+                <tr><td><code>trading.chain_weights</code> (Trading)</td><td>1.0 per EVM chain, 0 for Solana and Monad</td>
                     <td>Relative scan/entry weighting per chain. Zero a chain to skip it
                         without disabling its RPC pool.</td></tr>
-                <tr><td><code>risk_management.stop_loss_pct</code> (Risk)</td><td>seeded</td>
+                <tr><td><code>risk_management.stop_loss_pct</code> (Risk)</td><td>0.12</td>
                     <td>Position SL, read at position-manage time — changes apply to new
                         evaluations without a restart.</td></tr>
-                <tr><td><code>risk_management.take_profit_pct</code> (Risk)</td><td>seeded</td>
+                <tr><td><code>risk_management.take_profit_pct</code> (Risk)</td><td>0.24</td>
                     <td>Position TP, same read path as SL.</td></tr>
-                <tr><td><code>ml_models.ml_retrain_enabled</code> (ML)</td><td>true</td>
-                    <td>Auto-retrain loop. Needs 50+ closed trades
-                        (<code>ml_retrain_min_trades</code>); interval
-                        <code>ml_retrain_interval_hours</code> (24), window
-                        <code>ml_retrain_days</code> (90). Until an ensemble exists the
-                        engine scores with <em>heuristic_fallback</em>.</td></tr>
-                <tr><td><code>ml_models.ensemble_version</code> (ML)</td><td>—</td>
-                    <td>Written by <code>scripts/train_ensemble.py</code>; shown in the
-                        banner on the ML tab.</td></tr>
+                <tr><td><code>ml_models.ml_retrain_enabled</code> (ML)</td><td>false</td>
+                    <td>Trains again on closed trades every
+                        <code>ml_retrain_interval_hours</code> (24) once there are
+                        <code>ml_retrain_min_trades</code> (50). A model is used only when its
+                        test score reaches <code>ml_quality_auc_floor</code> (0.6); without one
+                        the entry score uses no model.</td></tr>
                 </tbody>
             </table>
             </div>
@@ -129,8 +125,9 @@
                 <li>LIVE broadcasts are gated fail-closed: <code>RiskManager.validate_trade</code>,
                     the global kill-switch (<code>logs/.killswitch</code>) and the module pause
                     flag (<code>logs/.pause_dex</code>) are all checked at the broadcast
-                    boundary. The exit watchdog auto-closes only in DRY_RUN; LIVE closes go
-                    through the on-chain sell path.</li>
+                    boundary. Real entries also need a limit approved in
+                    <a href="/module/capital_guard">Capital Guard</a>. Stops of real positions are
+                    never blocked by these gates.</li>
                 <li>Kill switch: the red button in the top bar writes the kill-switch that every
                     module polls.</li>
             </ol>
@@ -172,7 +169,7 @@
                 banner.innerHTML = '<i class="fas fa-check-circle me-1"></i> Ensemble trained — version: <strong>' + escHtml(ver) + '</strong>';
             } else {
                 banner.className = 'alert alert-warning mb-3';
-                banner.innerHTML = '<i class="fas fa-exclamation-triangle me-1"></i> Ensemble not yet trained. Run <code>python scripts/train_ensemble.py --days 90</code> after 50+ closed trades. Until then, the engine uses <em>heuristic_fallback</em>.';
+                banner.innerHTML = '<i class="fas fa-exclamation-triangle me-1"></i> Ensemble not yet trained. Run <code>python scripts/train_ensemble.py --days 90</code> after 50+ closed trades. Until then the entry score uses no model.';
             }
         } catch(e) {
             banner.className = 'alert alert-secondary mb-3';

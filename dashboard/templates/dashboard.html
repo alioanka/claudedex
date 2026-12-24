@@ -208,7 +208,7 @@
         <div class="card-header">
             <h3 class="card-title">
                 <i class="fas fa-chart-area"></i>
-                Portfolio Value
+                Portfolio Value <small class="all-modules"></small>
             </h3>
             <div class="card-actions">
                 <select id="portfolioTimeframe" class="form-control" style="width: auto;">
@@ -229,7 +229,7 @@
         <div class="card-header">
             <h3 class="card-title">
                 <i class="fas fa-chart-line"></i>
-                Profit & Loss
+                Profit & Loss <small class="all-modules"></small>
             </h3>
             <div class="card-actions">
                 <select id="pnlTimeframe" class="form-control" style="width: auto;">
@@ -1269,7 +1269,9 @@ async function loadPortfolioChart() {
     
     try {
         const response = await apiGet(`/api/performance/charts?timeframe=${timeframe}`);
-        
+        if (response.success) markAllModules(response.data.basis);
+        showModuleBook('dex');
+
         if (response.success && response.data.portfolio_history && response.data.portfolio_history.length > 0) {
             const data = response.data.portfolio_history;
             

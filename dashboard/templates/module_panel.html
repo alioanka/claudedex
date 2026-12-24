@@ -51,6 +51,12 @@
     </div>
 </div>
 
+{% if module_key == 'sentinel' %}
+<div class="card bg-dark text-white mb-3">
+    <div class="card-header"><h6 class="mb-0">Open anomalies</h6></div>
+    <div class="card-body p-0 mp-table-wrap" id="mp-anomalies"></div>
+</div>
+{% endif %}
 <div id="mp-tables"></div>
 
 
@@ -83,7 +89,36 @@
         elStatus.className = 'badge ms-2 ' + cls;
     }
 
+    async function loadAnomalies() {
+        const box = document.getElementById('mp-anomalies');
+        if (!box) return;
+        let d;
+        try { d = await (await fetch('/api/sentinel/anomalies')).json(); } catch (e) { d = {}; }
+        const rows = d.anomalies || [];
+        if (!d.success || !rows.length) {
+            box.innerHTML = '<div class="mp-empty">' + escHtml(d.success ? 'No open anomalies.' : d.error || 'Could not be read.') + '</div>';
+            return;
+        }
+        box.innerHTML = '<table class="mp-table"><thead><tr><th>Severity</th><th>Anomaly</th><th>Message</th><th>Last seen</th><th></th></tr></thead><tbody>'
+            + rows.map(a => '<tr><td>' + cell(a.severity) + '</td><td>' + cell(a.detector + ': ' + a.subject) + '</td><td>' + cell(a.message)
+                + '</td><td>' + escHtml(formatTimeAgo(a.last_seen_at)) + '</td><td><div class="row-actions">'
+                + (a.acknowledged_at ? 'seen by ' + escHtml(a.acknowledged_by || '')
+                    : '<button class="btn btn-sm btn-secondary" data-ack="' + escHtml(a.id) + '">Acknowledge</button>') + '</div></td></tr>').join('')
+            + '</tbody></table>';
+        box.querySelectorAll('[data-ack]').forEach(b => {
+            b.onclick = async () => {
+                b.disabled = true;
+                try {
+                    const r = await apiPost('/api/sentinel/anomalies/' + b.dataset.ack + '/ack', {});
+                    if (!r.success) showToast('error', r.error || 'Request failed');
+                } catch (e) { showToast('error', 'Request failed: ' + e.message); }
+                loadAnomalies();
+            };
+        });
+    }
+
     async function load() {
+        loadAnomalies();
         let data;
         try {
             const r = await fetch('/api/module-data/' + encodeURIComponent(KEY));

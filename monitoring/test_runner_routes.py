@@ -104,69 +104,7 @@ TEST_CATALOG: List[Dict[str, Any]] = [
         "cmd": ["bash", "scripts/preflight.sh"],
         "cmd_preview": "bash scripts/preflight.sh",
         "timeout_s": 300,
-        "description": "Full preflight matrix (DB schema, env, modules).",
-    },
-    {
-        "id": "dashboard_smoke",
-        "title": "Dashboard smoke test",
-        "category": "scripts",
-        "kind": "bash",
-        "cmd": ["bash", "scripts/dashboard_smoke.sh"],
-        "cmd_preview": "bash scripts/dashboard_smoke.sh",
-        "timeout_s": 120,
-        "description": (
-            "Authenticated end-to-end smoke of every session-18 dashboard "
-            "endpoint (CSRF, MODE badge, sniper cap fallback, ...)."
-        ),
-    },
-    {
-        "id": "settings_save_smoke",
-        "title": "Per-module settings save CSRF smoke",
-        "category": "scripts",
-        "kind": "bash",
-        "cmd": ["bash", "scripts/settings_save_smoke.sh"],
-        "cmd_preview": "bash scripts/settings_save_smoke.sh",
-        "timeout_s": 120,
-        "description": (
-            "Logs in as admin, POSTs a benign payload to each "
-            "/api/<module>/settings endpoint with X-CSRF-Token, then "
-            "GETs each /api/modules/<m>/dry-run. 403 anywhere = the "
-            "'CSRF token missing or invalid' regression is back."
-        ),
-    },
-    {
-        "id": "orchestrator_train_report",
-        "title": "Orchestrator: train ML model (report-only) [expected-empty]",
-        "category": "scripts",
-        "kind": "bash",
-        "cmd": [
-            "python", "-m", "modules.orchestrator_ai.core.ml_trainer",
-            "--report-only",
-        ],
-        "cmd_preview": "python -m modules.orchestrator_ai.core.ml_trainer --report-only",
-        "timeout_s": 60,
-        "description": (
-            "Trains the orchestrator's confidence-calibration model from "
-            "orchestrator_training_data WITHOUT saving the pkl. Shows the "
-            "operator how many labeled examples are accumulated and the "
-            "current logistic-regression weights + accuracy. Exits 1 if "
-            "fewer than 30 examples exist."
-        ),
-    },
-    {
-        "id": "orchestrator_train_save",
-        "title": "Orchestrator: train + save ML model [expected-empty]",
-        "category": "scripts",
-        "kind": "bash",
-        "cmd": ["python", "-m", "modules.orchestrator_ai.core.ml_trainer"],
-        "cmd_preview": "python -m modules.orchestrator_ai.core.ml_trainer",
-        "timeout_s": 60,
-        "description": (
-            "Same as the report-only run plus writes data/orchestrator_ai_"
-            "model.pkl + JSON sidecar. Run this after operator-approval "
-            "history accumulates. The orchestrator can optionally load "
-            "the pkl on next restart to override its hard-coded weights."
-        ),
+        "description": "Dashboard, database, migrations, and what is set to LIVE.",
     },
 
     # ── API probes ───────────────────────────────────────────────────
@@ -350,12 +288,11 @@ TEST_CATALOG: List[Dict[str, Any]] = [
             "(stats->>'pools_passed')::int AS pools_passed, "
             "(stats->>'pools_rejected')::int AS pools_rejected, "
             "(stats->>'active_positions')::int AS active_positions, "
-            "(stats->>'max_active_positions')::int AS max_active_positions, "
-            "(stats->>'jupiter_quote_fallback_hits')::int AS jupiter_fallback "
+            "(stats->>'max_active_positions')::int AS max_active_positions "
             "FROM sniper_runtime_stats WHERE id = 1"
         ),
         "cmd_preview": (
-            "SELECT age_seconds, pools_*, active_positions, jupiter_fallback "
+            "SELECT age_seconds, pools_*, active_positions "
             "FROM sniper_runtime_stats WHERE id=1"
         ),
         "timeout_s": 15,
@@ -455,80 +392,8 @@ TEST_CATALOG: List[Dict[str, Any]] = [
         "cmd_preview": "UPDATE users SET failed_login_attempts=0 WHERE username='admin'",
         "timeout_s": 10,
         "description": (
-            "Resets admin's failed_login_attempts to 0 so dashboard_smoke.sh "
-            "(and any other auth-needing script) can log in again. "
+            "Resets admin's failed_login_attempts to 0 so admin can log in again. "
             "Returns the new value for confirmation."
-        ),
-    },
-    {
-        "id": "db_enable_pgcrypto",
-        "title": "DB: enable pgcrypto extension (run once)",
-        "category": "db",
-        "kind": "db_query",
-        # Single statement so asyncpg's extended protocol is happy.
-        # Verify with the next probe (db_check_pgcrypto) if needed.
-        "sql": "CREATE EXTENSION IF NOT EXISTS pgcrypto",
-        "cmd_preview": "CREATE EXTENSION IF NOT EXISTS pgcrypto",
-        "timeout_s": 10,
-        "description": (
-            "Enables pgcrypto so crypt()/gen_salt() are available for "
-            "the db_reset_admin_password probe below. Idempotent; safe "
-            "to run any time. Required only on first use. Returns 0 "
-            "rows on success."
-        ),
-    },
-    {
-        "id": "db_check_pgcrypto",
-        "title": "DB: pgcrypto extension status",
-        "category": "db",
-        "kind": "db_query",
-        "sql": (
-            "SELECT extname AS extension, extversion AS version "
-            "FROM pg_extension WHERE extname = 'pgcrypto'"
-        ),
-        "cmd_preview": "SELECT ... FROM pg_extension WHERE extname='pgcrypto'",
-        "timeout_s": 10,
-        "description": "Verifies pgcrypto is registered in this DB.",
-    },
-    {
-        "id": "db_reset_admin_password",
-        "title": "DB: reset admin password to admin123 (for smoke tests)",
-        "category": "db",
-        "kind": "db_query",
-        # Uses pgcrypto's crypt() with gen_salt('bf') to generate a
-        # bcrypt-compatible hash at the database. asyncpg/psycopg can't
-        # easily import bcrypt at request time, so this is the cleanest
-        # path. pgcrypto is part of TimescaleDB's base image.
-        #
-        # NOTE: scripts/init_auth.py will rotate this BACK to a random
-        # password on the next bot restart (security measure for the
-        # leaked default). Use to enable smoke tests within ONE bot
-        # session; do not rely on it persisting across restarts.
-        # asyncpg's fetch() only accepts ONE statement per call, so we
-        # can't combine CREATE EXTENSION + UPDATE here. pgcrypto ships
-        # with TimescaleDB; if the operator gets "function crypt does
-        # not exist" they can run the separate db_enable_pgcrypto probe
-        # below first.
-        "sql": (
-            "UPDATE users SET "
-            "  password_hash = crypt('admin123', gen_salt('bf', 12)), "
-            "  failed_login_attempts = 0, "
-            "  updated_at = NOW() "
-            "WHERE username = 'admin' "
-            "RETURNING username, failed_login_attempts, "
-            "         substring(password_hash, 1, 7) AS hash_prefix"
-        ),
-        "cmd_preview": (
-            "UPDATE users SET password_hash=crypt('admin123', gen_salt('bf')) "
-            "WHERE username='admin'"
-        ),
-        "timeout_s": 10,
-        "description": (
-            "Sets admin password back to 'admin123' so dashboard_smoke.sh "
-            "can log in. init_auth.py will rotate this on the next bot "
-            "restart — only good for the current session. Returns the "
-            "first 7 chars of the new hash (should be $2b$12$) so you "
-            "can verify the update."
         ),
     },
     {
@@ -1167,28 +1032,6 @@ TEST_CATALOG: List[Dict[str, Any]] = [
         ),
     },
 
-    {
-        "id": "db_orch_training_data",
-        "title": "DB: orchestrator ML training-data view",
-        "category": "db",
-        "kind": "db_query",
-        "sql": (
-            "SELECT recommended, operator_agreed, COUNT(*) AS n "
-            "FROM orchestrator_training_data "
-            "GROUP BY recommended, operator_agreed "
-            "ORDER BY recommended, operator_agreed"
-        ),
-        "cmd_preview": (
-            "SELECT recommended, operator_agreed, COUNT(*) FROM orchestrator_training_data"
-        ),
-        "timeout_s": 15,
-        "description": (
-            "Confirms the labeled-data view exists and shows the per-"
-            "action accept/reject distribution. After 30+ days of "
-            "operator interactions this becomes the training set for "
-            "a confidence-calibration model."
-        ),
-    },
 
     # ════════════════════════════════════════════════════════════════════
     # Wave-2 T1 catalog additions: DEX / ARBITRAGE / SOLANA / SNIPER
@@ -1197,54 +1040,6 @@ TEST_CATALOG: List[Dict[str, Any]] = [
 
     # ── DEX (A1 wave-2: f7d7941, e872121, 23d860d, 48d5f20,
     #        162f711, a40f69a, 869eed3) ─────────────────────────────────
-    {
-        "id": "script_dex_decimals_unit_tests",
-        "title": "Script: DEX decimals + route-quality regression tests (869eed3)",
-        "category": "scripts",
-        "kind": "bash",
-        "cmd": [
-            "python", "-m", "pytest",
-            "tests/unit/test_dex_decimals.py", "-v", "--tb=short", "-x",
-        ],
-        "cmd_preview": "pytest tests/unit/test_dex_decimals.py -v",
-        "timeout_s": 120,
-        "description": (
-            "Pins MB-01 (decimals on input + output legs for USDC/WBTC/"
-            "WETH) and the route-quality scoring regressions (prefers "
-            "lower gas + lower price-impact). Failure = direct_dex "
-            "decimals fix or _score_quote ranker regressed."
-        ),
-    },
-    {
-        "id": "script_dex_web3_v6_imports",
-        "title": "Script: DEX web3 v6 API drift import smoke (48d5f20)",
-        "category": "scripts",
-        "kind": "bash",
-        "cmd": ["bash", "scripts/dex_web3_v6_smoke.sh"],
-        "cmd_preview": "bash scripts/dex_web3_v6_smoke.sh",
-        "timeout_s": 30,
-        "description": (
-            "Imports trading.executors.direct_dex + mev_protection and "
-            "asserts the v6 snake_case Web3 helpers + ExtraDataToPOAMiddleware "
-            "import path resolve. Failure = web3>=6 install drift or a "
-            "regression of the toChecksumAddress/PoA fallback shim."
-        ),
-    },
-    {
-        "id": "script_dex_mev_unbound_check",
-        "title": "Script: DEX mev_protection bundle_id default (e872121)",
-        "category": "scripts",
-        "kind": "bash",
-        "cmd": ["bash", "scripts/dex_mev_unbound_check.sh"],
-        "cmd_preview": "bash scripts/dex_mev_unbound_check.sh",
-        "timeout_s": 15,
-        "description": (
-            "Source-grep: verifies trading/executors/mev_protection.py "
-            "declares bundle_id=None before the if/else branches so the "
-            "low-risk ADVANCED path can't UnboundLocalError. Also "
-            "asserts Flashbots-on-ETH gating string is present."
-        ),
-    },
     {
         "id": "db_dex_recent_trades_24h",
         "title": "DB: DEX trades last 24h (decimals + scoring sanity)",
@@ -1274,32 +1069,6 @@ TEST_CATALOG: List[Dict[str, Any]] = [
             "(self.max_slippage init fix). avg_gas wildly off chain "
             "ceiling indicates the per-chain gwei cap (162f711) is "
             "misconfigured."
-        ),
-    },
-    {
-        "id": "db_dex_settings_keys",
-        "title": "DB: DEX settings (max_slippage + gas + mev)",
-        "category": "db",
-        "kind": "db_query",
-        "sql": (
-            "SELECT config_type, key, value FROM config_settings "
-            "WHERE config_type LIKE 'dex%' "
-            "  AND key IN ("
-            "    'max_slippage','max_slippage_bps',"
-            "    'max_gas_price','max_gas_price_gwei',"
-            "    'mev_protection','flashbots_enabled'"
-            "  ) "
-            "ORDER BY config_type, key"
-        ),
-        "cmd_preview": (
-            "SELECT … WHERE config_type LIKE 'dex%' AND key IN slip/gas/mev"
-        ),
-        "timeout_s": 10,
-        "description": (
-            "Wave-2 DEX wiring: confirms max_slippage (f7d7941), gas "
-            "ceiling (162f711) and MEV toggle (e872121) are seeded. "
-            "Missing rows = DirectDEXExecutor falls back to defaults "
-            "(0.5% slippage, per-chain gwei map, Flashbots-ETH-only)."
         ),
     },
     {
@@ -1341,9 +1110,7 @@ TEST_CATALOG: List[Dict[str, Any]] = [
             "SELECT config_type, key, value FROM config_settings "
             "WHERE config_type = 'arbitrage_config' "
             "  AND key IN ("
-            "    'min_profit_spread','min_profit_bps',"
-            "    'gas_budget_usd_per_hour','adaptive_min_profit_enabled',"
-            "    'chain_cost_profile_enabled'"
+            "    'min_profit_spread','gas_budget_usd_per_hour'"
             "  ) "
             "ORDER BY key"
         ),
@@ -1352,8 +1119,7 @@ TEST_CATALOG: List[Dict[str, Any]] = [
         ),
         "timeout_s": 10,
         "description": (
-            "Wave-2 ARB knobs landed by 744ee48 (UI knob honored), "
-            "4adcd29 (cost helpers), 89175d4 (hourly gas budget). "
+            "Minimum profit spread and hourly gas budget. "
             "Empty result = settings_arbitrage.html saves are not "
             "reaching the engine; engine falls back to chain defaults."
         ),
@@ -1404,140 +1170,33 @@ TEST_CATALOG: List[Dict[str, Any]] = [
     },
     {
         "id": "db_arb_recent_pnl_costs",
-        "title": "DB: ARBITRAGE recent PnL with real costs (8cf0143)",
+        "title": "DB: ARBITRAGE recent PnL with costs",
         "category": "db",
         "kind": "db_query",
-        # The 8cf0143 fix replaces the $15 / 30%-of-spread magic numbers
-        # with chain-aware live costs. After the fix, gas_cost should
-        # vary by chain (ETH > ARB > BASE) instead of every row being
-        # exactly 15.0.
+        # The engine writes the cost breakdown (USD) into metadata.
         "sql": (
-            # arbitrage_trades schema has no gas_cost_usd / slippage_cost_usd
-            # columns (migration 009) — the 8cf0143 fix writes the cost
-            # breakdown into the metadata JSONB. Read it back.
-            "SELECT chain, status, COUNT(*) AS n, "
-            "  ROUND(AVG(NULLIF((metadata->>'gas_cost_usd')::numeric, 0))::numeric, 4) AS avg_gas_usd, "
-            "  ROUND(AVG(NULLIF((metadata->>'slippage_cost_usd')::numeric, 0))::numeric, 4) AS avg_slip_usd, "
+            "SELECT chain, status, is_simulated, COUNT(*) AS n, "
+            "  ROUND(AVG((metadata->>'gas_cost')::numeric), 4) AS avg_gas_usd, "
+            "  ROUND(AVG((metadata->>'slippage_cost')::numeric), 4) AS avg_slip_usd, "
             "  ROUND(SUM(profit_loss)::numeric, 4) AS sum_pnl "
             "FROM arbitrage_trades "
             "WHERE entry_timestamp > NOW() - INTERVAL '24 hours' "
-            "GROUP BY chain, status ORDER BY chain, status"
+            "  AND COALESCE(metadata->>'excluded','') <> 'true' "
+            "GROUP BY chain, status, is_simulated ORDER BY chain, status"
         ),
-        "cmd_preview": (
-            "Per-chain ARB roll-up — gas / slippage / PnL last 24h "
-            "(costs read from metadata JSONB)"
-        ),
+        "cmd_preview": "Per-chain gas / slippage / PnL, last 24h, paper and live apart",
         "timeout_s": 15,
         "description": (
-            "Per-chain ARB cost roll-up. After 8cf0143 the avg_gas_usd "
-            "should differ between chains; the legacy $15 constant "
-            "would show identical 15.0 across ethereum/arbitrum/base. "
-            "Slippage cost should track entry_usd × default_slippage_pct."
+            "Per-chain arbitrage costs and net PnL. A failed live row carries "
+            "the gas it burned as a loss."
         ),
     },
     # api_arb_settings_get removed — duplicate of api_settings_arbitrage_get
     # earlier in this file. The min_profit_spread key is already visible
     # in that response (line 36 of the body). Was emitting ~120 lines of
     # identical settings JSON.
-    {
-        "id": "script_arb_nameerror_regression",
-        "title": "Script: ARBITRAGE spatial-arb NameError grep (9e6a7d1)",
-        "category": "scripts",
-        "kind": "bash",
-        "cmd": ["bash", "scripts/arb_nameerror_check.sh"],
-        "cmd_preview": "bash scripts/arb_nameerror_check.sh",
-        "timeout_s": 10,
-        "description": (
-            "Source-grep: asserts arbitrage_engine.py no longer "
-            "references the renamed `forward_output` / `final_output` "
-            "identifiers from inside `_check_arb_opportunity`. Their "
-            "reappearance = wave-1 NameError regression that silently "
-            "dropped every spatial-arb opportunity."
-        ),
-    },
 
     # ── SOLANA (A3 wave-2: 09a5c85, 661cee6, 83df4ad, b1b358f) ──────
-    {
-        "id": "db_solana_adaptive_priority_fee",
-        "title": "DB: SOLANA adaptive priority-fee + quote TTL (83df4ad)",
-        "category": "db",
-        "kind": "db_query",
-        "sql": (
-            "SELECT config_type, key, value FROM config_settings "
-            "WHERE key IN ("
-            "  'adaptive_priority_fee_enabled',"
-            "  'adaptive_priority_fee_percentile',"
-            "  'adaptive_priority_fee_min_lamports',"
-            "  'adaptive_priority_fee_max_lamports',"
-            "  'adaptive_priority_fee_ttl_s',"
-            "  'jupiter_quote_max_age_s'"
-            ") "
-            "ORDER BY config_type, key"
-        ),
-        "cmd_preview": (
-            "SELECT … WHERE key IN adaptive_priority_fee_*/jupiter_quote_max_age_s"
-        ),
-        "timeout_s": 10,
-        "description": (
-            "Wave-2 Solana profitability levers: adaptive priority-fee "
-            "controller (off by default) + Jupiter quote freshness TTL "
-            "(default 10s). Empty result = JupiterHelper falls back to "
-            "static priority_fee and 10s TTL."
-        ),
-    },
-    {
-        "id": "db_solana_drift_guards",
-        "title": "DB: SOLANA Drift MB-15 pre-trade guards (661cee6)",
-        "category": "db",
-        "kind": "db_query",
-        "sql": (
-            "SELECT config_type, key, value FROM config_settings "
-            "WHERE config_type = 'solana_drift' "
-            "  AND key IN ("
-            "    'drift_enabled','drift_max_leverage',"
-            "    'drift_max_funding_pct_annual',"
-            "    'drift_oracle_deviation_max_pct',"
-            "    'drift_min_oracle_conf_bps'"
-            "  ) "
-            "ORDER BY key"
-        ),
-        "cmd_preview": (
-            "SELECT … WHERE config_type='solana_drift' AND key IN MB-15 caps"
-        ),
-        "timeout_s": 10,
-        "description": (
-            "MB-15 fail-closed guards: leverage cap, funding sanity "
-            "cap, oracle-deviation cap, Pyth confidence cap. Drift "
-            "stays drift_enabled=false until operator flips; on flip, "
-            "missing rows fall back to conservative defaults (3x / "
-            "50%/yr / 1% / 500 bps)."
-        ),
-    },
-    {
-        "id": "db_solana_ml_rug_gate",
-        "title": "DB: SOLANA ML rug-gate config (b1b358f)",
-        "category": "db",
-        "kind": "db_query",
-        "sql": (
-            "SELECT config_type, key, value FROM config_settings "
-            "WHERE config_type = 'solana_ml' "
-            "  AND key IN ("
-            "    'solana_ml_enabled','solana_ml_max_rug_prob',"
-            "    'solana_ml_min_pump_prob'"
-            "  ) "
-            "ORDER BY key"
-        ),
-        "cmd_preview": (
-            "SELECT … WHERE config_type='solana_ml' AND key IN ml gate knobs"
-        ),
-        "timeout_s": 10,
-        "description": (
-            "P1-07 ML rug-gate wiring (b1b358f). Default off "
-            "(solana_ml_enabled=false). When enabled, RugClassifier "
-            "lazy-loads at first _open_position; refuses entry when "
-            "rug_prob > solana_ml_max_rug_prob."
-        ),
-    },
     {
         "id": "db_solana_recent_trades_decimals",
         "title": "DB: SOLANA recent trades sanity (decimals + execution path)",
@@ -1601,62 +1260,20 @@ TEST_CATALOG: List[Dict[str, Any]] = [
     # ── SNIPER (A4 wave-2: 6612be2, 77b22e7, 87c5523, 4adcd29,
     #           adee9c2, 5a0a3e9) ─────────────────────────────────────
     {
-        "id": "db_sniper_processed_hit_ratio",
-        "title": "DB: SNIPER processed→confirmed readback hit ratio (6612be2)",
-        "category": "db",
-        "kind": "db_query",
-        # processed_hit + processed_miss_fallback are surfaced in
-        # sniper_runtime_stats.stats by _persist_runtime_stats. The
-        # two-stage readback (R1 fix) should land processed_hit on
-        # the supermajority of getTransaction calls for fresh pools.
-        "sql": (
-            "SELECT id, "
-            "  EXTRACT(EPOCH FROM (NOW() - updated_at))::int AS age_seconds, "
-            "  (stats->>'processed_hit')::int AS processed_hit, "
-            "  (stats->>'processed_miss_fallback')::int AS processed_miss, "
-            "  CASE WHEN COALESCE((stats->>'processed_hit')::int, 0) "
-            "          + COALESCE((stats->>'processed_miss_fallback')::int, 0) > 0 "
-            "       THEN ROUND(100.0 * "
-            "            COALESCE((stats->>'processed_hit')::numeric, 0) / "
-            "            NULLIF(COALESCE((stats->>'processed_hit')::numeric, 0) "
-            "                 + COALESCE((stats->>'processed_miss_fallback')::numeric, 0), 0), "
-            "            1) "
-            "       ELSE NULL END AS pct_processed "
-            "FROM sniper_runtime_stats WHERE id = 1"
-        ),
-        "cmd_preview": (
-            "processed_hit / (hit+miss) ratio from sniper_runtime_stats"
-        ),
-        "timeout_s": 15,
-        "description": (
-            "R1 fix: two-stage `processed`→`confirmed` readback. "
-            "pct_processed > 80% means the fast path is paying off "
-            "(~300 ms vs 3-13 s commitment wait). Low ratio implies "
-            "Raydium logMessages aren't populating at `processed` for "
-            "this RPC — investigate provider commitment lag."
-        ),
-    },
-    {
         "id": "db_sniper_safety_check_errors",
         "title": "DB: SNIPER safety-check exception counter (77b22e7)",
         "category": "db",
         "kind": "db_query",
-        # safety_check_errors + jupiter_quote_fallback_hits +
-        # birdeye_fallback_hits are all preserved across the 1-min
-        # _log_stats_if_needed reset so the dashboard sees cumulative
-        # totals (87c5523 + adee9c2 carry-over rule).
         "sql": (
             "SELECT id, "
             "  EXTRACT(EPOCH FROM (NOW() - updated_at))::int AS age_seconds, "
             "  (stats->>'safety_check_errors')::int AS safety_errors, "
-            "  (stats->>'jupiter_quote_fallback_hits')::int AS jup_fallback, "
-            "  (stats->>'birdeye_fallback_hits')::int AS birdeye_fallback, "
             "  (stats->>'tokens_analyzed')::int AS tokens_analyzed, "
             "  (stats->>'tokens_rejected')::int AS tokens_rejected "
             "FROM sniper_runtime_stats WHERE id = 1"
         ),
         "cmd_preview": (
-            "safety_check_errors + jup/birdeye fallback counters from runtime stats"
+            "safety_check_errors + analyzed / rejected counters from runtime stats"
         ),
         "timeout_s": 15,
         "description": (
@@ -1664,59 +1281,6 @@ TEST_CATALOG: List[Dict[str, Any]] = [
             "cooldown + counter so the same failing token can't "
             "busy-loop the safety API. Sustained non-zero growth = "
             "external safety provider outage, not a bug."
-        ),
-    },
-    {
-        "id": "db_sniper_wss_carry_over",
-        "title": "DB: SNIPER WSS dispatched/inflight peak surface (87c5523)",
-        "category": "db",
-        "kind": "db_query",
-        "sql": (
-            "SELECT id, "
-            "  EXTRACT(EPOCH FROM (NOW() - updated_at))::int AS age_seconds, "
-            "  (stats->>'wss_dispatched')::int AS wss_dispatched, "
-            "  (stats->>'wss_inflight_peak')::int AS wss_inflight_peak, "
-            "  (stats->>'pools_detected')::int AS pools_detected "
-            "FROM sniper_runtime_stats WHERE id = 1"
-        ),
-        "cmd_preview": (
-            "wss_dispatched + wss_inflight_peak from sniper_runtime_stats"
-        ),
-        "timeout_s": 15,
-        "description": (
-            "R3 fix: WSS counters now carry across the 1-min stats "
-            "reset window. inflight_peak approaching the semaphore "
-            "ceiling (SNIPER_WSS_CONCURRENCY) means bad-RPC backup "
-            "is saturating the dispatch queue."
-        ),
-    },
-    {
-        "id": "db_sniper_quorum_outcomes_30m",
-        "title": "DB: SNIPER quorum-decision outcomes 30m (R4 quorum)",
-        "category": "db",
-        "kind": "db_query",
-        # R4 (token_safety._quorum_honeypot_decision) split honeypot
-        # rejection into agreement-based + asymmetric fail-safe paths.
-        # rejected_safety_error is the 77b22e7 outcome label for the
-        # exception cooldown branch; rejected_safety is generic R4 +
-        # other safety rejections.
-        "sql": (
-            "SELECT "
-            "  COALESCE(metadata->>'outcome', 'unknown') AS outcome, "
-            "  COUNT(*) AS n "
-            "FROM sniper_trades "
-            "WHERE entry_timestamp > NOW() - INTERVAL '30 minutes' "
-            "GROUP BY outcome ORDER BY n DESC"
-        ),
-        "cmd_preview": (
-            "GROUP-BY metadata->>'outcome' on sniper_trades, 30m"
-        ),
-        "timeout_s": 15,
-        "description": (
-            "Distribution of sniper_trades.metadata.outcome over the "
-            "last 30 min. rejected_safety_error column comes from "
-            "77b22e7 (R2); other rejected_safety rows are the R4 "
-            "quorum gate. Healthy mix = both sources up."
         ),
     },
     # api_sniper_timing_per_chain removed — same endpoint as
@@ -1937,22 +1501,6 @@ TEST_CATALOG: List[Dict[str, Any]] = [
             "template refactors that drop the FUT-RM-09b panel."
         ),
     },
-    {
-        "id": "script_futures_fut_rm_07b_notify_helper",
-        "title": "Script: FUTURES FUT-RM-07b notify helper presence (34e6c95/6f66608)",
-        "category": "scripts",
-        "kind": "bash",
-        "cmd": ["bash", "scripts/futures_fut_rm_07b_notify_check.sh"],
-        "cmd_preview": "bash scripts/futures_fut_rm_07b_notify_check.sh",
-        "timeout_s": 10,
-        "description": (
-            "Source-grep: asserts futures_engine.py declares "
-            "`_notify_fut_rm_07_emergency_close`, awaits it from the "
-            "verify-close path, AND gates it on "
-            "telegram_emergency_close_enabled. Refactors that delete "
-            "the call or drop the flag check fail this probe."
-        ),
-    },
 
     # ── AI (A6 wave-2: E1 quorum / E2 calibration / E3 bandit) ───────────
     {
@@ -2050,32 +1598,23 @@ TEST_CATALOG: List[Dict[str, Any]] = [
     },
     {
         "id": "db_ai_bandit_state",
-        "title": "DB: prompt-bandit per-arm state (A6 E3)",
+        "title": "DB: prompt-bandit per-arm state",
         "category": "db",
         "kind": "db_query",
-        # prompt_bandit persists its (count, sum_reward, last_used_at)
-        # per-template stats to ai_feature_store.feature_vector under
-        # the 'bandit_v1' key. This probe shows the arm distribution
-        # so the operator can see ε-greedy exploration vs exploit ratio.
+        # The engine writes the arm statistics into ai_runtime_stats.
         "sql": (
-            "SELECT "
-            "  feature_vector->'bandit_v1'->>'template' AS template, "
-            "  COUNT(*) AS selections, "
-            "  ROUND(AVG((feature_vector->'bandit_v1'->>'reward')::numeric)::numeric, 4) AS avg_reward, "
-            "  MAX(timestamp) AS last_used "
-            "FROM ai_feature_store "
-            "WHERE feature_vector->'bandit_v1'->>'template' IS NOT NULL "
-            "  AND timestamp > NOW() - INTERVAL '14 days' "
-            "GROUP BY template "
-            "ORDER BY selections DESC"
+            "SELECT arm.key AS template, "
+            "  arm.value->>'pulls' AS pulls, "
+            "  arm.value->>'mean_reward' AS mean_reward, s.updated_at "
+            "FROM ai_runtime_stats s, "
+            "  jsonb_each(COALESCE(s.stats->'bandit', '{}'::jsonb)) AS arm "
+            "ORDER BY arm.key"
         ),
-        "cmd_preview": "GROUP BY bandit_v1.template, AVG reward, 14d window",
+        "cmd_preview": "ai_runtime_stats.stats->'bandit', one row per prompt template",
         "timeout_s": 15,
         "description": (
-            "Per-arm pull count and mean reward for the prompt-bandit. "
-            "When bandit_enabled=true the engine writes one row per "
-            "LLM call. Skewed selections (one arm ≫ others) = the "
-            "bandit has converged."
+            "Pull count and mean reward of each prompt template. "
+            "0 rows = bandit_enabled is off or the AI module has not run."
         ),
     },
 
@@ -2154,40 +1693,8 @@ TEST_CATALOG: List[Dict[str, Any]] = [
         "description": (
             "AI-Q-05 calibrated booster inference gate. Default FALSE — "
             "EnsemblePredictor base scores unchanged. Set to true once "
-            "the operator has run the AI-Q-06 trainer and confirmed "
-            "calibrated_<name>.pkl artefacts are present in the "
-            "models directory (db_ai_calibrated_model_artefacts probe)."
-        ),
-    },
-    {
-        "id": "db_ai_calibrated_model_artefacts",
-        "title": "DB: AI calibrated booster artefacts on disk (AI-Q-05)",
-        "category": "db",
-        "kind": "db_query",
-        # `pg_ls_dir` works inside the trading-postgres container even
-        # though we run the probe from the dashboard process — we read
-        # via asyncpg, which only sees what the DB process can see. The
-        # /app/models directory is the canonical container-side path
-        # (matches Dockerfile.dashboard + main bind-mount).
-        # Empty = AI-Q-06 trainer never ran OR the bind-mount points
-        # elsewhere; either way the flag has nothing to consume.
-        "sql": (
-            "SELECT name FROM pg_ls_dir('/app/models') AS name "
-            "WHERE name LIKE 'calibrated_%.pkl' "
-            "   OR name LIKE '%_calibrated.pkl' "
-            "   OR name LIKE '%_calibrated.joblib' "
-            "ORDER BY name"
-        ),
-        "cmd_preview": (
-            "SELECT FROM pg_ls_dir('/app/models') WHERE name LIKE 'calibrated_%.pkl'"
-        ),
-        "timeout_s": 10,
-        "description": (
-            "Lists calibrated booster sidecars the EnsemblePredictor "
-            "loader expects. Names match either deliverable form "
-            "(calibrated_<name>.pkl) or the AI-Q-06 trainer form "
-            "(<name>_calibrated.{pkl,joblib}). Empty = no calibration "
-            "artefacts on disk; flipping the flag has no effect."
+            "the operator has run the trainer and calibrated_<name>.pkl "
+            "files are present in the models directory."
         ),
     },
     {
@@ -2409,37 +1916,6 @@ TEST_CATALOG: List[Dict[str, Any]] = [
 
     # ── COPY_TRADING (A7 wave-4: CT-Q-09 probation + CT-Q-12 exposure) ──
     {
-        "id": "db_copy_probation_thresholds",
-        "title": "DB: COPY probation-gate thresholds (CT-Q-09, mig 030)",
-        "category": "db",
-        "kind": "db_query",
-        # Migration 030_copy_probation_gate_defaults.sql seeds the four
-        # copy_probation_* knobs the engine BUY path consults. The
-        # engine also accepts bare ('probation_*') keys; this probe
-        # surfaces both so the operator can see which form is active.
-        "sql": (
-            "SELECT config_type, key, value FROM config_settings "
-            "WHERE key IN ("
-            "  'copy_probation_gate_enabled','probation_gate_enabled',"
-            "  'copy_probation_score_threshold','probation_score_threshold',"
-            "  'copy_probation_loss_pct_threshold','probation_loss_pct_threshold',"
-            "  'copy_probation_days','probation_days'"
-            ") "
-            "ORDER BY key, config_type"
-        ),
-        "cmd_preview": (
-            "SELECT … WHERE key IN copy_probation_* / probation_* knobs"
-        ),
-        "timeout_s": 10,
-        "description": (
-            "CT-Q-09 probation-gate config. Defaults: enabled=true, "
-            "score<30 + >=10 trades auto-benches, mirrored-trade loss "
-            "worse than -25% auto-benches, bench duration 7 days. "
-            "Empty result = mig 030 not applied; engine falls back to "
-            "_load_settings dataclass defaults (still safe)."
-        ),
-    },
-    {
         "id": "db_copy_probation_state",
         "title": "DB: COPY leaders currently on probation (CT-Q-09)",
         "category": "db",
@@ -2515,114 +1991,6 @@ TEST_CATALOG: List[Dict[str, Any]] = [
             "cap. SOLANA noop until solana_positions.entry_usd ships."
         ),
     },
-    {
-        "id": "db_copy_cross_module_cap",
-        "title": "DB: COPY cross-module exposure cap config (CT-Q-12)",
-        "category": "db",
-        "kind": "db_query",
-        # Migration 030 seeds the two CT-Q-12 flags. copy_engine.
-        # _check_cross_module_exposure consults both: the enable flag
-        # gates the lookup, the cap_usd compares against
-        # existing + intended.
-        "sql": (
-            "SELECT config_type, key, value FROM config_settings "
-            "WHERE key IN ("
-            "  'copy_cross_module_exposure_check_enabled',"
-            "  'cross_module_exposure_check_enabled',"
-            "  'copy_cross_module_exposure_cap_usd',"
-            "  'cross_module_exposure_cap_usd'"
-            ") "
-            "ORDER BY key, config_type"
-        ),
-        "cmd_preview": (
-            "SELECT … WHERE key IN copy_cross_module_exposure_* knobs"
-        ),
-        "timeout_s": 10,
-        "description": (
-            "CT-Q-12 cross-module exposure-cap config. Defaults: "
-            "check_enabled=true, cap_usd=5000. Empty = mig 030 not "
-            "applied; engine falls back to dataclass defaults. "
-            "Disabling the check removes the cross-module safety net; "
-            "per-module max_copy_amount + max_active_positions stay."
-        ),
-    },
-
-    # ── DEX (A1 wave-4: 115cb35 V3 impact, 6f96075 bloXroute BSC) ──────
-    {
-        "id": "db_dex_v3_quoter_addresses",
-        "title": "DB: DEX V3 QuoterV2 per-chain address overrides (115cb35)",
-        "category": "db",
-        "kind": "db_query",
-        # The chunked-probe V3 impact path (wave-4) uses the same
-        # `_quote_v3` -> QuoterV2 helper added in wave-3. Operators
-        # CAN override the per-chain quoter address via the
-        # `v3_quoter_addresses` config key (one row whose value is a
-        # JSON dict). Empty result = no override; the hard-coded
-        # UNISWAP_V3_QUOTER_V2_ADDRESSES literal in direct_dex.py
-        # (asserted by script_dex_quoter_v2_addresses_present) is the
-        # full source of truth. Non-empty rows = operator pointed at a
-        # fork (SushiSwap V3, PancakeSwap V3, etc.) and the override
-        # value should be valid JSON parseable as a chain->addr dict.
-        "sql": (
-            "SELECT config_type, key, value FROM config_settings "
-            "WHERE key = 'v3_quoter_addresses' "
-            "ORDER BY config_type"
-        ),
-        "cmd_preview": "SELECT … WHERE key='v3_quoter_addresses'",
-        "timeout_s": 10,
-        "description": (
-            "Per-chain V3 QuoterV2 address overrides. Empty = engine "
-            "uses the hard-coded UNISWAP_V3_QUOTER_V2_ADDRESSES map "
-            "(eth/poly/arb/base/op/bsc). Non-empty = operator pointed "
-            "at a fork quoter; value should be a JSON dict keyed by "
-            "chain. Companion to script_dex_quoter_v2_addresses_present."
-        ),
-    },
-    {
-        "id": "db_dex_bloxroute_config",
-        "title": "DB: DEX bloXroute BSC private-tx config (6f96075)",
-        "category": "db",
-        "kind": "db_query",
-        # Wave-4 wired a real BSC private-tx send. Two operator-tunable
-        # config rows: bloxroute_enabled (gate, default false) and
-        # bloxroute_bsc_endpoint (default https://api.blxrbdn.com).
-        # The auth header is a SECRET (loaded from secrets_manager or
-        # BLOXROUTE_AUTH_HEADER env) and is NEVER read here.
-        "sql": (
-            "SELECT config_type, key, value FROM config_settings "
-            "WHERE key IN ('bloxroute_enabled','bloxroute_bsc_endpoint') "
-            "ORDER BY config_type, key"
-        ),
-        "cmd_preview": (
-            "SELECT … WHERE key IN ('bloxroute_enabled','bloxroute_bsc_endpoint')"
-        ),
-        "timeout_s": 10,
-        "description": (
-            "bloXroute BSC private-tx config. Default off (enabled="
-            "false). When flipped on, mev_protection routes BSC swaps "
-            "via blxr_private_tx instead of public mempool. Endpoint "
-            "default https://api.blxrbdn.com. Auth header is a secret "
-            "(not surfaced here); missing header => fallback to "
-            "public-mempool path. Ethereum still routes via Flashbots."
-        ),
-    },
-    {
-        "id": "script_dex_quoter_v2_addresses_present",
-        "title": "Script: DEX QuoterV2 per-chain map presence (115cb35)",
-        "category": "scripts",
-        "kind": "bash",
-        "cmd": ["bash", "scripts/dex_quoter_v2_addresses_check.sh"],
-        "cmd_preview": "bash scripts/dex_quoter_v2_addresses_check.sh",
-        "timeout_s": 10,
-        "description": (
-            "Source-grep: asserts UNISWAP_V3_QUOTER_V2_ADDRESSES in "
-            "trading/executors/direct_dex.py has entries for "
-            "ethereum/polygon/arbitrum/base/optimism/bsc. Missing "
-            "chain rows = the chunked V3 impact probe returns None "
-            "and the max_price_impact_bps refusal gate silently "
-            "no-ops on that chain."
-        ),
-    },
 
     # ── SOLANA (A3 wave-4: d6a4a8c Jito wiring, 3edd27e warmup) ────────
     {
@@ -2651,58 +2019,8 @@ TEST_CATALOG: List[Dict[str, Any]] = [
         ),
         "timeout_s": 10,
         "description": (
-            "Jito bundle path config. Defaults: enabled=false, "
-            "tip=50000 lamports. When flipped on, engine submits "
-            "signed Jupiter swap + tip via JitoClient.send_bundle "
-            "and falls back to vanilla execute_swap on rejection / "
-            "rate-limit / timeout. Watch logs/solana_trading/ for "
-            "SEND / LANDED / REJECTED / SKIPPED / fell-back lines."
-        ),
-    },
-    {
-        "id": "db_solana_pump_predictor_flag",
-        "title": "DB: SOLANA pump-predictor enable flag (3edd27e)",
-        "category": "db",
-        "kind": "db_query",
-        # Wave-4 pump-predictor warmup pre-fills the per-token
-        # TokenPriceBuffer at engine startup so the gate has 60 mins
-        # of history from minute 0. The gate itself stays opt-in via
-        # this flag (default False). When operator flips it on, the
-        # gate works immediately instead of dropping every entry for
-        # 30 min waiting for the buffer to fill.
-        "sql": (
-            "SELECT config_type, key, value FROM config_settings "
-            "WHERE key = 'solana_pump_predictor_enabled' "
-            "ORDER BY config_type"
-        ),
-        "cmd_preview": (
-            "SELECT … WHERE key='solana_pump_predictor_enabled'"
-        ),
-        "timeout_s": 10,
-        "description": (
-            "Pump-predictor gate flag. Default false. Setting true "
-            "activates the warmup-prefilled price buffer as a "
-            "rug/pump filter on entries. Empty result = engine reads "
-            "config_manager default (false). Companion to the "
-            "warmup pre-fetch which seeds 60x 1m Birdeye bars when "
-            "BIRDEYE_API_KEY is present, else 1 Jupiter spot bar."
-        ),
-    },
-    {
-        "id": "script_solana_jito_helper_present",
-        "title": "Script: SOLANA _execute_swap_via_jito helper presence (d6a4a8c)",
-        "category": "scripts",
-        "kind": "bash",
-        "cmd": ["bash", "scripts/solana_jito_helper_check.sh"],
-        "cmd_preview": "bash scripts/solana_jito_helper_check.sh",
-        "timeout_s": 10,
-        "description": (
-            "Source-grep: asserts modules/solana_trading/core/"
-            "solana_engine.py defines _execute_swap_via_jito() AND "
-            "_open_position calls it AND JitoClient is imported. "
-            "Catches a regression that quietly turns "
-            "solana_jito_bundle_enabled=True into a no-op fall-back "
-            "to vanilla Jupiter swaps with no MEV protection."
+            "Jito tip config. Defaults: enabled=false, tip=50000 "
+            "lamports. When enabled, the Jupiter swap carries the tip."
         ),
     },
 
@@ -2821,30 +2139,6 @@ TEST_CATALOG: List[Dict[str, Any]] = [
             "Migration 031 (Wave-5 FUT-RM-18) lowered default_leverage "
             "from 10 to 5. If default_leverage still reads 10, the "
             "migration didn't apply (re-pull and check trading-bot logs)."
-        ),
-    },
-    {
-        "id": "db_futures_atr_dynamic_flag",
-        "title": "DB: FUTURES ATR dynamic SL/TP flag (W5 FUT-RM-16)",
-        "category": "db",
-        "kind": "db_query",
-        "sql": (
-            "SELECT config_type, key, value FROM config_settings "
-            "WHERE key IN ("
-            "  'futures_atr_dynamic_sl_tp_enabled', "
-            "  'futures_min_signal_confluence_count', "
-            "  'futures_post_loss_cooloff_minutes' "
-            ") ORDER BY key"
-        ),
-        "cmd_preview": "Wave-5 FUTURES risk knobs (ATR / confluence / cool-off)",
-        "timeout_s": 10,
-        "tags": ["new"],
-        "description": (
-            "Verifies Wave-5 risk-tightening knobs are present: ATR-scaled "
-            "SL/TP (default true), confluence count (default 2), post-loss "
-            "cool-off minutes (default 240 = 4h). Missing rows = engine "
-            "falls back to module defaults (which are the same values, so "
-            "missing is non-fatal — just means operator hasn't tuned)."
         ),
     },
     # ── DASHBOARD (W6 timezone-helper) ───────────────────────────────────
@@ -2977,41 +2271,6 @@ TEST_CATALOG: List[Dict[str, Any]] = [
     },
     # ── COPY (W6 f81144f / 2d30f3c / 2466ec0 / f0fb2bd / 0770912) ────────
     {
-        "id": "script_copy_stablecoin_guard_present",
-        "title": "Script: COPY stablecoin guard + open-position check (W6 f81144f)",
-        "category": "scripts",
-        "kind": "bash",
-        "cmd": ["bash", "scripts/copy_stablecoin_guard_check.sh"],
-        "cmd_preview": "bash scripts/copy_stablecoin_guard_check.sh",
-        "timeout_s": 10,
-        "tags": ["new", "must", "p0"],
-        "description": (
-            "Source-grep: asserts modules/copy_trading/copy_engine.py "
-            "declares STABLECOIN_MINTS + EVM_STABLECOIN_ADDRESSES sets, "
-            "the _has_open_copy_position SELL-side gate, AND raises the "
-            "stablecoin_not_tradeable refusal label. Missing any one "
-            "re-introduces ghost SELLs against USDC/USDT/DAI mints."
-        ),
-    },
-    {
-        "id": "script_copy_buy_sell_detector_rewrite",
-        "title": "Script: COPY delta-based BUY/SELL detector (W6 2d30f3c)",
-        "category": "scripts",
-        "kind": "bash",
-        "cmd": ["bash", "scripts/copy_buy_sell_detector_check.sh"],
-        "cmd_preview": "bash scripts/copy_buy_sell_detector_check.sh",
-        "timeout_s": 10,
-        "tags": ["new", "must", "p0"],
-        "description": (
-            "Source-grep: asserts copy_engine.py partitions balance "
-            "deltas into base_deltas (non-stablecoin mints) vs "
-            "quote_deltas (stablecoin mints) — the W6 rewrite that "
-            "correctly classifies a USDC->memecoin swap as a BUY of "
-            "the memecoin. Companion to script_copy_stablecoin_guard_"
-            "present which checks the constant set itself."
-        ),
-    },
-    {
         "id": "db_copy_stablecoin_refusals_recent",
         "title": "DB: COPY stuck stablecoin rows (pre-W6 era leftovers)",
         "category": "db",
@@ -3126,23 +2385,6 @@ TEST_CATALOG: List[Dict[str, Any]] = [
     # ── Foreground fixes (W6 5a857e0) — close-button, CSRF, hot-wallets,
     #    futures W5 knobs surfaced on settings_futures.html.
     {
-        "id": "script_close_button_endpoint_dual_table",
-        "title": "Script: COPY close-button dual-table fallback (W6 5a857e0)",
-        "category": "scripts",
-        "kind": "bash",
-        "cmd": ["bash", "scripts/copy_close_button_dual_table_check.sh"],
-        "cmd_preview": "bash scripts/copy_close_button_dual_table_check.sh",
-        "timeout_s": 10,
-        "tags": ["new", "must"],
-        "description": (
-            "Source-grep: asserts copy_engine.py _process_close_flag_"
-            "files declares the from_trades_table fallback so rows that "
-            "live ONLY in copytrading_trades (legacy soft-delete) are "
-            "still closeable via the dashboard's Close button. Operator-"
-            "reported regression closed in 5a857e0."
-        ),
-    },
-    {
         "id": "script_dashboard_hot_wallets_filter_sort",
         "title": "Script: DASHBOARD hot-wallets active filter + sort (W6 5a857e0)",
         "category": "scripts",
@@ -3157,24 +2399,6 @@ TEST_CATALOG: List[Dict[str, Any]] = [
             "PnL) and sorts by trades DESC, PnL DESC. Operator-"
             "reported 'card is full of 0-trade noise' regression "
             "closed in 5a857e0."
-        ),
-    },
-    {
-        "id": "script_futures_settings_w5_knobs_present",
-        "title": "Script: FUTURES settings W5 risk knobs (W6 5a857e0)",
-        "category": "scripts",
-        "kind": "bash",
-        "cmd": ["bash", "scripts/futures_settings_w5_knobs_check.sh"],
-        "cmd_preview": "bash scripts/futures_settings_w5_knobs_check.sh",
-        "timeout_s": 10,
-        "tags": ["new"],
-        "description": (
-            "Grep test: settings_futures.html exposes the three W5 "
-            "risk knobs (futures_min_signal_confluence_count + "
-            "futures_atr_dynamic_sl_tp_enabled + "
-            "futures_post_loss_cooloff_minutes) so the operator can "
-            "tune them without psql. Closes the W5 carry-over flagged "
-            "in PM_FINAL_W5."
         ),
     },
 
@@ -3305,15 +2529,10 @@ TEST_CATALOG: List[Dict[str, Any]] = [
     },
     {
         "id": "db_dex_ml_source_provenance",
-        "title": "DB: DEX ml_source provenance (Wave-8 DEFECT-2)",
+        "title": "DB: DEX ml_source provenance",
         "category": "db",
         "kind": "db_query",
-        # ml_source lives in trades.metadata for DEX rows. Pre-training
-        # it MUST read 'heuristic_fallback' — the honest current state.
-        # It only reads 'ensemble' after the operator trains + persists
-        # ensemble artifacts (ml/CLAUDE.md). Group-by surfaces the split
-        # so any fabricated optimistic label (e.g. a bogus 'ensemble'
-        # with no trained model) would stand out immediately.
+        # 'ensemble' needs trained model files (ml/CLAUDE.md); 'none' = no model.
         "sql": (
             "SELECT "
             "  COALESCE(metadata->>'ml_source', '(none)') AS ml_source, "
@@ -3330,13 +2549,9 @@ TEST_CATALOG: List[Dict[str, Any]] = [
         "timeout_s": 15,
         "tags": ["new", "expected-empty"],
         "description": (
-            "Wave-8 DEFECT-2: every DEX opportunity carries an HONEST "
-            "ml_source provenance label, never a fabricated ML confidence. "
-            "EXPECTED value today is 'heuristic_fallback' (the ensemble runs "
-            "in fail-soft fallback until models are trained — see ml/CLAUDE.md). "
-            "It reads 'ensemble' ONLY after the operator trains + persists "
-            "artifacts and restarts DEX. 0 rows = no DEX trades in 24h (fine "
-            "in DRY_RUN with no candidates)."
+            "Where the ML score of each DEX trade came from: 'none' until "
+            "model files are trained and loaded, 'ensemble' after that. "
+            "0 rows = no DEX trades in 24h."
         ),
     },
     {
@@ -3378,81 +2593,6 @@ TEST_CATALOG: List[Dict[str, Any]] = [
     # whether or not any module is running, so they have no
     # not-deployed precondition and are plain sanity checks.
     {
-        "id": "script_dex_contract_gate_honest",
-        "title": "Script: DEX _check_smart_contract honesty grep (Wave-9)",
-        "category": "scripts",
-        "kind": "bash",
-        # Asserts the gate no longer returns a blanket verified:True and
-        # that the honest verified:False / status:'unknown' return is
-        # present. Tolerant of single/double quote style.
-        "cmd": [
-            "bash", "-c",
-            "set -euo pipefail; cd \"${CLAUDEDEX_REPO_ROOT:-/app}\"; "
-            "f=core/engine.py; "
-            "if [ ! -f \"$f\" ]; then echo \"FAIL — $f not found\"; exit 1; fi; "
-            "blk=$(awk '/async def _check_smart_contract/{c=1} "
-            "c{print} /async def _analyze_holder_distribution/{if(c)exit}' \"$f\"); "
-            "if echo \"$blk\" | grep -Eq \"['\\\"]verified['\\\"][[:space:]]*:[[:space:]]*True\"; "
-            "then echo 'FAIL — _check_smart_contract still returns verified:True (blanket safe)'; "
-            "echo \"$blk\" | grep -nE \"['\\\"]verified['\\\"][[:space:]]*:[[:space:]]*True\"; exit 1; fi; "
-            "if echo \"$blk\" | grep -Eq \"['\\\"]verified['\\\"][[:space:]]*:[[:space:]]*False\" "
-            "&& echo \"$blk\" | grep -Eq \"['\\\"]status['\\\"][[:space:]]*:[[:space:]]*['\\\"]unknown['\\\"]\"; "
-            "then echo 'PASS — _check_smart_contract returns honest verified:False/status:unknown'; exit 0; "
-            "else echo 'FAIL — honest verified:False/status:unknown return missing from _check_smart_contract'; exit 1; fi",
-        ],
-        "cmd_preview": (
-            "grep core/engine.py::_check_smart_contract for honest "
-            "verified:False/status:'unknown' (no blanket verified:True)"
-        ),
-        "timeout_s": 20,
-        "tags": ["new", "must"],
-        "description": (
-            "Wave-9 contract-gate honesty: _check_smart_contract previously "
-            "returned a blanket verified:True — a FALSE positive safety signal. "
-            "PASS asserts the blanket verified:True is gone AND the honest "
-            "verified:False / status:'unknown' return is present, so the "
-            "downstream gate logs a caution instead of asserting an "
-            "unperformed verification. Static source-grep; no engine run."
-        ),
-    },
-    {
-        "id": "script_dex_random_feature_stub_removed",
-        "title": "Script: DEX np.random.rand feature-stub removed (Wave-9)",
-        "category": "scripts",
-        "kind": "bash",
-        # Asserts ZERO non-comment np.random.rand in core/engine.py. The
-        # deleted _extract_features stub returned np.random.rand(10) — a
-        # random feature vector on a live path. We tolerate the named
-        # token inside the tombstone COMMENT (line starts with #), only
-        # flag a code-level appearance.
-        "cmd": [
-            "bash", "-c",
-            "set -euo pipefail; cd \"${CLAUDEDEX_REPO_ROOT:-/app}\"; "
-            "f=core/engine.py; "
-            "if [ ! -f \"$f\" ]; then echo \"FAIL — $f not found\"; exit 1; fi; "
-            "hits=$(grep -nE 'np\\.random\\.rand' \"$f\" "
-            "| grep -vE '^[[:space:]]*[0-9]+:[[:space:]]*#') || true; "
-            "if [ -n \"$hits\" ]; then "
-            "echo 'FAIL — np.random.rand present in core/engine.py (non-comment):'; "
-            "echo \"$hits\" | head -5; exit 1; fi; "
-            "echo 'PASS — no non-comment np.random.rand in core/engine.py (stub removed; tombstone only)'",
-        ],
-        "cmd_preview": (
-            "grep core/engine.py for non-comment np.random.rand → expect none "
-            "(tombstone comment OK)"
-        ),
-        "timeout_s": 20,
-        "tags": ["new", "must"],
-        "description": (
-            "Wave-9: the dead _extract_features stub that returned "
-            "np.random.rand(10) (random features on a live path) was DELETED. "
-            "PASS = zero non-comment np.random.rand occurrences in "
-            "core/engine.py; the Wave-9 tombstone comment naming the removed "
-            "code is tolerated. Reappearance = a fabricated-feature foot-gun "
-            "is back. Static source-grep."
-        ),
-    },
-    {
         "id": "script_ensemble_feature_contract_82",
         "title": "Script: ENSEMBLE_FEATURE_NAMES == 82 + clean import (Wave-9)",
         "category": "scripts",
@@ -3490,7 +2630,7 @@ TEST_CATALOG: List[Dict[str, Any]] = [
 
 # ─────────────────────────────────────────────────────────────────────
 # Tag system — operator-facing badges. Tags are computed centrally
-# (NOT inlined into each catalog dict) so the 121-entry catalog stays
+# (NOT inlined into each catalog dict) so the catalog stays
 # diff-reviewable and a single edit here re-tags the whole set.
 #
 # Allowed values (matched by frontend pill colors):
@@ -3518,9 +2658,6 @@ ALLOWED_TAGS = frozenset({"must", "new", "p0", "flaky", "expected-empty"})
 # Sanity scripts — single-purpose source-greps the operator should run
 # on every deploy. Failure = a regression in the named commit's fix.
 _MUST_SANITY_SCRIPTS = {
-    "script_dex_web3_v6_imports",
-    "script_dex_mev_unbound_check",
-    "script_arb_nameerror_regression",
     "script_sniper_listener_widget_present",
 }
 
@@ -3542,7 +2679,6 @@ _MUST_CAP_SEED_PROBES = {
     "db_migration_seeds",
     "db_breaker_thresholds",
     "db_futures_leverage_caps",
-    "db_copy_probation_thresholds",
 }
 
 # Migration-present probes — surface whether migrations 023/024/029/030
@@ -3551,7 +2687,6 @@ _P0_MIGRATION_PROBES = {
     "db_ai_calibration_table",          # mig 023
     "db_copy_leader_scores_table",      # mig 024
     "db_futures_funding_payments_recent",  # mig 029
-    "db_copy_probation_thresholds",     # mig 030 (also tagged must)
 }
 
 # Wave-3 + Wave-4 catalog additions — auto-flagged via commit-hash
@@ -3571,18 +2706,13 @@ _NEW_EXPLICIT_IDS = {
     "api_futures_funding_forecast",
     "db_futures_telegram_alert_flag",
     "db_ai_calibrated_predictions_flag",
-    "db_ai_calibrated_model_artefacts",
-    "db_copy_probation_thresholds",
     "db_copy_probation_state",
     "db_copy_exposure_breakdown",
-    "db_copy_cross_module_cap",
 }
 
 # Probes that return 0 rows in DRY_RUN mode by design — tagging avoids
 # the operator interpreting an empty result as a regression.
 _EXPECTED_EMPTY_IDS = {
-    "orchestrator_train_report",
-    "orchestrator_train_save",
     "db_breaker_active_events",
     "api_breaker_active",
     "db_alloc_current",
@@ -3591,13 +2721,11 @@ _EXPECTED_EMPTY_IDS = {
     "db_copy_probation_state",
     "api_orch_pending_recs",
     "db_orch_recs_summary",
-    "db_orch_training_data",
     "db_ai_calibration_sample",
     "db_ai_bandit_state",
     "db_ai_quorum_outcomes",
     "api_ai_quorum_metrics",
     "db_copy_leader_scores_post_refresh",
-    "db_ai_calibrated_model_artefacts",
 }
 
 

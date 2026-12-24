@@ -939,6 +939,19 @@ function updateSignalsTable(data) {
     tbody.innerHTML = html || '<tr><td colspan="6" class="empty-state">No signals recorded</td></tr>';
 }
 
+async function closeAiPosition(button) {
+    if (!(await uiConfirm('Close this AI position at the market price?'))) return;
+    button.disabled = true;
+    try {
+        const r = await apiPost(`/api/ai/positions/${encodeURIComponent(button.dataset.close)}/close`, {});
+        showToast(r.success ? 'success' : 'error', r.message || r.error || 'Request failed');
+        if (r.success) return;
+    } catch (e) {
+        showToast('error', 'Request failed: ' + e.message);
+    }
+    button.disabled = false;
+}
+
 function updatePositionsAndTrades(trades) {
     const container = document.getElementById('positionsContainer');
 
@@ -957,7 +970,7 @@ function updatePositionsAndTrades(trades) {
     }
 
     let totalValue = 0;
-    let html = '<table class="positions-table"><thead><tr><th>Symbol</th><th>Side</th><th>Entry</th><th>Current P&L</th><th>Status</th></tr></thead><tbody>';
+    let html = '<table class="positions-table"><thead><tr><th>Symbol</th><th>Side</th><th>Entry</th><th>Current P&L</th><th>Status</th><th></th></tr></thead><tbody>';
 
     openPositions.forEach(pos => {
         const sideClass = pos.side === 'buy' ? 'side-long' : 'side-short';
@@ -973,12 +986,14 @@ function updatePositionsAndTrades(trades) {
                 <td>${formatPrice(pos.entry_price || 0)}</td>
                 <td class="${pnlClass}">${formatCurrency(pnl, 2)}</td>
                 <td>${pos.is_simulated ? 'DRY RUN' : 'LIVE'}</td>
+                <td><div class="row-actions"><button class="btn btn-sm btn-danger" data-close="${escHtml(pos.trade_id)}">Close</button></div></td>
             </tr>
         `;
     });
 
     html += '</tbody></table>';
     container.innerHTML = html;
+    container.querySelectorAll('[data-close]').forEach(b => { b.onclick = () => closeAiPosition(b); });
     document.getElementById('positionsValue').textContent = formatCurrency(totalValue, 2) + ' total';
 }
 

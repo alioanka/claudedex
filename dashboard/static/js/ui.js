@@ -157,7 +157,7 @@
 
     /* confirmDialog({title, body, ok, danger, typed}) -> Promise<bool>
        typed: word the operator must type before the button unlocks.
-       input: {label, value}: resolves to the string, or null when cancelled. */
+       input: {label, value, type}: resolves to the string, or null when cancelled. */
     window.confirmDialog = function (opts) {
         return new Promise(resolve => {
             const d = document.createElement('dialog');
@@ -176,7 +176,7 @@
                 const field = d.querySelector('label');
                 field.hidden = false;
                 field.querySelector('span').textContent = opts.typed ? 'Type ' + opts.typed + ' to continue' : opts.input.label;
-                if (opts.input) input.value = opts.input.value || '';
+                if (opts.input) { input.value = opts.input.value || ''; input.type = opts.input.type || 'text'; }
             }
             if (opts.typed) {
                 ok.disabled = true;
@@ -354,3 +354,12 @@ window.oneBook = function (trades, reload) {
     return books[basis];
 };
 window.bookBadge = basis => basis ? ' <span class="badge ' + (basis === 'live' ? 'badge-live">real' : 'badge-dry">paper') + '</span>' : '';
+// Badge of one open position; nothing when the module did not say.
+window.positionBadge = p => typeof p.is_simulated === 'boolean' ? bookBadge(p.is_simulated ? 'paper' : 'live') : '';
+// Chip for pages whose totals come from the server: the book the server used.
+window.showModuleBook = async function (key) {
+    const d = await apiGet('/api/control-center/overview').catch(() => ({}));
+    showBook(((d.modules || []).find(m => m.key === key) || {}).basis);
+};
+// Charts that add up every module say so, with their own book.
+window.markAllModules = basis => document.querySelectorAll('.all-modules').forEach(el => { el.innerHTML = '(all modules)' + bookBadge(basis); });

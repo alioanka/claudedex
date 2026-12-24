@@ -142,7 +142,6 @@
 
     .strategy-card.pumpfun { border-left: 4px solid var(--accent-success); }
     .strategy-card.jupiter { border-left: 4px solid var(--accent-warning); }
-    .strategy-card.drift { border-left: 4px solid var(--accent-primary); }
 
     .strategy-header {
         display: flex;
@@ -167,7 +166,6 @@
 
     .badge-pumpfun { background: rgba(20, 241, 149, 0.2); color: var(--accent-success); }
     .badge-jupiter { background: rgba(251, 191, 36, 0.2); color: var(--accent-warning); }
-    .badge-drift { background: rgba(236, 72, 153, 0.2); color: var(--accent-primary); }
 
     .strategy-stats {
         display: grid;
@@ -286,8 +284,8 @@
         </div>
         <div class="metric-card">
             <div class="metric-label">Max Drawdown</div>
-            <div class="metric-value negative" id="max-drawdown">0%</div>
-            <div class="metric-sub" id="drawdown-date">-</div>
+            <div class="metric-value negative" id="max-drawdown">-</div>
+            <div class="metric-sub">From the highest total</div>
         </div>
     </div>
 
@@ -305,10 +303,6 @@
             <div class="risk-metric-item">
                 <div class="risk-metric-label">Sortino Ratio</div>
                 <div class="risk-metric-value" id="sortino-ratio">0.00</div>
-            </div>
-            <div class="risk-metric-item">
-                <div class="risk-metric-label">Calmar Ratio</div>
-                <div class="risk-metric-value" id="calmar-ratio">0.00</div>
             </div>
             <div class="risk-metric-item">
                 <div class="risk-metric-label">Avg Hold Time</div>
@@ -443,7 +437,7 @@ function calculateMetrics(trades) {
     const wins = trades.filter(t => (t.pnl_sol || 0) > 0);
     const losses = trades.filter(t => (t.pnl_sol || 0) <= 0);
 
-    let totalPnl = 0, grossProfit = 0, grossLoss = 0;
+    let totalPnl = 0, totalPnlUsd = 0, grossProfit = 0, grossLoss = 0;
     let winPcts = [], lossPcts = [], allPcts = [];
     let bestTrade = -Infinity, worstTrade = Infinity;
     let holdTimes = [];
@@ -452,6 +446,7 @@ function calculateMetrics(trades) {
         const pnl = t.pnl_sol || 0;
         const pct = t.pnl_pct || t.pnl_percent || 0;
         totalPnl += pnl;
+        totalPnlUsd += Number(t.pnl_usd) || 0;
         allPcts.push(pct);
 
         if (pnl > 0) {
@@ -488,8 +483,7 @@ function calculateMetrics(trades) {
     trades.forEach(t => {
         cumPnl += (t.pnl_sol || 0);
         peak = Math.max(peak, cumPnl);
-        const drawdown = peak > 0 ? ((peak - cumPnl) / peak) * 100 : 0;
-        maxDrawdown = Math.max(maxDrawdown, drawdown);
+        maxDrawdown = Math.max(maxDrawdown, peak - cumPnl);
     });
 
     // Risk-adjusted returns
@@ -500,9 +494,6 @@ function calculateMetrics(trades) {
     const negReturns = allPcts.filter(x => x < 0);
     const downDev = negReturns.length > 1 ? Math.sqrt(negReturns.map(x => x*x).reduce((a,b) => a+b, 0) / negReturns.length) : 1;
     const sortino = downDev > 0 ? avgReturn / downDev : 0;
-
-    const annualizedReturn = avgReturn * 365;
-    const calmar = maxDrawdown > 0 ? annualizedReturn / maxDrawdown : 0;
 
     // Averages
     const avgWin = winPcts.length > 0 ? winPcts.reduce((a,b) => a+b, 0) / winPcts.length : 0;
@@ -518,6 +509,7 @@ function calculateMetrics(trades) {
         wins: wins.length,
         losses: losses.length,
         totalPnl,
+        totalPnlUsd,
         winRate,
         profitFactor,
         avgWin,
@@ -530,19 +522,16 @@ function calculateMetrics(trades) {
         maxLossStreak,
         sharpe,
         sortino,
-        calmar,
         avgHoldTime
     };
 }
 
 function updateMetricsDisplay(m) {
-    const solPrice = 200; // Approximate
-
     // Main metrics
     const pnlEl = document.getElementById('total-pnl');
     pnlEl.textContent = `${m.totalPnl >= 0 ? '+' : ''}${m.totalPnl.toFixed(4)} SOL`;
     pnlEl.className = 'metric-value ' + (m.totalPnl >= 0 ? 'positive' : 'negative');
-    document.getElementById('total-pnl-usd').textContent = formatCurrency(m.totalPnl * solPrice, 2);
+    document.getElementById('total-pnl-usd').textContent = formatCurrency(m.totalPnlUsd, 2);
 
     document.getElementById('total-trades').textContent = m.totalTrades;
     document.getElementById('trades-breakdown').textContent = `${m.wins} wins / ${m.losses} losses`;
@@ -556,12 +545,11 @@ function updateMetricsDisplay(m) {
     document.getElementById('avg-loss').textContent = `-${m.avgLoss.toFixed(1)}%`;
     document.getElementById('expectancy').textContent = `Expectancy: ${m.expectancy >= 0 ? '+' : ''}${m.expectancy.toFixed(2)}%`;
 
-    document.getElementById('max-drawdown').textContent = `-${m.maxDrawdown.toFixed(1)}%`;
+    document.getElementById('max-drawdown').textContent = `-${m.maxDrawdown.toFixed(4)} SOL`;
 
     // Risk metrics
     document.getElementById('sharpe-ratio').textContent = m.sharpe.toFixed(2);
     document.getElementById('sortino-ratio').textContent = m.sortino.toFixed(2);
-    document.getElementById('calmar-ratio').textContent = m.calmar.toFixed(2);
     document.getElementById('avg-hold-time').textContent = formatDuration(m.avgHoldTime);
     document.getElementById('longest-win').textContent = m.maxWinStreak;
     document.getElementById('longest-loss').textContent = m.maxLossStreak;

@@ -1,6 +1,7 @@
 // dashboard/static/js/performance.js
 
 async function loadPerformanceData() {
+    showModuleBook('dex');
     const timeframe = document.getElementById('performanceTimeframe').value;
 
     try {
@@ -29,9 +30,11 @@ function updatePerformanceMetrics(data) {
     const metrics = data.historical || data;
 
     // Key metrics
-    document.getElementById('totalProfit').textContent = formatCurrency(metrics.total_pnl || 0);
+    const profit = document.getElementById('totalProfit');
+    profit.textContent = formatCurrency(metrics.total_pnl || 0);
+    profit.className = 'stat-value ' + (metrics.total_pnl < 0 ? 'negative' : 'positive');
     document.getElementById('totalRoi').textContent = formatPercent(metrics.roi || 0);
-    document.getElementById('sharpeRatio').textContent = formatNumber(metrics.sharpe_ratio || 0, 2);
+    document.getElementById('sharpeRatio').textContent = formatNumber(metrics.sharpe_ratio, 2);
     document.getElementById('maxDrawdown').textContent = formatPercent(metrics.max_drawdown || 0);
 
     // Trade statistics
@@ -48,11 +51,11 @@ function updatePerformanceMetrics(data) {
     document.getElementById('recoveryFactor').textContent = formatNumber(metrics.recovery_factor || 0, 2);
 
     // Risk metrics
-    document.getElementById('sharpeRatioDetail').textContent = formatNumber(metrics.sharpe_ratio || 0, 2);
-    document.getElementById('sortinoRatio').textContent = formatNumber(metrics.sortino_ratio || 0, 2);
-    document.getElementById('calmarRatio').textContent = formatNumber(metrics.calmar_ratio || 0, 2);
+    document.getElementById('sharpeRatioDetail').textContent = formatNumber(metrics.sharpe_ratio, 2);
+    document.getElementById('sortinoRatio').textContent = formatNumber(metrics.sortino_ratio, 2);
+    document.getElementById('calmarRatio').textContent = formatNumber(metrics.calmar_ratio, 2);
     document.getElementById('dailyVol').textContent = formatPercent(metrics.daily_volatility || 0);
-    document.getElementById('annualVol').textContent = formatPercent(metrics.annual_volatility || 0);
+    document.getElementById('annualVol').textContent = formatPercent(metrics.annual_volatility);
     document.getElementById('maxDrawdownDetail').textContent = formatPercent(metrics.max_drawdown || 0);
 }
 
@@ -60,6 +63,7 @@ async function loadPerformanceCharts(timeframe) {
     try {
         const response = await apiGet(`/api/performance/charts?timeframe=${timeframe}`);
         if (response.success) {
+            markAllModules(response.data.basis);
             if (response.data.equity_curve) {
                 createEquityCurveChart(response.data.equity_curve);
             }
