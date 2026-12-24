@@ -1,5 +1,6 @@
 """Polymarket: edges priced on real asks, honest marks, safe order lifecycle."""
 import asyncio
+import math
 import sys
 import types
 from datetime import datetime, timezone
@@ -219,11 +220,45 @@ def test_failed_second_leg_is_sold_back_and_booked_as_a_sale(live):
         ("live_leg2_failed", "BUY"), ("live_unwound", "SELL")]
 
 
-def test_unknown_second_leg_keeps_the_first(live):
+def test_unknown_second_leg_keeps_the_first_and_reserves_both(live):
     e = live({("1y", "BUY"): "matched", ("1n", "BUY"): TimeoutError(), ("1y", "SELL"): "matched"})
-    assert run(e)["status"] == "live_leg2_failed"
+    kept = []
+
+    async def drop(row_id):
+        kept.append(row_id)
+    e._drop_intent = drop
+    assert run(e)["status"] == "live_pending"
     assert ("1y", "SELL") not in [p[:2] for p in e._clob_client.posted]
-    assert e.live_exposure["1"] > 0 and e.rows[-1]["status"] == "live_leg2_failed"
+    cost = pair_signal()["details"]["cost_usd"]
+    assert e.live_exposure["1"] == pytest.approx(cost, abs=0.01)
+    assert e.rows[-1]["status"] == "live_pending" and e.rows[-1]["size_usd"] == pytest.approx(cost, abs=0.01)
+    assert len(e.rows[-1]["details"]["legs"]) == 2 and kept == [1]
+
+
+@pytest.mark.parametrize("reported, price, basis", [
+    ("fills", 0.46, "fills"), (None, 0.90 * 0.48, "worst_allowed_price"),
+    ("nonsense", 0.90 * 0.48, "worst_allowed_price")])
+def test_sell_back_is_booked_at_fills_or_the_worst_price(live, reported, price, basis):
+    refused = Exception("no match")
+    refused.status_code = 400
+    e = live({("1y", "BUY"): "matched", ("1n", "BUY"): refused, ("1y", "SELL"): "matched"})
+    sig = pair_signal()
+    sig["details"]["best_bid"] = 0.48
+    shares = math.floor(sig["details"]["shares"] * 100) / 100
+    post, booked = e._clob_client.post_order, []
+
+    def with_proceeds(order, order_type):
+        amount = str(shares * price) if reported == "fills" else reported
+        return {**post(order, order_type), "takingAmount": amount}
+
+    async def settle(row_id, pnl):
+        booked.append(pnl)
+    e._clob_client.post_order, e._settle_row = with_proceeds, settle
+    run(e, sig)
+    yes = sig["details"]["legs"][0]
+    assert e.rows[-1]["details"]["price_is"] == basis
+    assert booked[0] == pytest.approx(shares * (price - yes["price"]) - 2 * yes["fee_usd"], abs=0.011 * shares)
+    assert booked[0] < 0
 
 
 def test_a_pause_between_the_legs_does_not_stop_the_sell_back(live, monkeypatch):

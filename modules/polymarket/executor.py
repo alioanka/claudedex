@@ -25,7 +25,7 @@ import logging
 import math
 import os
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from core.allocation_guard import AllocationGuard
 from core.live_gate import entries_allowed
@@ -34,6 +34,19 @@ logger = logging.getLogger("PolymarketModule.Executor")
 
 _FILLED_STATES = {"matched", "filled", "complete", "confirmed", "mined"}
 _DEAD_STATES = {"cancelled", "canceled", "expired", "rejected", "killed", "unmatched"}
+
+
+def _sale_proceeds(reported: Any, sold: float, floor: float) -> Tuple[float, str]:
+    """(USD before fees, where it comes from) for `sold` shares."""
+    try:
+        usd = float(reported)
+        if sold * floor * 0.99 <= usd <= sold:
+            return usd, "fills"
+    except (TypeError, ValueError):
+        pass
+    return sold * floor, "worst_allowed_price"
+
+
 # A sell-back takes any price down to this fraction of the best bid.
 _UNWIND_FLOOR = 0.90
 
@@ -176,7 +189,7 @@ class PolymarketExecutor:
         'unknown' means the order may have filled. Never raises.
         """
         result: Dict[str, Any] = {"filled": False, "filled_shares": 0.0, "order_id": None,
-                                  "status": "not_placed", "error": None}
+                                  "status": "not_placed", "error": None, "proceeds_usd": None}
         size = math.floor(size_shares * 100.0) / 100.0
         try:
             from py_clob_client_v2 import (OrderArgs, OrderPayload, OrderType,
@@ -204,6 +217,8 @@ class PolymarketExecutor:
         order_id = resp.get("orderID") or resp.get("orderId")
         status = _order_state(resp.get("status"))
         result.update(order_id=order_id, status=status or "submitted")
+        if side == "SELL":
+            result["proceeds_usd"] = resp.get("takingAmount")
         if not order_id:
             result["error"] = str(resp.get("errorMsg") or "no order id in response")
             return result
@@ -341,6 +356,20 @@ class PolymarketExecutor:
             return {"status": "live_filled", "is_simulated": False,
                     "skip_reason": None, "order_id": order_id}
 
+        if leg2["status"] == "unknown":
+            # NO may have filled: selling YES would then break a complete pair,
+            # and until somebody looked, both legs count as committed.
+            self._add_exposure(market_id, leg_cost(no))
+            if await record("live_pending", simulated=False, reason="leg2_unknown",
+                            order_id=leg1["order_id"], leg1=leg1, leg2=leg2) is not None:
+                await self._drop_intent(intent)
+            logger.critical("LEG-2 (NO) OUTCOME UNKNOWN on %s: keeping %.2f YES shares, $%.2f stays "
+                            "reserved. OPERATOR ACTION REQUIRED: check the wallet for NO shares; "
+                            "without them sell YES. Then delete the live_pending row. err=%s",
+                            market_id, shares, cost, leg2["error"])
+            return {"status": "live_pending", "is_simulated": False,
+                    "skip_reason": "leg2_unknown", "order_id": leg1["order_id"]}
+
         # Unhedged: record it first (a crash must not lose it), then get flat.
         reason = f"leg2_{leg2['status']}"[:64]
         logger.critical("ARB LEG-2 (NO) FAILED on %s — UNHEDGED YES %.2f shares ($%.2f). "
@@ -352,26 +381,25 @@ class PolymarketExecutor:
                               legs=[yes], leg1=leg1, leg2=leg2)
         if row_id is not None:
             await self._drop_intent(intent)
-        if leg2["status"] == "unknown":
-            # NO may have filled. Selling YES would then break a complete pair.
-            logger.critical("LEG-2 OUTCOME UNKNOWN on %s: keeping YES. OPERATOR ACTION REQUIRED: "
-                            "check the wallet for NO shares; without them sell YES.", market_id)
-            return {"status": "live_leg2_failed", "is_simulated": False,
-                    "skip_reason": reason, "order_id": leg1["order_id"]}
         best_bid = float(details.get("best_bid") or yes["price"])
         unwind = await self._place_and_confirm(
             client, token_id=yes["token_id"], price=best_bid * _UNWIND_FLOOR,
             size_shares=shares, side="SELL", tick_size=tick, neg_risk=neg_risk, partial_ok=True)
         sold = min(unwind["filled_shares"], shares)
+        # Net of the taker fee, at the reported fills or else at the worst price
+        # the order allowed: a loss must never be booked too small.
+        proceeds, basis = _sale_proceeds(
+            unwind["proceeds_usd"], sold, round_to_tick(best_bid * _UNWIND_FLOOR, tick, "SELL"))
+        proceeds -= yes["fee_usd"] * sold / shares
         if sold > 0.0:
             self._reduce_exposure(market_id, leg_cost(yes) * sold / shares)
             await record("live_unwound", simulated=False, outcome="YES", side="SELL",
-                         price=best_bid, notional=leg_cost(yes) * sold / shares,
+                         price=round(proceeds / sold, 6), notional=leg_cost(yes) * sold / shares,
                          order_id=unwind["order_id"], legs=[], unwind=unwind,
-                         unwind_of=leg1["order_id"], price_is="best_bid_estimate")
+                         unwind_of=leg1["order_id"], price_is=basis)
         if sold >= shares * 0.99:
             logger.warning("Leg-1 sold back on %s (%.2f shares)", market_id, sold)
-            await self._settle_row(row_id, shares * best_bid - leg_cost(yes))
+            await self._settle_row(row_id, proceeds - leg_cost(yes))
         else:
             logger.critical("LEG-1 SELL-BACK INCOMPLETE on %s — still holding %.2f YES shares. "
                             "OPERATOR ACTION REQUIRED (sell, or hold to resolution). "

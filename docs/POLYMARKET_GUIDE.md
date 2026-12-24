@@ -116,6 +116,7 @@ YES first, then NO, each fill-or-kill, equal shares, at a limit no worse than th
 |---|---|---|
 | `live_filled` | Both sides bought | Nothing; redeem after resolution |
 | `live_failed` | First side not bought | Nothing |
+| `live_pending` | Outcome of an order is unknown; the full cost stays reserved | Check the wallet for YES and NO shares, sell a lone side, then delete the row |
 | `live_leg2_failed` + `live_unwound` | Second side failed, first was sold back | Look at the loss |
 | `live_leg2_failed` + `live_unwind_failed` | You hold one side without a hedge | Sell it on the site, or hold it knowingly |
 

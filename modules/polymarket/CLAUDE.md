@@ -65,6 +65,9 @@ recorded simulated with a `skip_reason`; no order is placed.
   check the wallet, then delete it.
 - Second leg fails: record `live_leg2_failed`, sell leg 1 back (FAK, down to 90%
   of the best bid): `live_unwound` or `live_unwind_failed` (operator action).
+  The loss is booked at the reported fills, else at the worst price the order allowed.
+- Second leg unknown (timeout): keep leg 1, sell nothing; a `live_pending` row with both legs
+  reserves the full cost until the operator has checked the wallet.
 - Client: `py-clob-client-v2` (the V1 client cannot trade since the 2026-04 CLOB
   upgrade), run in threads. Missing package or key: `clob_client_unavailable`.
 - Startup: lists resting orders, rebuilds exposure from unsettled ledger rows.
