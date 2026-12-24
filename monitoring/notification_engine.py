@@ -43,6 +43,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import aiohttp
 
+from monitoring.module_stats import combine, fetch_module_stats
+
 logger = logging.getLogger("NotificationEngine")
 
 
@@ -310,7 +312,7 @@ class TelegramNotificationEngine:
 
         # Truncate to Telegram's 4096-char limit
         if len(text) > 4000:
-            text = text[:3990] + "\n\\.\\.\\.(truncated)"
+            text = text[:3990].rstrip('\\') + "\n\\.\\.\\."
 
         payload: Dict[str, Any] = {
             'chat_id': chat_id,
@@ -361,13 +363,23 @@ class TelegramNotificationEngine:
                                 ctx or 'notify', resp2.status, body2[:200],
                             )
                             return False
+                    # A cut or unescaped entity must not lose an alert.
+                    if resp.status == 400 and "can't parse entities" in body.lower():
+                        plain = {k: v for k, v in payload.items() if k != 'parse_mode'}
+                        plain['text'] = text.replace('\\', '')
+                        async with session.post(
+                            url, json=plain, timeout=aiohttp.ClientTimeout(total=15)
+                        ) as resp3:
+                            if resp3.status == 200:
+                                return True
                     logger.warning(
                         "[%s] Telegram sendMessage %s: %s",
                         ctx or 'notify', resp.status, body[:200],
                     )
                     return False
         except Exception as e:
-            logger.warning("[%s] Telegram sendMessage error: %s", ctx or 'notify', e)
+            # Not str(e): it can contain the URL, which contains the bot token.
+            logger.warning("[%s] Telegram sendMessage error: %s", ctx or 'notify', type(e).__name__)
             return False
 
     # ------------------------------------------------------------------
@@ -469,6 +481,9 @@ class TelegramNotificationEngine:
         entry = self._error_entries.get(sig)
 
         if entry is None:
+            if len(self._error_entries) >= 1000:
+                self._error_entries = {k: e for k, e in self._error_entries.items()
+                                       if now - e.last_sent < dedup_window_s}
             self._error_entries[sig] = _ErrorEntry(first_sent=now, last_sent=now, count=1)
             return False, 1
 
@@ -654,191 +669,68 @@ class TelegramNotificationEngine:
     # Stats helpers
     # ------------------------------------------------------------------
 
-    async def _fetch_module_stats(self) -> Dict[str, Dict[str, Any]]:
-        """
-        Query per-module WR/PnL/last-5-trades for dashboard messages.
-        Returns dict keyed by module name.
-        """
-        stats: Dict[str, Dict[str, Any]] = {}
-        if not self.db_pool:
-            return stats
-
-        # Module -> (table, pnl_col, ts_col, closed_filter).
-        #
-        # IMPORTANT: column/table names below are the SCHEMA-VERIFIED names
-        # taken from each module's INSERT statements and the dashboard's own
-        # summary queries (monitoring/enhanced_dashboard.py:api_dashboard_summary).
-        # The previous mapping guessed `entry_timestamp` + `pnl_usd`/`profit_usd`
-        # for every table, but the real columns differ per module:
-        #   - trades (DEX)  : profit_loss / entry_timestamp (status='closed')
-        #   - solana_trades : pnl_sol  / entry_time      (no status col)
-        #   - futures_trades: pnl      / entry_time
-        #   - sniper_trades : profit_loss / entry_timestamp (status='closed')
-        #   - arbitrage_trades  : profit_loss / entry_timestamp
-        #   - copytrading_trades: profit_loss / entry_timestamp (status='closed')
-        #   - ai_trades     : profit_loss / entry_timestamp (status='closed')
-        # NOTE: DEX writes to the legacy `trades` table — `dex_trades` does
-        # NOT exist. The previous schema-verification pass dropped DEX
-        # entirely when `dex_trades` failed to verify, which is why DEX was
-        # the one module missing from the Full-Dashboard and Summary digests.
-        # The old mapping made EVERY query raise (caught at debug) -> empty
-        # stats -> the periodic summary/dashboard builders returned early and
-        # NOTHING was ever posted to the summary/dashboard topics.
-        #
-        # closed_filter is an optional extra WHERE clause (already prefixed
-        # with AND) restricting to settled trades so PnL is meaningful.
-        module_tables = {
-            'dex':       ('trades',             'profit_loss', 'entry_timestamp', " AND status = 'closed'"),
-            'futures':   ('futures_trades',     'pnl',         'entry_time',      ''),
-            'solana':    ('solana_trades',      'pnl_sol',     'entry_time',      " AND exit_time IS NOT NULL"),
-            'ai':        ('ai_trades',          'profit_loss', 'entry_timestamp', " AND status = 'closed'"),
-            'sniper':    ('sniper_trades',      'profit_loss', 'entry_timestamp', " AND status = 'closed'"),
-            'arbitrage': ('arbitrage_trades',   'profit_loss', 'entry_timestamp', ''),
-            'copy':      ('copytrading_trades', 'profit_loss', 'entry_timestamp', " AND status = 'closed'"),
-        }
-
-        # EVERY module is pre-seeded with a zero placeholder BEFORE its query
-        # runs, so a per-module query error (e.g. the legacy `trades` table not
-        # yet created in this DB, a transient DB hiccup, or a schema drift) can
-        # NEVER silently drop a module from the digest — the exact failure mode
-        # that kept DEX out of the Summary + Full-Dashboard topics. A module
-        # whose query fails renders an honest "data unavailable" line instead of
-        # vanishing; a module with no closed trades renders a "0 trades" line.
-        for mod in module_tables:
-            stats[mod] = {
-                'total_trades': 0, 'wins': 0, 'wr_pct': 0.0,
-                'total_pnl': 0.0, 'pnl_24h': 0.0, 'streak': '',
-                'available': True,
-            }
-
-        for mod, (tbl, pnl_col, ts_col, closed) in module_tables.items():
-            try:
-                async with self.db_pool.acquire() as conn:
-                    row = await conn.fetchrow(f"""
-                        SELECT
-                            COUNT(*) AS total_trades,
-                            COALESCE(SUM(CASE WHEN {pnl_col} > 0 THEN 1 ELSE 0 END), 0) AS wins,
-                            COALESCE(SUM({pnl_col}), 0)::float AS total_pnl,
-                            COALESCE(SUM(CASE WHEN {ts_col} > NOW() - INTERVAL '24 hours'
-                                         THEN {pnl_col} ELSE 0 END), 0)::float AS pnl_24h
-                        FROM {tbl}
-                        WHERE {ts_col} IS NOT NULL{closed}
-                    """)
-                    recent = await conn.fetch(f"""
-                        SELECT {pnl_col} AS pnl
-                        FROM {tbl}
-                        WHERE {ts_col} IS NOT NULL{closed}
-                        ORDER BY {ts_col} DESC LIMIT 5
-                    """)
-
-                if row:
-                    total = int(row['total_trades'] or 0)
-                    wins = int(row['wins'] or 0)
-                    wr = (wins / total * 100) if total > 0 else 0.0
-                    last5 = [float(r['pnl'] or 0) for r in recent]
-                    streak = ''.join('W' if p > 0 else 'L' for p in last5)
-                    stats[mod] = {
-                        'total_trades':  total,
-                        'wins':          wins,
-                        'wr_pct':        round(wr, 1),
-                        'total_pnl':     round(float(row['total_pnl'] or 0), 2),
-                        'pnl_24h':       round(float(row['pnl_24h'] or 0), 2),
-                        'streak':        streak,
-                        'available':     True,
-                    }
-            except Exception as e:
-                # Keep the pre-seeded placeholder but mark it unavailable so the
-                # module STILL appears in the digest (with an honest note) rather
-                # than being dropped. WARNING-level: a recurring line here points
-                # at a missing/renamed table for that module.
-                stats[mod]['available'] = False
-                logger.warning(f"Stats query failed for {mod} ({tbl}): {e}")
-
-        return stats
-
-    # ------------------------------------------------------------------
-    # Dashboard/summary message builders
-    # ------------------------------------------------------------------
+    async def fetch_module_stats(self) -> Dict[str, Dict[str, Any]]:
+        return await fetch_module_stats(self.db_pool) if self.db_pool else {}
 
     async def _post_full_dashboard(self):
         """Build and send the rich full-dashboard message."""
-        stats = await self._fetch_module_stats()
+        stats = await self.fetch_module_stats()
         if not stats:
             return
-
-        now_str = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
-        lines: List[str] = [
-            "🖥️ *\\[FULL DASHBOARD\\]* All Modules Summary",
-            escape_mdv2("─" * 28),
-            "",
-        ]
-
-        total_pnl_all = 0.0
-        pnl_24h_all = 0.0
-        for mod, s in sorted(stats.items(), key=lambda x: -x[1]['total_pnl']):
-            emoji = MODULE_EMOJI.get(mod, "🔔")
-            mod_upper = escape_mdv2(mod.upper())
-            if not s.get('available', True):
-                # Module's trade table couldn't be queried this cycle — show it
-                # honestly rather than dropping it from the digest entirely.
-                lines.append(f"{emoji} *{mod_upper}* — {escape_mdv2('data unavailable')}")
-                lines.append("")
+        lines: List[str] = ["🖥️ *\\[FULL DASHBOARD\\]* All modules", ""]
+        for mod, s in stats.items():
+            title = f"{MODULE_EMOJI.get(mod, '🔔')} *{escape_mdv2(mod.upper())}*"
+            if not s['available']:
+                lines += [f"{title} {escape_mdv2('data unavailable')}", ""]
                 continue
-            wr = s['wr_pct']
-            wr_str = escape_mdv2(f"{wr:.1f}%")
-            tp = escape_mdv2(f"${s['total_pnl']:+.2f}")
-            p24 = escape_mdv2(f"${s['pnl_24h']:+.2f}")
-            trades = escape_mdv2(str(s['total_trades']))
-            streak = escape_mdv2(s['streak'] or "N/A")
-            lines.append(
-                f"{emoji} *{mod_upper}* — {trades} trades \\| WR: {wr_str}"
-            )
-            lines.append(f"   PnL all\\-time: {tp} \\| 24h: {p24}")
-            lines.append(f"   Last 5: `{streak}`")
+            lines.append(title)
+            for book in ('live', 'paper'):
+                b = s[book]
+                if b['trades'] or b['open']:
+                    lines.append(escape_mdv2(
+                        f"  {book.upper()}: {_money(b['pnl'])} all-time, {_money(b['pnl_24h'])} 24h, "
+                        f"{b['trades']} trades, WR {b['win_rate']:.1f}%, {b['open']} open, "
+                        f"last 5 {b['last5'] or '-'}"))
+            if not any(s[book]['trades'] or s[book]['open'] for book in ('live', 'paper')):
+                lines.append(escape_mdv2("  no trades"))
             lines.append("")
-            total_pnl_all += s['total_pnl']
-            pnl_24h_all += s['pnl_24h']
-
-        lines.append(escape_mdv2("─" * 28))
-        lines.append(
-            f"💰 *TOTAL PnL* all\\-time: {escape_mdv2(f'${total_pnl_all:+.2f}')} "
-            f"\\| 24h: {escape_mdv2(f'${pnl_24h_all:+.2f}')}"
-        )
-        lines.append(f"_⏰ {escape_mdv2(now_str)}_")
-
-        text = "\n".join(lines)
-        await self.notify("dashboard", "dashboard", text, level="info")
+        for book in ('live', 'paper'):
+            t = combine(stats, book)
+            lines.append(escape_mdv2(
+                f"TOTAL {book.upper()}: {_money(t['pnl'])} all-time, {_money(t['pnl_24h'])} 24h"))
+        lines.append(f"_{escape_mdv2(datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC'))}_")
+        await self.notify("dashboard", "dashboard", "\n".join(lines), level="info")
 
     async def _post_compact_summary(self):
         """Build and send the compact summary message."""
-        stats = await self._fetch_module_stats()
+        stats = await self.fetch_module_stats()
         if not stats:
             return
+        lines: List[str] = ["📋 *\\[SUMMARY\\]* Module performance", ""]
+        lines += [escape_mdv2(line) for line in plain_stats_lines(stats)]
+        lines.append(f"_{escape_mdv2(datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC'))}_")
+        await self.notify("dashboard", "summary", "\n".join(lines), level="info")
 
-        now_str = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
-        lines: List[str] = [
-            "📋 *\\[SUMMARY\\]* Module Performance",
-            "",
-        ]
 
-        for mod, s in sorted(stats.items(), key=lambda x: -x[1]['pnl_24h']):
-            emoji = MODULE_EMOJI.get(mod, "🔔")
-            mod_upper = escape_mdv2(mod.upper())
-            if not s.get('available', True):
-                lines.append(f"{emoji} *{mod_upper}* {escape_mdv2('data unavailable')}")
-                continue
-            wr_str = escape_mdv2(f"{s['wr_pct']:.1f}%")
-            p24 = escape_mdv2(f"${s['pnl_24h']:+.2f}")
-            trades = escape_mdv2(str(s['total_trades']))
-            lines.append(
-                f"{emoji} *{mod_upper}* {trades}T \\| WR {wr_str} \\| 24h {p24}"
-            )
+def _money(value: float) -> str:
+    return f"{'-' if value < 0 else '+'}${abs(value):,.2f}"
 
-        lines.append("")
-        lines.append(f"_⏰ {escape_mdv2(now_str)}_")
 
-        text = "\n".join(lines)
-        await self.notify("dashboard", "summary", text, level="info")
+def plain_stats_lines(stats: Dict[str, Dict[str, Any]]) -> List[str]:
+    """One line per module and book, for digests and the /pnl command."""
+    lines = []
+    for mod, s in stats.items():
+        if not s['available']:
+            lines.append(f"{mod.upper()}: data unavailable")
+            continue
+        books = [b for b in ('live', 'paper') if s[b]['trades']]
+        if not books:
+            lines.append(f"{mod.upper()}: no closed trades")
+        for book in books:
+            b = s[book]
+            lines.append(f"{mod.upper()} {book}: 24h {_money(b['pnl_24h'])}, all {_money(b['pnl'])}, "
+                         f"{b['trades']}T, WR {b['win_rate']:.1f}%")
+    return lines
 
 
 # ---------------------------------------------------------------------------

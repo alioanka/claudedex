@@ -30,14 +30,11 @@ Usage:
 """
 
 import os
-import sys
 import logging
 import hashlib
 import asyncio
 from typing import Dict, Any, Optional, List
-from datetime import datetime
 from pathlib import Path
-from functools import lru_cache
 import threading
 
 # Conditional imports for when database isn't available yet
@@ -224,12 +221,22 @@ class SecureSecretsManager:
         if key:
             try:
                 self._fernet = Fernet(key)
+                self._encryption_key = key.decode()
                 logger.debug(f"Encryption initialized from {key_source}")
             except Exception as e:
                 logger.error(f"Invalid encryption key from {key_source}: {e}")
                 self._fernet = None
         else:
             logger.warning("No encryption key found - encrypted credentials unavailable")
+
+    def encryption_key(self) -> Optional[str]:
+        """The Fernet key in use, for the other encrypting components."""
+        return self._encryption_key if self.encryption_available() else None
+
+    def encryption_available(self) -> bool:
+        if self._fernet is None:
+            self._init_encryption()
+        return self._fernet is not None
 
     def get(self, key: str, default: str = None, log_access: bool = True) -> Optional[str]:
         """
@@ -271,7 +278,9 @@ class SecureSecretsManager:
             source = 'docker'
 
         # Priority 2: Database (if available)
+        db_skipped = False
         if value is None and self._db_pool and not self._bootstrap_mode:
+            db_skipped = self._in_event_loop()
             value = self._get_from_database_sync(key)
             if value:
                 source = 'database'
@@ -314,8 +323,10 @@ class SecureSecretsManager:
                 logger.warning(f"Cannot decrypt {key} - encryption key not loaded (final check)")
                 return default
 
-        # Cache the result (only if not encrypted)
-        if value is not None and not (value and value.startswith('gAAAAAB')):
+        # A default, or an environment value read while the database could not
+        # be asked, must not hide the stored credential from later lookups.
+        definitive = source in ('docker', 'database') or (source == 'env' and not db_skipped)
+        if value is not None and definitive:
             self._cache[key] = value
             self._source_map[key] = source
 
@@ -327,6 +338,14 @@ class SecureSecretsManager:
                 logger.debug(f"Credential accessed: {key}={self._mask_value(value)} (source: {source})")
 
         return value
+
+    @staticmethod
+    def _in_event_loop() -> bool:
+        try:
+            asyncio.get_running_loop()
+            return True
+        except RuntimeError:
+            return False
 
     def _get_from_docker_secret(self, key: str) -> Optional[str]:
         """Get credential from Docker secret"""
@@ -465,15 +484,14 @@ class SecureSecretsManager:
                         logger.debug(f"Decrypted {key} from environment variable (async)")
                     except Exception as e:
                         logger.warning(f"Failed to decrypt {key} from env: {e}")
-                        value = default
                 elif env_value.startswith('gAAAAAB'):
                     # Encrypted but no fernet available
                     logger.warning(f"Cannot decrypt {key} - encryption key not loaded (async)")
-                    value = default
                 else:
                     value = env_value
-            else:
-                value = default
+
+        if value is None:
+            return default  # never cached: the credential may be stored later
 
         # Final safety check - never return encrypted values
         # If value looks encrypted (starts with 'gAAAAAB'), try to decrypt it
@@ -489,9 +507,7 @@ class SecureSecretsManager:
                 logger.warning(f"Cannot decrypt {key} - encryption key not loaded (final check)")
                 return default
 
-        # Cache (only if not encrypted)
-        if value is not None and not (value and value.startswith('gAAAAAB')):
-            self._cache[key] = value
+        self._cache[key] = value
 
         return value
 
@@ -538,6 +554,7 @@ class SecureSecretsManager:
                         category = $4,
                         is_sensitive = $5,
                         is_encrypted = $6,
+                        is_active = TRUE,
                         updated_at = NOW()
                 """, key, encrypted_value, value_hash, category, is_sensitive, is_sensitive)
 

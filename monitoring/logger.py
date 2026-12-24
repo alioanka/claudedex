@@ -6,8 +6,8 @@ Comprehensive performance analytics and structured logging system
 import asyncio
 import logging
 import json
-from typing import Dict, List, Optional, Any, Tuple
-from dataclasses import dataclass, field, asdict
+from typing import Dict, List, Optional, Any
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, date
 from decimal import Decimal
 from enum import Enum
@@ -15,7 +15,6 @@ import statistics
 import numpy as np
 from collections import defaultdict, deque
 import sqlite3
-import pandas as pd
 from pathlib import Path
 import sys
 import traceback

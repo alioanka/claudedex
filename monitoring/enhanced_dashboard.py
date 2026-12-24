@@ -19,42 +19,42 @@ import logging
 import os
 from typing import Dict, List, Optional, Any
 from dotenv import load_dotenv
-from dataclasses import dataclass, asdict
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
 import json
 import math
 import io
+import re
+from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
 import aiohttp
 from aiohttp import web
 import aiohttp_cors
-from aiohttp_sse import sse_response
 import socketio
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 import pandas as pd
 import numpy as np
 import csv
-from config.config_manager import PortfolioConfig
 from pydantic.types import SecretStr
 
 logger = logging.getLogger(__name__)
 
-# Authentication imports. NOTE: logger must already exist — this except
-# branch previously referenced it before definition, turning any auth
-# ImportError into a NameError that crashed the whole dashboard import.
-try:
-    from auth.auth_service import AuthService
-    from auth.middleware import (
-        auth_middleware_factory, require_auth, require_admin, require_operator,
-    )
-    from auth.csrf import csrf_middleware_factory
-    from monitoring.auth_routes import AuthRoutes
-    AUTH_AVAILABLE = True
-except ImportError as e:
-    logger.warning(f"Authentication system not available: {e}")
-    AUTH_AVAILABLE = False
+from core.live_gate import read_freeze
+from auth.auth_service import AuthService, AuthUnavailable
+from auth.csrf import csrf_middleware_factory, csrf_token_for
+from auth.headers import add_security_headers
+from auth.middleware import (
+    auth_middleware_factory, get_client_ip, require_auth, require_admin,
+    require_operator,
+)
+from auth.models import UserRole
+from auth.route_authz import log_route_authz_report
+from monitoring import control_plane
+from monitoring.auth_routes import AuthRoutes, session_cookie_refresh_middleware
+from monitoring.log_reader import tail_logs
+from monitoring.module_stats import NOT_EXCLUDED, TRADE_SOURCES, closed_trades, combine, fetch_module_stats, fetch_pnl_buckets
+from security.redaction import redact_secrets
 
 
 # ===== NaN-safe JSON (Wave-F5 fix 3) =====
@@ -150,7 +150,82 @@ def _serialize_setting_value(value, value_type) -> str:
             json.loads(value)  # validate
             return value
         return json.dumps(value)
+    if isinstance(value, bool):
+        return 'true' if value else 'false'
+    if isinstance(value, (dict, list)):
+        return json.dumps(value)
     return str(value)
+
+
+# DEX rows that count as results: closed, not a tagged phantom, and one book
+# only (real fills once there are any, paper before that).
+_DEX_PAPER = TRADE_SOURCES['dex'][5]
+_DEX_REPORTED = f"""status = 'closed' AND {NOT_EXCLUDED}
+    AND ({_DEX_PAPER}) = NOT EXISTS (
+        SELECT 1 FROM trades WHERE status = 'closed' AND {NOT_EXCLUDED} AND NOT ({_DEX_PAPER}))"""
+
+
+def _json_text(obj) -> str:
+    """json.dumps for database rows."""
+    return json.dumps(obj, default=lambda v: _iso_utc(v) if isinstance(v, datetime) else (
+        float(v) if isinstance(v, Decimal) else str(v)))
+
+
+def _spreadsheet_text(value) -> str:
+    """Text cell that Excel will not run as a formula: token names are chosen
+    by whoever deploys the token."""
+    text = str(value)
+    return "'" + text if text[:1] in ('=', '+', '-', '@', '\t', '\r') else text
+
+
+def _guess_value(text):
+    """config_settings text -> bool/int/float where it reads like one."""
+    if text is None:
+        return None
+    if text.lower() in ('true', 'false'):
+        return text.lower() == 'true'
+    if re.fullmatch(r'-?\d{1,15}', text):
+        return int(text)
+    if re.fullmatch(r'-?\d*\.\d+', text):
+        return float(text)
+    return text
+
+
+def _infer_value_type(value) -> str:
+    for kind, name in ((bool, 'bool'), (int, 'int'), (float, 'float'), ((dict, list), 'json')):
+        if isinstance(value, kind):
+            return name
+    return 'string'
+
+
+def _same_setting(old: str, new: str, value_type) -> bool:
+    """'1.0' and '1', or 'True' and 'true', are not a change."""
+    if old == new:
+        return True
+    try:
+        if _serialize_setting_value(old, value_type) == new:
+            return True
+    except (ValueError, TypeError):
+        pass
+    try:  # lists and objects: spacing is not a change either
+        parsed = json.loads(new)
+        return isinstance(parsed, (list, dict)) and json.loads(old) == parsed
+    except (ValueError, TypeError):
+        return False
+
+
+_SECRET_MASK = '********'
+
+
+def _is_secret_key(key: str) -> bool:
+    """Settings whose value is a credential, or a URL that usually carries one."""
+    k = (key or '').lower()
+    return ('rpc_url' in k or 'webhook' in k
+            or k.endswith(('_token', '_secret', 'password', 'private_key', 'api_key')))
+
+
+def _mask_setting(key: str, value):
+    return _SECRET_MASK if value and _is_secret_key(key) else value
 
 
 # Keys whose flip can enable live capital movement. The generic settings UI
@@ -158,7 +233,8 @@ def _serialize_setting_value(value, value_type) -> str:
 _DANGER_KEY_PATTERNS = (
     'shadow_mode', 'live_execution_enabled', 'autopilot', 'dry_run',
     'live_enabled', 'pumpfun_live_enabled', 'auto_apply_enabled',
-    'testnet', 'safety_check_enabled',
+    'testnet', 'safety_check_enabled', 'auto_promote', 'premium_selling_enabled',
+    'private_send_enabled', 'sniper_evm_enabled', 'block_unverified_contracts',
 )
 
 
@@ -167,85 +243,14 @@ def _is_danger_key(key: str) -> bool:
     return any(p in k for p in _DANGER_KEY_PATTERNS)
 
 
-# ===== CSRF (dashboard-local hardening of auth/csrf.py, MB-27) =====
-# Same double-submit-cookie pattern and security floor as
-# auth.csrf.csrf_middleware_factory, with the three operational bugs that
-# broke settings saves ("the token issue") fixed:
-#   1. The old cookie was Secure by default (DASHBOARD_HTTPS default
-#      'true'), so over plain-HTTP deployments the browser NEVER stored
-#      csrf_token -> JS had no token to echo -> every POST 403'd.
-#      Now Secure tracks the actual request scheme (honoring
-#      X-Forwarded-Proto behind TLS proxies), with DASHBOARD_HTTPS as an
-#      explicit opt-in override only when set truthy AND the request is
-#      not plain localhost HTTP.
-#   2. max_age was 3600 and never refreshed while present, so any tab open
-#      longer than an hour started failing saves until a full reload.
-#      Now the cookie slides: every response re-sets it for 7 days.
-#   3. Failures returned an opaque 403; now the body carries
-#      {'code': 'csrf'} and GET /api/auth/csrf mints/echoes a token so the
-#      frontend can transparently recover and retry once.
-_CSRF_COOKIE = 'csrf_token'
-_CSRF_HEADER = 'X-CSRF-Token'
-_CSRF_PROTECTED_METHODS = frozenset(('POST', 'PUT', 'DELETE', 'PATCH'))
-_CSRF_EXEMPT_PATHS = frozenset(('/api/auth/login', '/api/auth/logout'))
-_CSRF_EXEMPT_PREFIXES = ('/socket.io/',)
-_CSRF_MAX_AGE = 7 * 24 * 3600
+# The loss breaker and the rules a module must meet before it may trade live.
+_GUARD_CONFIG_TYPES = frozenset(('capital_guard', 'live_gate_config'))
 
 
-def _csrf_cookie_secure(request: web.Request) -> bool:
-    """Secure flag must match how the operator actually reaches the
-    dashboard, otherwise the browser silently drops the cookie."""
-    try:
-        if request.secure:
-            return True
-        fwd = (request.headers.get('X-Forwarded-Proto') or '').lower()
-        if 'https' in fwd:
-            return True
-    except Exception:
-        pass
-    return False
-
-
-async def dashboard_csrf_middleware(app: web.Application, handler):
-    async def middleware(request: web.Request):
-        import secrets as _secrets
-        method = request.method.upper()
-        path = request.path
-        is_exempt = (
-            path in _CSRF_EXEMPT_PATHS
-            or any(path.startswith(p) for p in _CSRF_EXEMPT_PREFIXES)
-        )
-        if method in _CSRF_PROTECTED_METHODS and not is_exempt:
-            cookie_token = request.cookies.get(_CSRF_COOKIE)
-            header_token = request.headers.get(_CSRF_HEADER)
-            if not cookie_token or not header_token or not _secrets.compare_digest(
-                cookie_token, header_token
-            ):
-                return web.json_response(
-                    {'error': 'CSRF token missing or invalid', 'code': 'csrf'},
-                    status=403,
-                )
-
-        response = await handler(request)
-
-        # Issue-or-slide: always make sure the client leaves with a live
-        # cookie. Reuse the existing token so concurrent tabs stay valid.
-        try:
-            if hasattr(response, 'set_cookie'):
-                token = request.cookies.get(_CSRF_COOKIE) or _secrets.token_urlsafe(32)
-                response.set_cookie(
-                    _CSRF_COOKIE,
-                    token,
-                    httponly=False,  # JS must read it to echo the header
-                    secure=_csrf_cookie_secure(request),
-                    samesite='Lax',
-                    max_age=_CSRF_MAX_AGE,
-                )
-        except Exception:
-            pass  # never let cookie maintenance break a response
-        return response
-
-    return middleware
+def _needs_admin(config_type: str, key: str) -> bool:
+    """Also where data and keys are sent (hosts), and whose trades are copied."""
+    return (_is_danger_key(key) or config_type in _GUARD_CONFIG_TYPES or _is_secret_key(key)
+            or key.lower().endswith('_url') or key == 'target_wallets')
 
 
 class _HttpParseNoiseFilter(logging.Filter):
@@ -332,6 +337,13 @@ def _iso_utc(dt) -> str:
         return str(dt)
 
 
+def _module_call_error(module: str, e: Exception) -> str:
+    """A timeout is not a failure: the order may still go through."""
+    if isinstance(e, asyncio.TimeoutError):
+        return f'{module} did not answer in time. The request may still be carried out: check the position first.'
+    return f'{module} module not available ({type(e).__name__})'
+
+
 def _as_utc(dt):
     """Normalise a datetime to tz-aware UTC for safe comparison/subtraction.
 
@@ -405,9 +417,51 @@ def get_solana_token_name(address: str) -> str:
     return address
 
 
+def _clean_error_fields(obj):
+    """Redact credentials in the free-text error fields of an API body.
+    Exceptions from HTTP clients and drivers often quote the full URL."""
+    if isinstance(obj, dict):
+        return {k: (redact_secrets(v) if isinstance(v, str) and k in _ERROR_FIELDS
+                    else _clean_error_fields(v)) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_clean_error_fields(v) for v in obj]
+    return obj
+
+
+_ERROR_FIELDS = frozenset(('error', 'errors', 'note', 'detail', 'details', 'last_error', 'stderr'))
+_NON_FINITE = re.compile(rb'\bNaN\b|\bInfinity\b')
+
+
+# aiohttp's own default lets one stuck module hold a request for 5 minutes.
+_HTTP_TIMEOUT = aiohttp.ClientTimeout(total=30)
+
+
+def _clean_api_response(request: web.Request, response: web.StreamResponse) -> web.StreamResponse:
+    """Last line of defence for every JSON body: valid JSON (browsers reject
+    NaN), and no credential inside an error text."""
+    if (response.prepared or not isinstance(response, web.Response)
+            or response.content_type != 'application/json' or not isinstance(response.body, bytes)):
+        return response
+    failed = response.status >= 400 or b'"error' in response.body or b'"note"' in response.body
+    non_finite = _NON_FINITE.search(response.body)
+    if not failed and not non_finite:
+        return response
+    try:
+        body = json.loads(response.body)
+    except ValueError:
+        return response
+    if response.status == 500 and isinstance(body, dict):
+        logger.warning(f"{request.method} {request.path} -> {response.status}: "
+                       f"{redact_secrets(str(body.get('error')))[:300]}")
+        body['error'] = 'Internal server error'
+    response.body = _json_dumps_nan_safe(_clean_error_fields(body)).encode()
+    return response
+
+
 class DashboardEndpoints:
     """Enhanced dashboard with comprehensive features"""
-    
+    SNIPER_CLOSE_WAIT_S = 15
+
     def __init__(self,
                  host: str = "0.0.0.0",
                  port: int = 8080,
@@ -446,10 +500,10 @@ class DashboardEndpoints:
         # RPC/API Pool Engine
         self.pool_engine = pool_engine
 
+        self._audit_user_is_text: Optional[bool] = None
+
         # Cached SOL/USD price for SOL-denominated PnL display. CoinGecko
-        # is hit lazily on first read and cached for 60s. Falls back to
-        # 200.0 (mid-range approximation) on network failure so the
-        # dashboard never errors. Replaces two hardcoded $200.0 sites.
+        # is hit lazily on first read and cached for 60s.
         self._sol_usd_cache: float = 0.0
         self._sol_usd_cached_at: datetime = datetime.min
 
@@ -468,29 +522,36 @@ class DashboardEndpoints:
         # (sniper / arbitrage) that have their own dashboards, downsample
         # time-series to <=500 points, and cache the assembled response for
         # 45s keyed on (since_days, granularity).
-        self._charts_cache: Dict[tuple, tuple] = {}
-        self._charts_cache_ttl_s: int = 45
 
-        # Authentication
-        self.auth_service = None
-        self.auth_enabled = False
+        # Registered here, not at startup: whatever fails later, no route is
+        # ever reachable without a session. Without a database the service
+        # answers "unavailable" and everything stays closed.
+        self.auth_service = AuthService(self.db_pool)
 
-        # Web application
-        self.app = web.Application()
-        # MB-26: tighten Socket.IO CORS — was '*' (any origin); now env-gated allowlist.
-        # Wave-F6: the SAME allowlist now also drives the aiohttp-cors layer
-        # in _setup_routes (which still had wildcard+credentials — finding #5).
-        _ws_allowed = [
-            o.strip()
-            for o in os.getenv('DASHBOARD_CORS_ORIGINS', 'http://localhost:8080').split(',')
-            if o.strip()
+        self.app = web.Application(middlewares=[
+            self.error_handler_middleware,
+            auth_middleware_factory,
+            session_cookie_refresh_middleware,
+            csrf_middleware_factory,
+        ])
+        self.app['auth_service'] = self.auth_service
+        self.app.on_response_prepare.append(add_security_headers)
+        AuthRoutes(self.app, self.auth_service)
+
+        # Other origins that may call the API with the user's cookie. None by
+        # default: the dashboard's own pages are same-origin. '*' is refused.
+        self._cors_allowed_origins = [
+            o.strip() for o in os.getenv('DASHBOARD_CORS_ORIGINS', '').split(',')
+            if o.strip() and o.strip() != '*'
         ]
-        self._cors_allowed_origins = _ws_allowed
         self.sio = socketio.AsyncServer(
             async_mode='aiohttp',
-            cors_allowed_origins=_ws_allowed,
+            # None means same-origin; an explicit list replaces that rule.
+            cors_allowed_origins=self._cors_allowed_origins or None,
         )
         self.sio.attach(self.app)
+        self._sio_sessions: Dict[str, str] = {}
+        self._broadcast_task: Optional[asyncio.Task] = None
 
         # Template engine
         self.jinja_env = Environment(
@@ -522,7 +583,7 @@ class DashboardEndpoints:
         self._wallet_cache = {}
         self._wallet_cache_time = None
         self._wallet_cache_ttl = 60  # Cache for 60 seconds
-        self._price_cache = {'ETH': 3500, 'BNB': 600, 'MATIC': 0.80, 'SOL': 200}
+        self._price_cache = {'ETH': 0, 'BNB': 0, 'MATIC': 0, 'SOL': 0}  # 0 = not known yet
         self._price_cache_time = None
 
         # ========== SIMULATOR DATA CACHING ==========
@@ -530,17 +591,13 @@ class DashboardEndpoints:
         self._simulator_cache = None
         self._simulator_cache_time = None
         self._simulator_cache_ttl = 3  # Cache for 3 seconds
+        self._ml_training = False
 
         # Setup routes
         self._setup_routes()
         self._setup_socketio()
 
-        # Setup module routes if module manager available
-        if self.module_manager:
-            self._setup_module_routes()
-        else:
-            # Register fallback routes for module pages when module_manager is not available
-            self._setup_fallback_module_routes()
+        self._setup_fallback_module_routes()
 
         # Setup analytics routes. Previously gated on analytics_engine
         # being non-None, which meant the dashboard subprocess (which
@@ -565,152 +622,31 @@ class DashboardEndpoints:
         # Register startup handler for auth initialization
         self.app.on_startup.append(self._on_startup)
 
-        # Start update tasks
-        asyncio.create_task(self._broadcast_loop())
-
-        # In-memory storage for backtests
-        self.backtests = {}
-
     async def routes_debug_endpoint(self, request):
-        """Diagnostic: dump every registered route. Wrapped in an
-        outer try/except BaseException so a regression here never
-        cascades to a 500 from the error_handler_middleware."""
-        import traceback as _tb
-        try:
-            return await self._routes_debug_inner(request)
-        except BaseException as e:
-            tb_str = ''.join(_tb.format_exception(type(e), e, e.__traceback__))[-1500:]
-            try:
-                logger.error(
-                    f"routes_debug_endpoint outer catch: "
-                    f"{type(e).__name__}: {e}\n{tb_str}"
-                )
-            except Exception:
-                pass
-            return web.json_response(
-                {'error': f'{type(e).__name__}: {e}', 'traceback': tb_str},
-                status=200,
-            )
-
-    async def _routes_debug_inner(self, request):
-        def _safe(obj, attr=None, default='?'):
-            try:
-                if attr:
-                    val = getattr(obj, attr, None)
-                    if val is None:
-                        return default
-                    return str(val)
-                return str(obj)
-            except BaseException:
-                return default
-        rows = []
-        loop_error = None
-        try:
-            for r in self.app.router.routes():
-                try:
-                    method = _safe(r, 'method')
-                    resource = getattr(r, 'resource', None)
-                    path = _safe(resource, 'canonical') if resource is not None else _safe(r)
-                    handler_name = '?'
-                    try:
-                        h = getattr(r, 'handler', None)
-                        if h is not None:
-                            handler_name = _safe(h, '__name__')
-                            if handler_name == '?':
-                                handler_name = _safe(h)
-                    except BaseException:
-                        handler_name = '?'
-                    rows.append({'method': method, 'path': path, 'handler': handler_name})
-                except BaseException as e:
-                    rows.append({'error': f'{type(e).__name__}: {e}'[:120]})
-        except BaseException as e:
-            loop_error = f'{type(e).__name__}: {e}'
-
-        try:
-            payload = {'count': len(rows), 'routes': rows}
-            if loop_error:
-                payload['iter_error'] = loop_error
-            return web.json_response(payload)
-        except BaseException as e:
-            # Fall back to a plain text response so we still get SOMETHING
-            # back; also log so operators can see the underlying cause.
-            logger.error(
-                f"routes_debug_endpoint json_response failed: "
-                f"{type(e).__name__}: {e}",
-                exc_info=True,
-            )
-            try:
-                return web.Response(
-                    text=(
-                        '{"error":"json_response failed",'
-                        f'"exception":"{type(e).__name__}",'
-                        f'"count":{len(rows)}}}'
-                    ),
-                    content_type='application/json',
-                    status=200,
-                )
-            except BaseException:
-                return web.Response(text='{"error":"all serialization failed"}',
-                                    content_type='application/json', status=200)
+        """List every registered route."""
+        rows = [{
+            'method': route.method,
+            'path': route.resource.canonical if route.resource else str(route),
+            'handler': getattr(route.handler, '__name__', str(route.handler)),
+        } for route in self.app.router.routes()]
+        return web.json_response({'count': len(rows), 'routes': rows})
 
     async def health_endpoint(self, request):
-        """Public health endpoint — never raises, never 500s.
-
-        The error_handler_middleware turns any uncaught exception into
-        a plain 500 response with body "Internal Server Error", which
-        breaks Docker healthchecks and external monitors. We catch
-        EVERYTHING here, including BaseException, and always return
-        a JSON response with HTTP 200 so the contract stays stable.
-        """
-        out = {'status': 'healthy', 'service': 'claudedex-dashboard'}
-        try:
-            out['time'] = datetime.now().isoformat()
-        except BaseException as e:
-            out['time_error'] = f'{type(e).__name__}'
-
-        try:
-            out['git_sha'] = self._get_git_sha_cached()
-        except BaseException:
-            out['git_sha'] = ''
-
-        # Probe DB if available. Try every plausible pool reference; if
-        # any single accessor raises (e.g. AttributeError on a
-        # half-initialized db_manager), capture and move on.
-        pool = None
-        for accessor in (
-            lambda: self.db.pool if (getattr(self, 'db', None) and getattr(self.db, 'pool', None)) else None,
-            lambda: getattr(self, 'db_pool', None),
-        ):
-            try:
-                p = accessor()
-                if p is not None:
-                    pool = p
-                    break
-            except BaseException:
-                continue
-
-        if pool is not None:
-            try:
-                async with pool.acquire() as conn:
-                    await conn.fetchval('SELECT 1')
-                out['db'] = 'reachable'
-            except BaseException as e:
-                out['status'] = 'degraded'
-                out['db'] = f'error: {type(e).__name__}: {e}'[:200]
-        else:
+        """Public liveness endpoint, always HTTP 200: Docker restarts the
+        container on anything else, and a restart does not repair a database."""
+        out = {'status': 'healthy', 'service': 'claudedex-dashboard',
+               'time': _iso_utc(datetime.now(timezone.utc)), 'git_sha': self._get_git_sha_cached()}
+        pool = getattr(self.db, 'pool', None) or self.db_pool
+        if pool is None:
             out['db'] = 'unavailable'
-
-        # web.json_response must not raise on this dict (all strings).
-        # If somehow it does, wrap once more.
-        try:
-            return web.json_response(out)
-        except BaseException as e:
-            logger.error(f"health_endpoint json_response failed: {e}", exc_info=True)
-            return web.Response(
-                text=f'{{"status":"degraded","error":"json_response: {type(e).__name__}"}}',
-                content_type='application/json',
-                status=200,
-            )
+        else:
+            try:
+                await asyncio.wait_for(pool.fetchval('SELECT 1'), timeout=3)
+                out['db'] = 'reachable'
+            except Exception as e:
+                logger.warning(f"Health check: database not reachable: {type(e).__name__}")
+                out.update(status='degraded', db='unreachable')
+        return web.json_response(out)
 
     def _get_git_sha_cached(self) -> str:
         """Return short git SHA (first 7 chars) of HEAD or '' on failure.
@@ -738,15 +674,14 @@ class DashboardEndpoints:
     async def _get_sol_usd_price(self) -> float:
         """Return a recently cached SOL/USD price (60s TTL) for converting
         SOL-denominated PnL to USD in dashboard surfaces. Hits CoinGecko
-        on cache miss; falls back to 200.0 on network failure so the
-        dashboard never raises. Replaces hardcoded 200.0 sentinels."""
+        on cache miss; the last known price, or 0.0 (unknown), on failure."""
         now = datetime.now()
         if self._sol_usd_cache > 0 and (now - self._sol_usd_cached_at).total_seconds() < 60:
             return self._sol_usd_cache
         try:
             import aiohttp
             url = 'https://api.coingecko.com/api/v3/simple/price?ids=solana&vs_currencies=usd'
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                 async with session.get(url, timeout=3) as resp:
                     if resp.status == 200:
                         data = await resp.json()
@@ -756,9 +691,8 @@ class DashboardEndpoints:
                             self._sol_usd_cached_at = now
                             return price
         except Exception as e:
-            logger.debug(f"_get_sol_usd_price fallback to 200.0: {e}")
-        # Last-known cached value beats the 200 fallback if we have one
-        return self._sol_usd_cache if self._sol_usd_cache > 0 else 200.0
+            logger.debug(f"SOL price lookup failed: {e}")
+        return self._sol_usd_cache
 
     async def _get_token_prices_usd(self, mints: list, ttl_s: int = 30) -> dict:
         """Batch-fetch USD prices for a set of token mints via Jupiter
@@ -979,234 +913,41 @@ class DashboardEndpoints:
         return obj
 
     async def _on_startup(self, app):
-        """Called when app starts - initialize auth system and Pool Engine before serving requests"""
-        try:
-            logger.info("=" * 80)
-            logger.info("🚀 APP STARTUP HANDLER CALLED")
-            logger.info("=" * 80)
+        """Finish what needs a running loop or the database. Must not raise:
+        the DEX process embeds this dashboard and would go down with it."""
+        db_pool = getattr(self.db, 'pool', None) or self.db_pool
+        self.auth_service.db_pool = db_pool
+        if db_pool is None:
+            logger.error("Dashboard has no database: every page stays locked until it connects")
 
-            # Initialize authentication system
-            logger.info("Initializing authentication system...")
-            await self._initialize_auth_async()
-
-            # Initialize Pool Engine if not already initialized
-            if self.pool_engine and not getattr(self.pool_engine, 'initialized', False):
-                logger.info("Initializing Pool Engine...")
-                try:
-                    db_pool = None
-                    if hasattr(self, 'db') and hasattr(self.db, 'pool'):
-                        db_pool = self.db.pool
-                    await self.pool_engine.initialize(db_pool)
-                    # Update routes handler
-                    if hasattr(self, '_rpc_pool_routes'):
-                        await self._rpc_pool_routes.set_pool_engine(self.pool_engine)
-                    logger.info("✅ Pool Engine initialized successfully")
-                except Exception as pe:
-                    logger.error(f"Failed to initialize Pool Engine: {pe}", exc_info=True)
-            elif not self.pool_engine:
-                logger.warning("⚠️ Pool Engine not available - RPC config page will have limited functionality")
-
-            # Setup credentials routes NOW (after database is confirmed ready)
-            # This is done here instead of __init__ to ensure db_pool is available
-            logger.info("Setting up Credentials Management routes (with confirmed db_pool)...")
-            db_pool = None
-            if hasattr(self, 'db') and hasattr(self.db, 'pool') and self.db.pool:
-                db_pool = self.db.pool
-                logger.info(f"✅ Database pool available for credentials routes: {db_pool is not None}")
-            else:
-                logger.warning("⚠️ Database pool not available - credentials will use fallback mode")
-
-            # Now setup the credentials routes with the confirmed db_pool
-            self._setup_credentials_routes(db_pool=db_pool)
-            logger.info("✅ Credentials Management routes initialized with database connection")
-
-            # Wave-F6 RBAC: route-authorization self-test. Runs after ALL
-            # route registration (credentials routes land just above) and
-            # loudly lists any mutating route that lacks an explicit
-            # admin/operator gate — those rely solely on session auth +
-            # the VIEWER write-floor in auth.middleware.
+        if self.pool_engine and not getattr(self.pool_engine, 'initialized', False):
             try:
-                from auth.route_authz import log_route_authz_report
-                log_route_authz_report(self.app, logger)
-            except Exception as authz_err:
-                logger.error(f"Route-authz self-test unavailable: {authz_err}")
+                await self.pool_engine.initialize(db_pool)
+                await self._rpc_pool_routes.set_pool_engine(self.pool_engine)
+            except Exception as e:
+                logger.error(f"Failed to initialize Pool Engine: {e}", exc_info=True)
 
-        except Exception as e:
-            logger.error(f"❌ CRITICAL: Startup handler failed: {e}", exc_info=True)
-
-    async def _initialize_auth_async(self):
-        """Initialize authentication system asynchronously"""
-        logger.info("📍 Starting auth initialization...")
-
-        if not AUTH_AVAILABLE:
-            logger.error("❌ Authentication system not available - bcrypt/pyotp not installed")
-            logger.error("   Install required packages: pip install bcrypt pyotp")
-            logger.error("   SECURITY WARNING: Dashboard will be UNSECURED!")
-            return
-
-        logger.info(f"✅ Auth modules available (bcrypt, pyotp)")
-
-        # Wait for database to be ready (with retries)
-        max_retries = 10
-        retry_delay = 1
-
-        logger.info(f"🔍 Checking database connection...")
-        logger.info(f"   self.db = {self.db}")
-        logger.info(f"   self.db type = {type(self.db)}")
-
-        if self.db:
-            logger.info(f"   hasattr(pool) = {hasattr(self.db, 'pool')}")
-            if hasattr(self.db, 'pool'):
-                logger.info(f"   self.db.pool = {self.db.pool}")
-
-        for attempt in range(max_retries):
-            if self.db and hasattr(self.db, 'pool') and self.db.pool:
-                logger.info(f"✅ Database connection ready (attempt {attempt + 1}/{max_retries})")
-                break
-
-            logger.warning(f"⏳ Waiting for database connection... (attempt {attempt + 1}/{max_retries})")
-            logger.warning(f"   DB status: self.db={bool(self.db)}, has pool={hasattr(self.db, 'pool') if self.db else False}, pool={getattr(self.db, 'pool', None) if self.db else None}")
-            await asyncio.sleep(retry_delay)
-        else:
-            logger.error("❌ Database not available after retries - CANNOT INITIALIZE AUTH")
-            logger.error("   SECURITY WARNING: Dashboard will be UNSECURED!")
-            logger.error(f"   Final DB state: {self.db}")
-            return
-
+        # Needs the connected pool, so it cannot run in __init__.
         try:
-            logger.info("🔐 Initializing authentication system...")
-            logger.info(f"   Database pool: {self.db.pool}")
-
-            # Create auth service
-            logger.info("   Creating AuthService...")
-            self.auth_service = AuthService(
-                db_pool=self.db.pool,
-                session_timeout=3600,  # 1 hour
-                max_failed_attempts=5
-            )
-            logger.info("   ✅ AuthService created")
-
-            # Store in app for middleware access
-            self.app['auth_service'] = self.auth_service
-            logger.info("   ✅ Auth service stored in app")
-
-            # Setup auth routes
-            logger.info("   Setting up auth routes...")
-            AuthRoutes(self.app, self.auth_service)
-            logger.info("   ✅ Auth routes registered")
-
-            # Add auth middleware at beginning of middleware stack
-            # Check if already added to avoid duplicates
-            logger.info("   Checking middleware stack...")
-            middleware_names = [m.__name__ if hasattr(m, '__name__') else str(m) for m in self.app.middlewares]
-            logger.info(f"   Current middlewares: {middleware_names}")
-
-            if 'middleware' not in middleware_names:
-                self.app.middlewares.insert(0, auth_middleware_factory)
-                logger.info("   ✅ Auth middleware registered")
-            else:
-                logger.info("   ⚠️  Auth middleware already registered")
-
-            # MB-27: CSRF runs after auth (auth establishes the session; CSRF
-            # then validates that mutating requests carry a matching token).
-            # Uses the dashboard-local middleware (scheme-aware Secure flag,
-            # sliding 7-day cookie, recoverable 403s) — see
-            # dashboard_csrf_middleware above for why auth.csrf's factory
-            # broke saves over plain HTTP / long-lived tabs.
-            csrf_names = [
-                getattr(m, '__name__', str(m)) for m in self.app.middlewares
-            ]
-            if not any('csrf' in n for n in csrf_names):
-                self.app.middlewares.append(dashboard_csrf_middleware)
-                logger.info("   ✅ CSRF middleware registered (dashboard-local)")
-
-            self.auth_enabled = True
-
-            logger.info("=" * 80)
-            logger.info("✅ AUTHENTICATION SYSTEM ACTIVE")
-            logger.info(f"   Login URL: http://{self.host}:{self.port}/login")
-            logger.info("   ⚠️  CHANGE PASSWORD IMMEDIATELY AFTER FIRST LOGIN!")
-            logger.info("=" * 80)
-
+            self._setup_credentials_routes(db_pool=db_pool)
         except Exception as e:
-            logger.error(f"❌ Failed to initialize authentication system: {e}", exc_info=True)
-            logger.error(f"   Error type: {type(e).__name__}")
-            logger.error(f"   Error details: {str(e)}")
-            logger.error("   SECURITY WARNING: Dashboard will be UNSECURED!")
-            self.auth_enabled = False
+            logger.error(f"Credentials routes unavailable: {e}", exc_info=True)
 
-    async def login_placeholder(self, request):
-        """Temporary login page shown while auth system initializes"""
-        html = """
-        <!DOCTYPE html>
-        <html>
-        <head>
-            <title>Loading...</title>
-            <style>
-                body {
-                    font-family: Arial, sans-serif;
-                    display: flex;
-                    justify-content: center;
-                    align-items: center;
-                    height: 100vh;
-                    margin: 0;
-                    background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-                }
-                .message {
-                    background: white;
-                    padding: 40px;
-                    border-radius: 10px;
-                    box-shadow: 0 10px 40px rgba(0,0,0,0.2);
-                    text-align: center;
-                }
-                .spinner {
-                    border: 4px solid #f3f3f3;
-                    border-top: 4px solid #667eea;
-                    border-radius: 50%;
-                    width: 40px;
-                    height: 40px;
-                    animation: spin 1s linear infinite;
-                    margin: 20px auto;
-                }
-                @keyframes spin {
-                    0% { transform: rotate(0deg); }
-                    100% { transform: rotate(360deg); }
-                }
-            </style>
-            <meta http-equiv="refresh" content="3">
-        </head>
-        <body>
-            <div class="message">
-                <div class="spinner"></div>
-                <h2>Authentication System Loading...</h2>
-                <p>Please wait while we initialize the security system.</p>
-                <p><small>This page will refresh automatically.</small></p>
-            </div>
-        </body>
-        </html>
-        """
-        return web.Response(text=html, content_type='text/html')
+        log_route_authz_report(self.app, logger)
+        self._broadcast_task = asyncio.create_task(self._broadcast_loop(), name='dashboard-broadcast')
 
     def _setup_routes(self):
         """Setup all routes"""
 
-        # ✅ ADD: Add error handling middleware FIRST
-        self.app.middlewares.append(self.error_handler_middleware)
-
         # Static files
         self.app.router.add_static('/static', 'dashboard/static', name='static')
-
-        # ⚠️ Auth routes (including /login) will be added during startup (see _on_startup handler)
-        # This ensures the login route is available when the app serves requests
 
         # /health — public, unauthenticated. Docker healthcheck and
         # scripts/health_check.py expect it; previously missing so the
         # checks always 404'd. Returns JSON with current git SHA when
         # available so operators can identify which build is running.
         self.app.router.add_get('/health', self.health_endpoint)
-        # Diagnostic: lists every registered route so we can confirm
-        # the /health binding made it into the routing table. Public
-        # (not auth-gated) because it reveals only paths, not data.
+        # Lists every registered route.
         self.app.router.add_get('/__routes__', self.routes_debug_endpoint)
 
         # Pages - all will be protected by auth middleware if enabled
@@ -1290,7 +1031,6 @@ class DashboardEndpoints:
         self.app.router.add_post('/api/arbitrage/settings', require_auth(require_operator(self.api_save_arbitrage_settings)))
         self.app.router.add_get('/api/arbitrage/trading/status', self.api_arbitrage_trading_status)
         self.app.router.add_post('/api/arbitrage/trading/unblock', require_auth(require_operator(self.api_arbitrage_trading_unblock)))
-        self.app.router.add_post('/api/arbitrage/reconcile', require_auth(require_operator(self.api_reconcile_arbitrage_trades)))
         # Wave-3: per-chain hourly gas-spend tile (reads
         # arbitrage_runtime_stats persisted by EVMArbitrageEngine).
         self.app.router.add_get('/api/arbitrage/gas-spend', self.api_get_arbitrage_gas_spend)
@@ -1344,31 +1084,19 @@ class DashboardEndpoints:
         self.app.router.add_get('/api/telegram/settings', self.api_get_telegram_settings)
         self.app.router.add_post('/api/telegram/settings', require_auth(require_operator(self.api_save_telegram_settings)))
 
-        # API - Full Dashboard Charts
-        self.app.router.add_get('/api/dashboard/charts/full', self.api_get_full_dashboard_charts)
-
         # API - Simulator
         self.app.router.add_get('/api/simulator/data', self.api_simulator_data)
         self.app.router.add_get('/api/simulator/export', self.api_simulator_export)
 
         # API - Bot control (MB-28: admin-gate state-changing routes; status is read-only)
-        # Start/Stop/Restart are NOT registered here — they were taking
-        # precedence over module_routes.bot_{start,stop,restart} which
-        # operate on the full subprocess set. The engine-only handlers
-        # below acted on self.engine (DEX-only), so the user's "Start
-        # Bot" button only restarted DEX. Audit agent 3 caught this.
-        # ModuleRoutes.setup_routes (called from _setup_module_routes)
-        # owns these endpoints now.
-        # Kept here:
-        #  /api/bot/emergency_exit (underscore) for legacy callers — the
-        #    hyphen form /api/bot/emergency-exit is the canonical path
-        #    that module_routes registers separately.
-        #  /api/bot/status — read-only, no module_routes counterpart.
-        self.app.router.add_post('/api/bot/emergency_exit', require_auth(require_admin(self.api_emergency_exit)))
+        for path, handler in (
+            ('/api/bot/emergency-exit', self.api_emergency_exit),
+            ('/api/bot/start', self.api_bot_start),
+            ('/api/bot/stop', self.api_bot_stop),
+            ('/api/bot/restart', self.api_bot_restart),
+        ):
+            self.app.router.add_post(path, require_auth(require_admin(handler)))
         self.app.router.add_get('/api/bot/status', require_auth(self.api_bot_status))
-
-        # API - DEX Trading cleanup/reconciliation
-        self.app.router.add_post('/api/dex/reconcile', require_auth(require_operator(self.api_reconcile_dex_positions)))
 
         # API - Settings
         self.app.router.add_get('/api/auth/csrf', self.api_get_csrf_token)
@@ -1439,9 +1167,6 @@ class DashboardEndpoints:
         self.app.router.add_get('/api/polymarket/trades', self.api_polymarket_trades)
         self.app.router.add_get('/api/polymarket/positions', self.api_polymarket_positions)
         self.app.router.add_get('/api/polymarket/performance', self.api_polymarket_performance)
-        # Polymarket dedicated pages. Registered unconditionally (not in the
-        # fallback branch): monitoring/module_routes.py has no polymarket
-        # pages, so there is no collision in either branch.
         self.app.router.add_get('/polymarket/dashboard', self._polymarket_dashboard_page)
         self.app.router.add_get('/polymarket/markets', self._polymarket_markets_page)
         self.app.router.add_get('/polymarket/signals', self._polymarket_signals_page)
@@ -1460,73 +1185,34 @@ class DashboardEndpoints:
         self.app.router.add_get('/api/reports/custom', self.api_custom_report)
         
         # API - Backtesting
-        self.app.router.add_post('/api/backtest/run', require_auth(require_operator(self.api_run_backtest)))
-        self.app.router.add_get('/api/backtest/results/{test_id}', self.api_backtest_results)
-        self.app.router.add_get('/api/backtest/results/{test_id}/export', self.api_backtest_export)
         
         # API - Strategy
-        self.app.router.add_get('/api/strategy/parameters', self.api_get_strategy_params)
-        self.app.router.add_post('/api/strategy/parameters', require_auth(require_operator(self.api_update_strategy_params)))
         
         # API - Portfolio Trading Block Management
         self.app.router.add_get('/api/portfolio/block-status', self.api_get_block_status)
         self.app.router.add_post('/api/portfolio/reset-block', require_auth(require_operator(self.api_reset_block)))
-
-        # SSE for real-time updates
-        self.app.router.add_get('/api/stream', self.sse_handler)
 
         # ML Training API endpoints (Wave-F6: admin — retraining swaps the
         # live model artifacts every strategy scores with)
         self.app.router.add_post('/api/ml/train', require_auth(require_admin(self.api_ml_train)))
         self.app.router.add_get('/api/ml/status', self.api_ml_status)
 
-        # Setup CORS - EXCLUDE socket.io routes.
-        # Wave-F6 P0 (adjudication finding #5): was `"*"` with
-        # allow_credentials=True — any website could read authenticated API
-        # responses with the victim's session cookie. Now a per-origin
-        # allowlist from DASHBOARD_CORS_ORIGINS (the same env the Socket.IO
-        # layer uses, MB-26). Wildcard + credentials must NEVER be combined.
+        if not self._cors_allowed_origins:
+            return
         cors = aiohttp_cors.setup(self.app, defaults={
             origin: aiohttp_cors.ResourceOptions(
-                allow_credentials=True,
-                expose_headers="*",
-                allow_headers="*",
-                allow_methods="*"
-            )
+                allow_credentials=True, expose_headers="*", allow_headers="*", allow_methods="*")
             for origin in self._cors_allowed_origins
-            if origin != '*'  # belt-and-braces: never wildcard with credentials
         })
-        
+
         # Add CORS to routes, but skip socket.io routes
         for route in list(self.app.router.routes()):
-            # Skip socket.io routes (they handle CORS internally)
             if not route.resource or '/socket.io/' not in str(route.resource):
                 try:
                     cors.add(route)
-                except ValueError as e:
+                except ValueError:
                     # Skip routes that already have OPTIONS handler
                     logger.debug(f"Skipping CORS for route: {route.resource}")
-
-    def _setup_module_routes(self):
-        """Setup module management routes"""
-        try:
-            from monitoring.module_routes import ModuleRoutes
-
-            logger.info("Setting up module management routes...")
-
-            # Create module routes handler
-            module_routes = ModuleRoutes(
-                module_manager=self.module_manager,
-                jinja_env=self.jinja_env
-            )
-
-            # Setup all module routes
-            module_routes.setup_routes(self.app)
-
-            logger.info("✅ Module management routes initialized")
-
-        except Exception as e:
-            logger.error(f"Failed to setup module routes: {e}", exc_info=True)
 
     def _setup_analytics_routes(self):
         """Setup analytics routes"""
@@ -1541,7 +1227,6 @@ class DashboardEndpoints:
             # analytics_engine (it is constructed without one in
             # modules/dashboard/main_dashboard.py).
             analytics_routes = AnalyticsRoutes(
-                analytics_engine=self.analytics_engine,
                 jinja_env=self.jinja_env,
                 db_manager=getattr(self, 'db', None) or getattr(self, 'db_manager', None),
             )
@@ -1747,7 +1432,6 @@ class DashboardEndpoints:
         self.app.router.add_get('/copytrading/discovery', self._copytrading_discovery)
         self.app.router.add_get('/copytrading/wallets', self._copytrading_wallets)
         self.app.router.add_get('/api/copytrading/wallets', self.api_get_copytrading_wallets)
-        self.app.router.add_post('/api/copytrading/reconcile', require_auth(require_operator(self.api_reconcile_copytrading_trades)))
         # Wave-2 quant rebuild: scored-leader ranking page.
         # /copytrading/leaders renders the top-N rows from
         # copy_leader_scores (migration 023). /api/copytrading/leaders
@@ -1807,6 +1491,7 @@ class DashboardEndpoints:
         self.app.router.add_post('/api/modules/{module}/enable', require_auth(require_admin(self._api_module_enable)))
         self.app.router.add_post('/api/modules/{module}/disable', require_auth(require_admin(self._api_module_disable)))
         self.app.router.add_post('/api/modules/{module}/pause', require_auth(require_admin(self._api_module_pause)))
+        self.app.router.add_post('/api/modules/{module}/resume', require_auth(require_admin(self._api_module_start)))
         self.app.router.add_post('/api/modules/{module}/start', require_auth(require_admin(self._api_module_start)))
         # Phase 3 B1: per-module DRY_RUN toggle. Writes
         # config_settings.<module>_config.dry_run; the module's main
@@ -1874,7 +1559,7 @@ class DashboardEndpoints:
             '/api/circuit-breaker/active', self._api_breaker_active
         )
         self.app.router.add_post(
-            '/api/circuit-breaker/{event_id}/clear',
+            '/api/circuit-breaker/{event_id:[0-9a-fA-F-]{36}}/clear',
             require_auth(require_admin(self._api_breaker_clear)),
         )
 
@@ -1889,7 +1574,7 @@ class DashboardEndpoints:
             '/api/portfolio/allocations/current', self._api_alloc_current
         )
         self.app.router.add_post(
-            '/api/portfolio/allocations/{alloc_id}/approve',
+            '/api/portfolio/allocations/{alloc_id:[0-9a-fA-F-]{36}}/approve',
             require_auth(require_admin(self._api_alloc_approve)),
         )
         self.app.router.add_post(
@@ -1926,11 +1611,11 @@ class DashboardEndpoints:
             '/api/orchestrator/history', self._api_orch_history
         )
         self.app.router.add_post(
-            '/api/orchestrator/recommendations/{rec_id}/approve',
+            '/api/orchestrator/recommendations/{rec_id:[0-9a-fA-F-]{36}}/approve',
             require_auth(require_admin(self._api_orch_approve_rec)),
         )
         self.app.router.add_post(
-            '/api/orchestrator/recommendations/{rec_id}/reject',
+            '/api/orchestrator/recommendations/{rec_id:[0-9a-fA-F-]{36}}/reject',
             require_auth(require_admin(self._api_orch_reject_rec)),
         )
 
@@ -2040,15 +1725,10 @@ class DashboardEndpoints:
         futures_health_data = {}
         solana_health_data = {}
 
-        # Initialize metrics dictionaries BEFORE fetching stats
-        dex_metrics = {'total_trades': 0, 'pnl': 0.0, 'positions': 0, 'win_rate': 0.0}
-        futures_metrics = {'total_trades': 0, 'pnl': 0.0, 'positions': 0, 'win_rate': 0.0}
-        solana_metrics = {'total_trades': 0, 'pnl': 0.0, 'positions': 0, 'win_rate': 0.0}
-
         try:
             futures_port = int(os.getenv('FUTURES_HEALTH_PORT', '8081'))
             logger.info(f"Checking Futures module health at port {futures_port}...")
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                 try:
                     async with session.get(f'http://localhost:{futures_port}/health', timeout=5) as resp:
                         if resp.status == 200:
@@ -2060,34 +1740,15 @@ class DashboardEndpoints:
                 except aiohttp.ClientConnectorError as e:
                     logger.info(f"Futures health check failed (connection refused): {e}")
                 except asyncio.TimeoutError:
-                    logger.warning(f"Futures health check timed out")
+                    logger.warning("Futures health check timed out")
 
-                # Also fetch stats to get metrics
-                if futures_running:
-                    async with session.get(f'http://localhost:{futures_port}/stats', timeout=5) as resp:
-                        if resp.status == 200:
-                            stats_data = await resp.json()
-                            stats = stats_data.get('stats', stats_data)
-                            futures_metrics['total_trades'] = stats.get('total_trades', 0)
-                            futures_metrics['positions'] = stats.get('active_positions', 0)
-                            # Parse PnL which may be a string like "$-0.76"
-                            net_pnl = stats.get('net_pnl', '$0.00')
-                            if isinstance(net_pnl, str):
-                                net_pnl = float(net_pnl.replace('$', '').replace(',', ''))
-                            futures_metrics['pnl'] = net_pnl
-                            # Parse win rate which may be a string like "33.3%"
-                            win_rate = stats.get('win_rate', '0%')
-                            if isinstance(win_rate, str):
-                                win_rate = float(win_rate.replace('%', ''))
-                            futures_metrics['win_rate'] = win_rate
-                            logger.info(f"Futures metrics from stats: {futures_metrics}")
         except Exception as e:
             logger.debug(f"Futures module not reachable: {e}")
 
         try:
             solana_port = int(os.getenv('SOLANA_HEALTH_PORT', '8082'))
             logger.info(f"Checking Solana module health at port {solana_port}...")
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                 try:
                     async with session.get(f'http://localhost:{solana_port}/health', timeout=5) as resp:
                         if resp.status == 200:
@@ -2099,176 +1760,10 @@ class DashboardEndpoints:
                 except aiohttp.ClientConnectorError as e:
                     logger.info(f"Solana health check failed (connection refused): {e}")
                 except asyncio.TimeoutError:
-                    logger.warning(f"Solana health check timed out")
+                    logger.warning("Solana health check timed out")
 
-                # Also fetch stats to get metrics (same as Futures)
-                if solana_running:
-                    async with session.get(f'http://localhost:{solana_port}/stats', timeout=5) as resp:
-                        if resp.status == 200:
-                            stats_data = await resp.json()
-                            stats = stats_data.get('stats', stats_data)
-                            solana_metrics['total_trades'] = stats.get('total_trades', 0)
-                            solana_metrics['positions'] = stats.get('active_positions', 0)
-                            # Parse PnL which may be a string like "0.2881 SOL" or a number
-                            # Solana returns 'total_pnl' formatted as "X.XXXX SOL"
-                            net_pnl = stats.get('total_pnl', stats.get('net_pnl', stats.get('total_pnl_sol', 0)))
-                            if isinstance(net_pnl, str):
-                                # Handle formats like "0.2881 SOL" or "$0.00"
-                                net_pnl = float(net_pnl.replace('$', '').replace(',', '').replace('SOL', '').strip())
-                            solana_metrics['pnl'] = net_pnl
-                            # Parse win rate which may be a string like "66.7%"
-                            win_rate = stats.get('win_rate', '0%')
-                            if isinstance(win_rate, str):
-                                win_rate = float(win_rate.replace('%', ''))
-                            solana_metrics['win_rate'] = win_rate
-                            logger.info(f"Solana metrics from stats: {solana_metrics}")
         except Exception as e:
             logger.debug(f"Solana module not reachable: {e}")
-
-        # Note: dex_metrics, futures_metrics, solana_metrics were already initialized at lines 598-600
-        # and potentially populated from /stats endpoints above. Do NOT reinitialize here.
-        if not futures_running:
-            futures_metrics = {'total_trades': 0, 'pnl': 0.0, 'positions': 0, 'win_rate': 0.0}
-        # solana_metrics was already set above from /stats endpoint if solana is running
-        if not solana_running:
-            solana_metrics = {'total_trades': 0, 'pnl': 0.0, 'positions': 0, 'win_rate': 0.0}
-
-        # Count positions by chain FROM ENGINE (same source as Open Positions API)
-        if self.engine and hasattr(self.engine, 'active_positions') and self.engine.active_positions:
-            try:
-                for token_addr, pos in self.engine.active_positions.items():
-                    chain = (pos.get('chain') or pos.get('network') or 'SOLANA').upper()
-                    # Calculate unrealized P&L from position
-                    entry_price = float(pos.get('entry_price', 0))
-                    current_price = float(pos.get('current_price', entry_price))
-                    amount = float(pos.get('amount', 0))
-                    unrealized_pnl = (current_price - entry_price) * amount
-
-                    if chain == 'SOLANA':
-                        solana_metrics['positions'] += 1
-                        solana_metrics['pnl'] += unrealized_pnl
-                    elif chain in ['ETHEREUM', 'BSC', 'BASE', 'POLYGON', 'ARBITRUM']:
-                        dex_metrics['positions'] += 1
-                        dex_metrics['pnl'] += unrealized_pnl
-
-                logger.info(f"Module metrics from engine positions: DEX={dex_metrics}, Solana={solana_metrics}")
-            except Exception as e:
-                logger.warning(f"Error getting positions from engine: {e}")
-
-        # ALWAYS query database for trade metrics (regardless of health check status)
-        # This ensures we show historical trade data even if modules are offline
-        if self.db and self.db_pool:
-            try:
-                async with self.db_pool.acquire() as conn:
-                    # ==================== DEX TRADES (from 'trades' table) ====================
-                    try:
-                        dex_trades = await conn.fetch("""
-                            SELECT status, profit_loss
-                            FROM trades
-                            WHERE chain NOT IN ('SOLANA', 'SOL')
-                            ORDER BY entry_timestamp DESC
-                            LIMIT 10000
-                        """)
-
-                        if dex_trades:
-                            dex_metrics['total_trades'] = len(dex_trades)
-                            dex_closed = [t for t in dex_trades if t['status'] == 'closed']
-                            dex_wins = [t for t in dex_closed if float(t['profit_loss'] or 0) > 0]
-                            dex_metrics['pnl'] = sum(float(t['profit_loss'] or 0) for t in dex_closed)
-                            dex_metrics['win_rate'] = (len(dex_wins) / len(dex_closed) * 100) if dex_closed else 0
-                            logger.info(f"DEX metrics from DB: trades={dex_metrics['total_trades']}, pnl={dex_metrics['pnl']:.2f}")
-                    except Exception as e:
-                        logger.debug(f"DEX trades query error: {e}")
-
-                    # ==================== FUTURES TRADES (from 'futures_trades' table) ====================
-                    try:
-                        futures_trades = await conn.fetch("""
-                            SELECT net_pnl, exit_reason
-                            FROM futures_trades
-                            ORDER BY exit_time DESC
-                            LIMIT 10000
-                        """)
-
-                        if futures_trades:
-                            futures_metrics['total_trades'] = len(futures_trades)
-                            futures_wins = [t for t in futures_trades if float(t['net_pnl'] or 0) > 0]
-                            futures_metrics['pnl'] = sum(float(t['net_pnl'] or 0) for t in futures_trades)
-                            futures_metrics['win_rate'] = (len(futures_wins) / len(futures_trades) * 100) if futures_trades else 0
-                            logger.info(f"Futures metrics from DB: trades={futures_metrics['total_trades']}, pnl={futures_metrics['pnl']:.2f}")
-                    except Exception as e:
-                        logger.debug(f"futures_trades table error: {e}")
-
-                    # ==================== SOLANA TRADES (from 'solana_trades' table) ====================
-                    # Wave-F5 bug-5: exclude poisoned/voided rows
-                    # (metadata.excluded=true) from PnL/win-rate so a
-                    # wrong-denomination fake can't inflate the aggregate.
-                    try:
-                        solana_trades = await conn.fetch("""
-                            SELECT pnl_sol, exit_reason
-                            FROM solana_trades
-                            WHERE NOT COALESCE((metadata->>'excluded')::boolean, false)
-                            ORDER BY exit_time DESC
-                            LIMIT 10000
-                        """)
-
-                        if solana_trades:
-                            solana_metrics['total_trades'] = len(solana_trades)
-                            solana_wins = [t for t in solana_trades if float(t['pnl_sol'] or 0) > 0]
-                            solana_metrics['pnl'] = sum(float(t['pnl_sol'] or 0) for t in solana_trades)
-                            solana_metrics['win_rate'] = (len(solana_wins) / len(solana_trades) * 100) if solana_trades else 0
-                            logger.info(f"Solana metrics from DB: trades={solana_metrics['total_trades']}, pnl={solana_metrics['pnl']:.4f} SOL")
-                        try:
-                            excl_row = await conn.fetchrow("""
-                                SELECT COUNT(*) AS n FROM solana_trades
-                                WHERE COALESCE((metadata->>'excluded')::boolean, false)
-                            """)
-                            solana_metrics['excluded_trades'] = int(excl_row['n'] or 0) if excl_row else 0
-                        except Exception:
-                            solana_metrics['excluded_trades'] = 0
-                    except Exception as e:
-                        logger.debug(f"solana_trades table error: {e}")
-
-            except Exception as e:
-                logger.error(f"Error getting module metrics from DB: {e}", exc_info=True)
-        else:
-            logger.warning(f"Database not available for module metrics (db={self.db is not None}, pool={self.db_pool is not None})")
-
-        # Get capital allocations from module config files
-        dex_capital = 500.0  # Default
-        futures_capital = 300.0  # Default
-        solana_capital = 400.0  # Default
-
-        try:
-            import yaml
-            config_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'config', 'modules')
-
-            # Read DEX config
-            dex_config_path = os.path.join(config_dir, 'dex_trading.yaml')
-            if os.path.exists(dex_config_path):
-                with open(dex_config_path, 'r') as f:
-                    dex_config = yaml.safe_load(f)
-                    if dex_config and 'capital' in dex_config:
-                        dex_capital = float(dex_config['capital'].get('allocation', 500.0))
-
-            # Read Futures config
-            futures_config_path = os.path.join(config_dir, 'futures_trading.yaml')
-            if os.path.exists(futures_config_path):
-                with open(futures_config_path, 'r') as f:
-                    futures_config = yaml.safe_load(f)
-                    if futures_config and 'capital' in futures_config:
-                        futures_capital = float(futures_config['capital'].get('allocation', 300.0))
-
-            # Read Solana config
-            solana_config_path = os.path.join(config_dir, 'solana_strategies.yaml')
-            if os.path.exists(solana_config_path):
-                with open(solana_config_path, 'r') as f:
-                    solana_config = yaml.safe_load(f)
-                    if solana_config and 'capital' in solana_config:
-                        solana_capital = float(solana_config['capital'].get('allocation', 400.0))
-
-            logger.info(f"Capital from config: DEX=${dex_capital}, Futures=${futures_capital}, Solana=${solana_capital}")
-        except Exception as e:
-            logger.warning(f"Error reading module config files: {e}")
 
         # Determine actual status for each module.
         # FAILURE A/C fix: status string clearly distinguishes
@@ -2339,11 +1834,6 @@ class DashboardEndpoints:
         copytrading_enabled = is_enabled(os.getenv('COPY_TRADING_MODULE_ENABLED', 'false'))
         ai_enabled = is_enabled(os.getenv('AI_MODULE_ENABLED', 'false'))
 
-        sniper_metrics = {'total_trades': 0, 'pnl': 0.0, 'positions': 0, 'win_rate': 0.0}
-        arbitrage_metrics = {'total_trades': 0, 'pnl': 0.0, 'positions': 0, 'win_rate': 0.0}
-        copytrading_metrics = {'total_trades': 0, 'pnl': 0.0, 'positions': 0, 'win_rate': 0.0}
-        ai_metrics = {'total_trades': 0, 'pnl': 0.0, 'positions': 0, 'win_rate': 0.0}
-
         sniper_running = False
         arbitrage_running = False
         copytrading_running = False
@@ -2358,7 +1848,7 @@ class DashboardEndpoints:
         #      updates are mandatory for every engine tick.
         try:
             sniper_port = int(os.getenv('SNIPER_HEALTH_PORT', '8083'))
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                 async with session.get(f'http://localhost:{sniper_port}/health', timeout=3) as resp:
                     if resp.status == 200:
                         sniper_running = True
@@ -2379,7 +1869,7 @@ class DashboardEndpoints:
         # Check Arbitrage module health
         try:
             arb_port = int(os.getenv('ARBITRAGE_HEALTH_PORT', '8084'))
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                 async with session.get(f'http://localhost:{arb_port}/health', timeout=3) as resp:
                     if resp.status == 200:
                         arbitrage_running = True
@@ -2412,7 +1902,7 @@ class DashboardEndpoints:
             # 8085 dex, 8086 advisor, 8087 ai probe-only, 8089 polymarket).
             # DEX stays on 8085 — no redeploy.
             copy_port = int(os.getenv('COPYTRADING_HEALTH_PORT', '8088'))
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                 async with session.get(f'http://localhost:{copy_port}/health', timeout=3) as resp:
                     if resp.status == 200:
                         copytrading_running = True
@@ -2444,7 +1934,7 @@ class DashboardEndpoints:
             # this probe now fails fast and the honest ai_runtime_stats
             # heartbeat below becomes the deciding signal.
             ai_port = int(os.getenv('AI_HEALTH_PORT', '8087'))
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                 async with session.get(f'http://localhost:{ai_port}/health', timeout=3) as resp:
                     if resp.status == 200:
                         ai_running = True
@@ -2494,86 +1984,19 @@ class DashboardEndpoints:
             except Exception:
                 pass
 
-        # Query database for additional module metrics
-        if self.db and self.db_pool:
-            try:
-                async with self.db_pool.acquire() as conn:
-                    # Sniper trades — Wave-11 FIX C: SQL aggregates. Operator
-                    # dashboards were capped at total_trades=10000 because the
-                    # previous code did `SELECT ... LIMIT 10000` then `len()`
-                    # in Python. With ~391K rows in an active deployment the
-                    # cap silently truncated total/positions and biased win_rate
-                    # toward the most-recent 10K. COUNT(*) / SUM / FILTER let
-                    # Postgres do the aggregation — no row-set is materialized
-                    # in the event loop and the numbers reflect the full table.
-                    # Wave-15: add profit_loss_pct filter to exclude legacy absurd rows
-                    try:
-                        srow = await conn.fetchrow("""
-                            SELECT
-                                COUNT(*) FILTER (WHERE status='open') AS positions,
-                                COUNT(*) FILTER (WHERE status='closed'
-                                    AND profit_loss_pct BETWEEN -100 AND 200) AS closed,
-                                COUNT(*) FILTER (WHERE status='closed'
-                                    AND profit_loss_pct BETWEEN -100 AND 200
-                                    AND profit_loss > 0) AS wins,
-                                COALESCE(SUM(profit_loss) FILTER (WHERE status='closed'
-                                    AND profit_loss_pct BETWEEN -100 AND 200), 0) AS pnl
-                            FROM sniper_trades
-                        """)
-                        if srow:
-                            sniper_metrics['positions'] = int(srow['positions'] or 0)
-                            sniper_metrics['pnl'] = float(srow['pnl'] or 0)
-                            closed_n = int(srow['closed'] or 0)
-                            wins_n = int(srow['wins'] or 0)
-                            sniper_metrics['total_trades'] = closed_n
-                            sniper_metrics['win_rate'] = (wins_n / closed_n * 100) if closed_n else 0
-                    except Exception:
-                        pass
+        stats = await fetch_module_stats(self.db_pool) if self.db_pool else {}
 
-                    # Arbitrage trades
-                    try:
-                        arb_trades = await conn.fetch("""
-                            SELECT profit_loss, status FROM arbitrage_trades ORDER BY entry_timestamp DESC LIMIT 10000
-                        """)
-                        if arb_trades:
-                            closed = [t for t in arb_trades if t['status'] == 'closed']
-                            arbitrage_metrics['total_trades'] = len(arb_trades)
-                            arbitrage_metrics['pnl'] = sum(float(t['profit_loss'] or 0) for t in closed)
-                            wins = [t for t in closed if float(t['profit_loss'] or 0) > 0]
-                            arbitrage_metrics['win_rate'] = (len(wins) / len(closed) * 100) if closed else 0
-                    except Exception:
-                        pass
+        def _metrics(module):
+            paper, live = (stats[module][b] for b in ('paper', 'live')) if module in stats else ({}, {})
+            basis = 'live' if live.get('trades') or live.get('open') else 'paper'
+            book = live if basis == 'live' else paper
+            return {'total_trades': book.get('trades', 0), 'pnl': book.get('pnl', 0.0),
+                    'positions': book.get('open', 0), 'win_rate': book.get('win_rate', 0.0),
+                    'basis': basis, 'paper': paper, 'live': live}
 
-                    # Copy Trading trades
-                    try:
-                        copy_trades = await conn.fetch("""
-                            SELECT profit_loss, status FROM copytrading_trades ORDER BY entry_timestamp DESC LIMIT 10000
-                        """)
-                        if copy_trades:
-                            closed = [t for t in copy_trades if t['status'] == 'closed']
-                            copytrading_metrics['total_trades'] = len(copy_trades)
-                            copytrading_metrics['pnl'] = sum(float(t['profit_loss'] or 0) for t in closed)
-                            wins = [t for t in closed if float(t['profit_loss'] or 0) > 0]
-                            copytrading_metrics['win_rate'] = (len(wins) / len(closed) * 100) if closed else 0
-                            copytrading_metrics['positions'] = len([t for t in copy_trades if t['status'] == 'open'])
-                    except Exception:
-                        pass
-
-                    # AI trades
-                    try:
-                        ai_trades = await conn.fetch("""
-                            SELECT profit_loss, status FROM ai_trades ORDER BY entry_timestamp DESC LIMIT 10000
-                        """)
-                        if ai_trades:
-                            closed = [t for t in ai_trades if t['status'] == 'closed']
-                            ai_metrics['total_trades'] = len(ai_trades)
-                            ai_metrics['pnl'] = sum(float(t['profit_loss'] or 0) for t in closed)
-                            wins = [t for t in closed if float(t['profit_loss'] or 0) > 0]
-                            ai_metrics['win_rate'] = (len(wins) / len(closed) * 100) if closed else 0
-                    except Exception:
-                        pass
-            except Exception as e:
-                logger.debug(f"Error fetching additional module metrics: {e}")
+        dex_metrics, futures_metrics, solana_metrics = map(_metrics, ('dex', 'futures', 'solana'))
+        sniper_metrics, arbitrage_metrics = map(_metrics, ('sniper', 'arbitrage'))
+        copytrading_metrics, ai_metrics = map(_metrics, ('copy', 'ai'))
 
         # FAILURE A: reuse the same three-state status string as DEX/Futures/Solana
         # so the dashboard never marks a module RUNNING based on historical
@@ -2634,7 +2057,6 @@ class DashboardEndpoints:
                         'name': 'DEX Trading',
                         'enabled': dex_enabled,
                         'status': dex_status,
-                        'capital': dex_capital,
                         'metrics': dex_metrics,
                         'historical': not dex_enabled,
                         'effective_dry_run': dex_dry,
@@ -2643,7 +2065,6 @@ class DashboardEndpoints:
                         'name': 'Futures Trading',
                         'enabled': futures_enabled,
                         'status': futures_status,
-                        'capital': futures_capital,
                         'metrics': futures_metrics,
                         'health': futures_health_data,
                         'historical': not futures_enabled,
@@ -2662,7 +2083,6 @@ class DashboardEndpoints:
                         'name': 'Solana Strategies',
                         'enabled': solana_enabled,
                         'status': solana_status,
-                        'capital': solana_capital,
                         'metrics': solana_metrics,
                         'health': solana_health_data,
                         'historical': not solana_enabled,
@@ -2672,7 +2092,6 @@ class DashboardEndpoints:
                         'name': 'Sniper',
                         'enabled': sniper_enabled,
                         'status': sniper_status,
-                        'capital': 100.0,
                         'metrics': sniper_metrics,
                         'historical': not sniper_enabled,
                         'effective_dry_run': sniper_dry,
@@ -2681,7 +2100,6 @@ class DashboardEndpoints:
                         'name': 'Arbitrage',
                         'enabled': arbitrage_enabled,
                         'status': arbitrage_status,
-                        'capital': 200.0,
                         'metrics': arbitrage_metrics,
                         'historical': not arbitrage_enabled,
                         'effective_dry_run': arbitrage_dry,
@@ -2690,7 +2108,6 @@ class DashboardEndpoints:
                         'name': 'Copy Trading',
                         'enabled': copytrading_enabled,
                         'status': copytrading_status,
-                        'capital': 100.0,
                         'metrics': copytrading_metrics,
                         'historical': not copytrading_enabled,
                         'effective_dry_run': copytrading_dry,
@@ -2699,7 +2116,6 @@ class DashboardEndpoints:
                         'name': 'AI Analysis',
                         'enabled': ai_enabled,
                         'status': ai_status,
-                        'capital': 100.0,
                         'metrics': ai_metrics,
                         'historical': not ai_enabled,
                         'effective_dry_run': ai_dry,
@@ -2742,28 +2158,6 @@ class DashboardEndpoints:
             f"Setting '{key}'={value!r} must go through the DB-backed "
             f"ConfigManager so trading-module subprocesses see the change."
         )
-
-    def _set_module_enable_flag(self, env_key: str, value: str) -> bool:
-        """Best-effort, in-process toggle of a module-enable env var.
-
-        MB-33: persistent dashboard writes to .env are deprecated because
-        they do not reach already-spawned subprocesses. This helper updates
-        os.environ for the current process (so the orchestrator's own view
-        flips immediately) but does NOT mutate .env on disk. To actually
-        start/stop a subprocess, use the orchestrator's module-manager
-        start/stop primitives, not env-file edits.
-        """
-        try:
-            os.environ[env_key] = value
-            logger.info(
-                f"MB-33: os.environ[{env_key}]={value} set in-process; "
-                f".env file not modified (subprocesses unaffected — use "
-                f"orchestrator start/stop to actually change runtime state)."
-            )
-            return True
-        except Exception as e:
-            logger.error(f"Failed to set os.environ[{env_key}]: {e}")
-            return False
 
     # ---- Phase 3 B1: per-module DRY_RUN read/write ----
     # The trading-bot subprocess reads its dry_run state via
@@ -3090,6 +2484,24 @@ class DashboardEndpoints:
                     '(advisory, no look-ahead).',
             'category': 'Data & Signals',
         },
+        'trend_desk': {
+            'name': 'Trend Desk', 'env': 'TREND_DESK_MODULE_ENABLED',
+            'port_env': ('TREND_DESK_HEALTH_PORT', 8108),
+            'config_type': 'trend_desk', 'gate': False,
+            'tables': ('trend_desk_fills', 'trend_desk_positions', 'trend_desk_state'),
+            'desc': 'Daily trend-following book on perpetuals. Paper only: it has no live orders.',
+            'category': 'Strategy Advisors',
+        },
+        'capital_guard': {
+            'name': 'Capital Guard', 'env': 'CAPITAL_GUARD_MODULE_ENABLED', 'default_on': True,
+            'port_env': ('CAPITAL_GUARD_HEALTH_PORT', 8109),
+            'config_type': 'capital_guard', 'gate': False,
+            'tables': ('capital_guard_events', 'edge_verdicts'),
+            'desc': 'Freezes new live entries of every module when the shared loss limits are hit, '
+                    'and records whether each module makes money after costs. Keeps running while '
+                    'trading is paused.',
+            'category': 'Allocation & Control',
+        },
     }
 
     # ===== Trading modules that reuse the GENERIC data panel =====
@@ -3144,6 +2556,7 @@ class DashboardEndpoints:
             return None
         return {
             'env': m['env'],
+            'default_on': m.get('default_on', False),
             'port_env': m['port_env'],
             'heartbeat': None,
             'config_type': None,
@@ -3162,14 +2575,13 @@ class DashboardEndpoints:
             return None
 
         # 1. enabled — orchestrator spawn gate (missing flag = disabled).
-        enabled = str(os.getenv(spec['env'], 'false')).lower().strip() \
-            in ('true', '1', 'yes', 'on')
+        enabled = control_plane.env_flag(spec['env'], spec.get('default_on', False))
 
         # 2. running — health-port probe, then DB heartbeat freshness.
         running = False
         try:
             port = int(os.getenv(spec['port_env'][0], str(spec['port_env'][1])))
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                 async with session.get(
                     f'http://localhost:{port}/health', timeout=3
                 ) as resp:
@@ -3270,6 +2682,7 @@ class DashboardEndpoints:
         return {
             'success': True,
             'module': module,
+            'can_pause': bool(self._resolve_pause_key(module)),
             'enabled': enabled,
             'running': running,
             'paused': paused,
@@ -3452,7 +2865,7 @@ class DashboardEndpoints:
         try:
             import aiohttp
             port = int(os.getenv('POLYMARKET_HEALTH_PORT', '8089'))
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                 async with session.get(f'http://localhost:{port}/status',
                                        timeout=3) as resp:
                     if resp.status == 200:
@@ -3857,7 +3270,7 @@ class DashboardEndpoints:
                 rt = await self._resolve_module_runtime(key)
                 if rt:
                     for k in ('enabled', 'running', 'paused', 'dry_run',
-                              'killswitch', 'status'):
+                              'killswitch', 'status', 'can_pause'):
                         entry[k] = rt[k]
             except Exception:
                 pass
@@ -4115,11 +3528,9 @@ class DashboardEndpoints:
                             wa = str(row['wallet_address']).strip()
                             if not any(w.lower() == wa.lower() for w in wallets):
                                 wallets.append(wa)
-                                await conn.execute(
-                                    "INSERT INTO config_settings (config_type, key, value, value_type) "
-                                    "VALUES ('copytrading_config', 'target_wallets', $1, 'json') "
-                                    "ON CONFLICT (config_type, key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()",
-                                    json.dumps(wallets))
+                                await self._write_setting(
+                                    conn, 'copytrading_config', 'target_wallets', wallets,
+                                    user, get_client_ip(request), create=True)
                     return web.json_response({'success': True, 'status': new_status})
 
             return web.json_response({'success': False,
@@ -4210,125 +3621,14 @@ class DashboardEndpoints:
     _CC_MODULES = (
         # (key, display name, pnl unit)
         ('dex',          'DEX Trading',   'USD'),
-        ('futures',      'Futures',       'USDT'),
-        ('solana',       'Solana',        'SOL'),
+        ('futures',      'Futures',       'USD'),
+        ('solana',       'Solana',        'USD'),
         ('sniper',       'Sniper',        'USD'),
         ('arbitrage',    'Arbitrage',     'USD'),
         ('copy_trading', 'Copy Trading',  'USD'),
         ('ai',           'AI Analysis',   'USD'),
         ('polymarket',   'Polymarket',    'USD'),
     )
-
-    # Single aggregate per module: today / 7d / all-time PnL + win rate +
-    # open count in one table scan. Column conventions mirror the existing
-    # per-module endpoints (incl. the sniper absurd-PnL filter and the
-    # Solana metadata->>'excluded' bad-exit guard from mig 079).
-    _CC_AGG_SQL = {
-        'dex': """
-            SELECT
-                COALESCE(SUM(profit_loss) FILTER (WHERE status = 'closed'
-                    AND COALESCE(exit_timestamp, entry_timestamp) >= date_trunc('day', NOW())), 0) AS pnl_today,
-                COALESCE(SUM(profit_loss) FILTER (WHERE status = 'closed'
-                    AND COALESCE(exit_timestamp, entry_timestamp) >= NOW() - INTERVAL '7 days'), 0) AS pnl_7d,
-                COALESCE(SUM(profit_loss) FILTER (WHERE status = 'closed'), 0) AS pnl_all,
-                COUNT(*) FILTER (WHERE status = 'closed') AS closed_n,
-                COUNT(*) FILTER (WHERE status = 'closed' AND profit_loss > 0) AS wins,
-                COUNT(*) FILTER (WHERE status = 'open') AS open_n
-            FROM trades
-            WHERE UPPER(COALESCE(chain, '')) NOT IN ('SOLANA', 'SOL')
-        """,
-        'futures': """
-            SELECT
-                COALESCE(SUM(net_pnl) FILTER (WHERE exit_time >= date_trunc('day', NOW())), 0) AS pnl_today,
-                COALESCE(SUM(net_pnl) FILTER (WHERE exit_time >= NOW() - INTERVAL '7 days'), 0) AS pnl_7d,
-                COALESCE(SUM(net_pnl), 0) AS pnl_all,
-                COUNT(*) AS closed_n,
-                COUNT(*) FILTER (WHERE net_pnl > 0) AS wins,
-                NULL::int AS open_n
-            FROM futures_trades
-        """,
-        'solana': """
-            SELECT
-                COALESCE(SUM(pnl_sol) FILTER (WHERE exit_time >= date_trunc('day', NOW())), 0) AS pnl_today,
-                COALESCE(SUM(pnl_sol) FILTER (WHERE exit_time >= NOW() - INTERVAL '7 days'), 0) AS pnl_7d,
-                COALESCE(SUM(pnl_sol), 0) AS pnl_all,
-                COUNT(*) AS closed_n,
-                COUNT(*) FILTER (WHERE pnl_sol > 0) AS wins,
-                (SELECT COUNT(*) FROM solana_positions) AS open_n
-            FROM solana_trades
-            WHERE NOT COALESCE((metadata->>'excluded')::boolean, false)
-        """,
-        'sniper': """
-            SELECT
-                COALESCE(SUM(profit_loss) FILTER (WHERE status = 'closed'
-                    AND profit_loss_pct BETWEEN -100 AND 200
-                    AND COALESCE(exit_timestamp, entry_timestamp) >= date_trunc('day', NOW())), 0) AS pnl_today,
-                COALESCE(SUM(profit_loss) FILTER (WHERE status = 'closed'
-                    AND profit_loss_pct BETWEEN -100 AND 200
-                    AND COALESCE(exit_timestamp, entry_timestamp) >= NOW() - INTERVAL '7 days'), 0) AS pnl_7d,
-                COALESCE(SUM(profit_loss) FILTER (WHERE status = 'closed'
-                    AND profit_loss_pct BETWEEN -100 AND 200), 0) AS pnl_all,
-                COUNT(*) FILTER (WHERE status = 'closed'
-                    AND profit_loss_pct BETWEEN -100 AND 200) AS closed_n,
-                COUNT(*) FILTER (WHERE status = 'closed'
-                    AND profit_loss_pct BETWEEN -100 AND 200
-                    AND profit_loss > 0) AS wins,
-                COUNT(*) FILTER (WHERE status = 'open') AS open_n
-            FROM sniper_trades
-        """,
-        'arbitrage': """
-            SELECT
-                COALESCE(SUM(profit_loss) FILTER (WHERE status = 'closed'
-                    AND COALESCE(exit_timestamp, entry_timestamp) >= date_trunc('day', NOW())), 0) AS pnl_today,
-                COALESCE(SUM(profit_loss) FILTER (WHERE status = 'closed'
-                    AND COALESCE(exit_timestamp, entry_timestamp) >= NOW() - INTERVAL '7 days'), 0) AS pnl_7d,
-                COALESCE(SUM(profit_loss) FILTER (WHERE status = 'closed'), 0) AS pnl_all,
-                COUNT(*) FILTER (WHERE status = 'closed') AS closed_n,
-                COUNT(*) FILTER (WHERE status = 'closed' AND profit_loss > 0) AS wins,
-                COUNT(*) FILTER (WHERE status = 'open') AS open_n
-            FROM arbitrage_trades
-            WHERE NOT COALESCE((metadata->>'excluded')::boolean, false)
-        """,
-        'copy_trading': """
-            SELECT
-                COALESCE(SUM(profit_loss) FILTER (WHERE status = 'closed'
-                    AND COALESCE(exit_timestamp, entry_timestamp) >= date_trunc('day', NOW())), 0) AS pnl_today,
-                COALESCE(SUM(profit_loss) FILTER (WHERE status = 'closed'
-                    AND COALESCE(exit_timestamp, entry_timestamp) >= NOW() - INTERVAL '7 days'), 0) AS pnl_7d,
-                COALESCE(SUM(profit_loss) FILTER (WHERE status = 'closed'), 0) AS pnl_all,
-                COUNT(*) FILTER (WHERE status = 'closed') AS closed_n,
-                COUNT(*) FILTER (WHERE status = 'closed' AND profit_loss > 0) AS wins,
-                COUNT(*) FILTER (WHERE status = 'open') AS open_n
-            FROM copytrading_trades
-        """,
-        'ai': """
-            SELECT
-                COALESCE(SUM(profit_loss) FILTER (WHERE status = 'closed'
-                    AND COALESCE(exit_timestamp, entry_timestamp) >= date_trunc('day', NOW())), 0) AS pnl_today,
-                COALESCE(SUM(profit_loss) FILTER (WHERE status = 'closed'
-                    AND COALESCE(exit_timestamp, entry_timestamp) >= NOW() - INTERVAL '7 days'), 0) AS pnl_7d,
-                COALESCE(SUM(profit_loss) FILTER (WHERE status = 'closed'), 0) AS pnl_all,
-                COUNT(*) FILTER (WHERE status = 'closed') AS closed_n,
-                COUNT(*) FILTER (WHERE status = 'closed' AND profit_loss > 0) AS wins,
-                COUNT(*) FILTER (WHERE status = 'open') AS open_n
-            FROM ai_trades
-        """,
-        # POLYMARKET is shadow-first and records no realized PnL — surface
-        # activity counts + average expected edge honestly instead of a
-        # fabricated PnL.
-        'polymarket': """
-            SELECT
-                NULL::float8 AS pnl_today,
-                NULL::float8 AS pnl_7d,
-                NULL::float8 AS pnl_all,
-                COUNT(*) AS closed_n,
-                NULL::int AS wins,
-                NULL::int AS open_n,
-                COUNT(*) FILTER (WHERE is_simulated) AS sim_n,
-                COALESCE(AVG(expected_edge_bps), 0) AS avg_edge_bps
-            FROM polymarket_trades
-        """,
-    }
 
     async def _cc_module_entry(self, key: str, name: str, unit: str) -> dict:
         """Build one control-center row. Never raises."""
@@ -4348,36 +3648,35 @@ class DashboardEndpoints:
                     entry[k] = runtime[k]
         except Exception as e:
             logger.debug(f"control-center runtime probe failed for {key}: {e}")
-        sql = self._CC_AGG_SQL.get(key)
-        if sql and self.db and getattr(self.db, 'pool', None):
+        if not self.db_pool:
+            return entry
+        if key == 'polymarket':
+            # Shadow-first: report activity and expected edge, not a PnL.
             try:
-                async with self.db.pool.acquire() as conn:
-                    row = await conn.fetchrow(sql)
-                if row:
-                    for col, field in (('pnl_today', 'pnl_today'),
-                                       ('pnl_7d', 'pnl_7d'),
-                                       ('pnl_all', 'pnl_all')):
-                        entry[field] = (float(row[col])
-                                        if row[col] is not None else None)
-                    closed_n = int(row['closed_n'] or 0)
-                    entry['trades_closed'] = closed_n
-                    wins = row['wins']
-                    if wins is not None and closed_n > 0:
-                        entry['win_rate'] = round(int(wins) / closed_n * 100, 2)
-                    entry['open_positions'] = (int(row['open_n'])
-                                               if row['open_n'] is not None
-                                               else None)
-                    if key == 'polymarket':
-                        entry['sim_trades'] = int(row['sim_n'] or 0)
-                        entry['avg_edge_bps'] = round(float(row['avg_edge_bps'] or 0), 1)
+                row = await self.db_pool.fetchrow(
+                    "SELECT COUNT(*) AS n, COUNT(*) FILTER (WHERE is_simulated) AS sim_n, "
+                    "COALESCE(AVG(expected_edge_bps), 0) AS edge FROM polymarket_trades")
+                entry.update(trades_closed=row['n'], sim_trades=row['sim_n'], avg_edge_bps=round(float(row['edge']), 1))
             except Exception as e:
-                logger.debug(f"control-center agg failed for {key}: {e}")
+                logger.debug(f"control-center polymarket counts failed: {e}")
+            return entry
+        module = {'copy_trading': 'copy'}.get(key, key)
+        stats = (await fetch_module_stats(self.db_pool, (module,)))[module]
+        if not stats['available']:
+            entry['pnl_available'] = False
+            return entry
+        basis = 'live' if stats['live']['trades'] or stats['live']['open'] else 'paper'
+        book = stats[basis]
+        entry.update(
+            basis=basis, pnl_today=book['pnl_today'], pnl_7d=book['pnl_7d'], pnl_all=book['pnl'],
+            trades_closed=book['trades'], open_positions=book['open'],
+            win_rate=round(book['win_rate'], 2) if book['trades'] else None)
         # FUTURES open positions are live-only (no DB writer) — probe the
         # module's /positions endpoint; offline leaves None (shown as "—").
         if key == 'futures' and entry['running']:
             try:
                 port = int(os.getenv('FUTURES_HEALTH_PORT', '8081'))
-                async with aiohttp.ClientSession() as session:
+                async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                     async with session.get(
                         f'http://localhost:{port}/positions', timeout=3
                     ) as resp:
@@ -4432,77 +3731,6 @@ class DashboardEndpoints:
                  'error': str(e)},
             )
 
-    # Per-module closed-trade PnL series for the comparison view.
-    # {cutoff} is replaced with the parametrized time filter (or '' for
-    # all-time); $1 is the cutoff timestamp when present.
-    _CC_SERIES_SQL = {
-        'dex': """
-            SELECT COALESCE(exit_timestamp, entry_timestamp) AS ts,
-                   profit_loss AS pnl
-            FROM trades
-            WHERE status = 'closed'
-              AND UPPER(COALESCE(chain, '')) NOT IN ('SOLANA', 'SOL')
-              {cutoff}
-            ORDER BY 1 ASC LIMIT 5000
-        """,
-        'futures': """
-            SELECT exit_time AS ts, net_pnl AS pnl
-            FROM futures_trades
-            WHERE net_pnl IS NOT NULL {cutoff}
-            ORDER BY 1 ASC LIMIT 5000
-        """,
-        'solana': """
-            SELECT exit_time AS ts, pnl_sol AS pnl
-            FROM solana_trades
-            WHERE NOT COALESCE((metadata->>'excluded')::boolean, false)
-              {cutoff}
-            ORDER BY 1 ASC LIMIT 5000
-        """,
-        'sniper': """
-            SELECT COALESCE(exit_timestamp, entry_timestamp) AS ts,
-                   profit_loss AS pnl
-            FROM sniper_trades
-            WHERE status = 'closed'
-              AND profit_loss_pct BETWEEN -100 AND 200
-              {cutoff}
-            ORDER BY 1 ASC LIMIT 5000
-        """,
-        'arbitrage': """
-            SELECT COALESCE(exit_timestamp, entry_timestamp) AS ts,
-                   profit_loss AS pnl
-            FROM arbitrage_trades
-            WHERE status = 'closed'
-              AND NOT COALESCE((metadata->>'excluded')::boolean, false)
-              {cutoff}
-            ORDER BY 1 ASC LIMIT 5000
-        """,
-        'copy_trading': """
-            SELECT COALESCE(exit_timestamp, entry_timestamp) AS ts,
-                   profit_loss AS pnl
-            FROM copytrading_trades
-            WHERE status = 'closed' {cutoff}
-            ORDER BY 1 ASC LIMIT 5000
-        """,
-        'ai': """
-            SELECT COALESCE(exit_timestamp, entry_timestamp) AS ts,
-                   profit_loss AS pnl
-            FROM ai_trades
-            WHERE status = 'closed' {cutoff}
-            ORDER BY 1 ASC LIMIT 5000
-        """,
-    }
-    # The series WHERE clauses above all alias the time column as the
-    # first SELECT expr; cutoff predicates must reference the raw column:
-    _CC_SERIES_CUTOFF = {
-        'dex': "AND COALESCE(exit_timestamp, entry_timestamp) >= $1",
-        'futures': "AND exit_time >= $1",
-        'solana': "AND exit_time >= $1",
-        'sniper': "AND COALESCE(exit_timestamp, entry_timestamp) >= $1",
-        'arbitrage': "AND COALESCE(exit_timestamp, entry_timestamp) >= $1",
-        'copy_trading': "AND COALESCE(exit_timestamp, entry_timestamp) >= $1",
-        'ai': "AND COALESCE(exit_timestamp, entry_timestamp) >= $1",
-    }
-
     @staticmethod
     def _cc_perf_metrics(pnls: list) -> dict:
         """Pure-python trade-list metrics: expectancy, profit factor,
@@ -4545,7 +3773,7 @@ class DashboardEndpoints:
         """GET /api/performance/cross-module?days=N — comparison metrics
         (PnL, win rate, expectancy, profit factor, max drawdown, per-trade
         sharpe) per module from closed trades in range. days=0 = all-time.
-        PnL units are per-module (see `unit`) and must not be summed.
+        PnL is USD, one book per module (see `basis`).
         Fail-soft: a missing table yields an empty row, never a 500."""
         try:
             days = int(request.query.get('days', '7') or 7)
@@ -4580,28 +3808,15 @@ class DashboardEndpoints:
                         row['sim_trades'] = int(prow['sim_n'] or 0)
                         row['avg_edge_bps'] = round(float(prow['avg_edge'] or 0), 1)
                     return row
-                tmpl = self._CC_SERIES_SQL.get(key)
-                if not tmpl:
-                    return row
-                if cutoff is not None:
-                    sql = tmpl.format(cutoff=self._CC_SERIES_CUTOFF[key])
-                    args = [cutoff]
-                else:
-                    sql = tmpl.format(cutoff='')
-                    args = []
-                async with self.db.pool.acquire() as conn:
-                    rows = await conn.fetch(sql, *args)
-                pnls = [float(r['pnl']) for r in rows if r['pnl'] is not None]
-                row.update(self._cc_perf_metrics(pnls))
-                # daily cumulative-PnL points for the comparison chart
-                # (bucketed in SQL-free python; series already time-asc)
+                basis, trades = await closed_trades(
+                    self.db_pool, {'copy_trading': 'copy'}.get(key, key), hours=days * 24 or None)
+                row['basis'] = basis
+                row.update(self._cc_perf_metrics([t['pnl'] for t in trades]))
                 points = []
                 cum = 0.0
-                for r in rows:
-                    if r['pnl'] is None or r['ts'] is None:
-                        continue
-                    cum += float(r['pnl'])
-                    points.append([r['ts'].isoformat(), round(cum, 6)])
+                for t in trades:
+                    cum += t['pnl']
+                    points.append([t['closed_at'].isoformat(), round(cum, 6)])
                 # thin to <=200 points to keep the payload small
                 if len(points) > 200:
                     step = len(points) / 200.0
@@ -4689,58 +3904,29 @@ class DashboardEndpoints:
             return web.json_response(empty)
 
     async def _api_module_set_dry_run(self, request):
-        """POST /api/modules/{module}/dry-run {"dry_run": bool} —
-        UPSERTs the DB row. Operator must restart the module subprocess
-        (via /api/modules/{module}/disable + /enable, or the dashboard
-        bot-control buttons) for the new value to take effect."""
+        """POST /api/modules/{module}/dry-run {"dry_run": bool}. Takes effect
+        when the module restarts."""
         module = (request.match_info.get('module', '') or '').lower()
         config_type = self._DRY_RUN_CONFIG_TYPE_MAP.get(module)
         if not config_type:
             return web.json_response(
-                {'success': False, 'error': f'unknown module: {module}'},
-                status=400,
-            )
-        try:
-            payload = await request.json()
-        except Exception:
-            payload = {}
-        if 'dry_run' not in payload:
+                {'success': False, 'error': f'unknown module: {module}'}, status=400)
+        dry_run = (await request.json()).get('dry_run')
+        if not isinstance(dry_run, bool):  # "false" as a string must not count as true
             return web.json_response(
-                {'success': False, 'error': 'body must contain {"dry_run": true|false}'},
-                status=400,
-            )
-        new_value = 'true' if bool(payload['dry_run']) else 'false'
-        if not self.db or not getattr(self.db, 'pool', None):
-            return web.json_response(
-                {'success': False, 'error': 'db pool unavailable'},
-                status=503,
-            )
-        try:
-            async with self.db.pool.acquire() as conn:
-                await conn.execute(
-                    "INSERT INTO config_settings (config_type, key, value, value_type) "
-                    "VALUES ($1, 'dry_run', $2, 'bool') "
-                    "ON CONFLICT (config_type, key) DO UPDATE SET value = EXCLUDED.value",
-                    config_type, new_value,
-                )
-            logger.info(f"[Phase 3 B1] dry_run flipped: {module} -> {new_value}")
-            return web.json_response({
-                'success': True,
-                'module': module,
-                'config_type': config_type,
-                'new_value': new_value,
-                'note': 'Restart the module subprocess for the change to take effect '
-                        '(disable then enable from the modules page, or use the bot '
-                        'control buttons).',
-            })
-        except Exception as e:
-            logger.error(f"dry_run DB write failed for {module}: {e}")
-            return web.json_response(
-                {'success': False, 'error': str(e)},
-                status=500,
-            )
+                {'success': False, 'error': 'body must contain {"dry_run": true|false}'}, status=400)
+        response = await self._save_module_settings(request, [(config_type, 'dry_run', dry_run)])
+        if response.status != 200:
+            return response
+        return web.json_response({
+            'success': True,
+            'module': module,
+            'config_type': config_type,
+            'new_value': str(dry_run).lower(),
+            'note': 'Restart the module for the change to take effect.',
+        })
 
-    # Module-name → orchestrator-process-key map. The orchestrator
+    # Module-name -> module_key in main.py build_modules(). main.py
     # tracks subprocesses by short keys (sniper, arbitrage, ...)
     # while the API may receive richer names (sniper_module,
     # copy_trading vs copytrading). Normalize here.
@@ -4751,15 +3937,16 @@ class DashboardEndpoints:
         'copytrading': 'copy_trading',
         'ai': 'ai_analysis',
         'ai_analysis': 'ai_analysis',
-        'futures': 'futures_trading',
-        'futures_trading': 'futures_trading',
-        'solana': 'solana_strategies',
-        'solana_strategies': 'solana_strategies',
-        'dex': 'dex_trading',
-        'dex_trading': 'dex_trading',
+        'futures': 'futures',
+        'futures_trading': 'futures',
+        'solana': 'solana',
+        'solana_trading': 'solana',
+        'solana_strategies': 'solana',
+        'dex': 'dex',
+        'dex_trading': 'dex',
+        'advisor': 'advisor',
         'orchestrator_ai': 'orchestrator_ai',
-        # New advisory/infra/strategy modules (restart flag = logs/.restart_<key>;
-        # main.py._restart_flag_monitor matches the module_key/dir name).
+        'portfolio_allocator': 'portfolio_allocator',
         'polymarket': 'polymarket',
         'meta_controller': 'meta_controller',
         'regime_allocator': 'regime_allocator',
@@ -4777,41 +3964,23 @@ class DashboardEndpoints:
         'basis_desk': 'basis_desk',
         'stat_arb': 'stat_arb',
         'smart_money': 'smart_money',
+        'trend_desk': 'trend_desk',
+        'capital_guard': 'capital_guard',
     }
 
     async def _api_module_restart(self, request):
-        """POST /api/modules/{module}/restart — drop a flag file the
-        orchestrator's _restart_flag_monitor picks up within 5 seconds.
-
-        We don't poll for confirmation here; the dashboard frontend
-        can refetch /api/modules after a few seconds to see the
-        module status flip from RUNNING → restarting → RUNNING."""
-        from pathlib import Path
+        """POST /api/modules/{module}/restart - main.py polls the flag file."""
         module = (request.match_info.get('module', '') or '').lower()
         key = self._MODULE_RESTART_KEY_MAP.get(module)
         if not key:
             return web.json_response(
-                {'success': False, 'error': f'unknown module: {module}'},
-                status=400,
-            )
-        flag_dir = Path("logs")
-        flag_dir.mkdir(parents=True, exist_ok=True)
-        flag = flag_dir / f".restart_{key}"
-        try:
-            flag.write_text("")
-            logger.info(f"[Phase 3] restart flag written: {flag}")
-            return web.json_response({
-                'success': True,
-                'module': key,
-                'note': 'Restart flag written. Orchestrator polls every 5s; '
-                        'module should be back up within ~10s.',
-            })
-        except Exception as e:
-            logger.error(f"restart flag write failed for {module}: {e}")
-            return web.json_response(
-                {'success': False, 'error': str(e)},
-                status=500,
-            )
+                {'success': False, 'error': f'unknown module: {module}'}, status=400)
+        control_plane.request_restart(key)
+        logger.info(f"Restart of {key} requested by {request['user'].username}")
+        return web.json_response({
+            'success': True, 'module': key,
+            'note': 'Restart requested. It works only for modules started by main.py.',
+        })
 
     # ---- Phase 4C: circuit breaker surface ----
     async def _api_breaker_events(self, request):
@@ -4883,9 +4052,11 @@ class DashboardEndpoints:
                     "  AND tripped_at > NOW() - INTERVAL '24 hours' "
                     "ORDER BY tripped_at DESC"
                 )
+            freeze = read_freeze()
             return web.json_response({
                 'success': True,
                 'count': len(rows),
+                'entries_frozen': str(freeze.get('reason') or 'no reason given') if freeze else None,
                 'active': [
                     {
                         'id': r['id'],
@@ -4907,13 +4078,7 @@ class DashboardEndpoints:
         acknowledges and clears the trip. Module remains in DRY_RUN;
         operator manually re-enables LIVE if appropriate."""
         event_id = request.match_info.get('event_id', '')
-        cleared_by = None
-        try:
-            session = request.get('session')
-            if session:
-                cleared_by = session.get('username') or session.get('user_id')
-        except Exception:
-            pass
+        cleared_by = request['user'].username
         if not self.db or not getattr(self.db, 'pool', None):
             return web.json_response(
                 {'success': False, 'error': 'db pool unavailable'}, status=503,
@@ -5067,13 +4232,7 @@ class DashboardEndpoints:
             body = {}
         override_pct = body.get('override_pct')
         eff_hours = body.get('effective_until_hours')
-        approved_by = None
-        try:
-            session = request.get('session')
-            if session:
-                approved_by = session.get('username') or session.get('user_id')
-        except Exception:
-            pass
+        approved_by = request['user'].username
         if not self.db or not getattr(self.db, 'pool', None):
             return web.json_response(
                 {'success': False, 'error': 'db pool unavailable'}, status=503,
@@ -5094,6 +4253,9 @@ class DashboardEndpoints:
                     # Operator override: write a new row instead of
                     # approving the allocator's number directly.
                     pct = float(override_pct)
+                    if not 0 <= pct <= 100:  # also rejects NaN
+                        return web.json_response(
+                            {'success': False, 'error': 'override_pct must be 0-100'}, status=400)
                     book = float(row['usd_amount']) / (float(row['pct_of_book']) / 100.0) \
                         if row['pct_of_book'] else 1000.0
                     usd = pct / 100.0 * book
@@ -5413,13 +4575,7 @@ class DashboardEndpoints:
     async def _orch_decide(self, request, *, approved: bool):
         rec_id = request.match_info.get('rec_id', '')
         # Identify the operator from the session if present.
-        approved_by = None
-        try:
-            session = request.get('session')
-            if session:
-                approved_by = session.get('username') or session.get('user_id')
-        except Exception:
-            pass
+        approved_by = request['user'].username
         if not self.db or not getattr(self.db, 'pool', None):
             return web.json_response(
                 {'success': False, 'error': 'db pool unavailable'},
@@ -5452,12 +4608,9 @@ class DashboardEndpoints:
                     new_dry = 'true' if rec['recommended'] == 'to_dry' else 'false'
                     config_type = self._DRY_RUN_CONFIG_TYPE_MAP.get(rec['module'])
                     if config_type:
-                        await conn.execute(
-                            "INSERT INTO config_settings (config_type, key, value, value_type) "
-                            "VALUES ($1, 'dry_run', $2, 'bool') "
-                            "ON CONFLICT (config_type, key) DO UPDATE SET value = EXCLUDED.value",
-                            config_type, new_dry,
-                        )
+                        await self._write_setting(
+                            conn, config_type, 'dry_run', new_dry == 'true',
+                            request['user'], get_client_ip(request), create=True)
                         applied = {'config_type': config_type, 'dry_run': new_dry}
                         logger.info(
                             f"[Phase 3 D6] orchestrator rec {rec_id} applied: "
@@ -5473,10 +4626,7 @@ class DashboardEndpoints:
                         if payload.get('restart', True):
                             restart_key = self._MODULE_RESTART_KEY_MAP.get(rec['module'])
                             if restart_key:
-                                from pathlib import Path
-                                flag_dir = Path("logs")
-                                flag_dir.mkdir(parents=True, exist_ok=True)
-                                (flag_dir / f".restart_{restart_key}").write_text("")
+                                control_plane.request_restart(restart_key)
                                 restart_triggered = True
                                 logger.info(
                                     f"[Phase 3 D6] restart flag dropped for {restart_key}"
@@ -5502,55 +4652,21 @@ class DashboardEndpoints:
             )
 
     def _module_env_flag(self, module: str):
-        """Module name (any spelling) -> orchestrator enable env flag."""
-        legacy = {
-            'dex_trading': 'DEX_MODULE_ENABLED',
-            'futures_trading': 'FUTURES_MODULE_ENABLED',
-            'solana_strategies': 'SOLANA_MODULE_ENABLED',
-        }
-        m = (module or '').lower().strip()
-        if m in legacy:
-            return legacy[m]
-        aux = self._AUX_MODULES.get(m)
+        """Module name (any spelling) -> enable flag in .env."""
+        key = self._resolve_pause_key(module)
+        if key in control_plane.TRADING_MODULES:
+            return control_plane.TRADING_MODULES[key][1]
+        aux = self._AUX_MODULES.get(key)
         return aux['env'] if aux else None
 
     async def _api_module_enable(self, request):
-        """Enable a module by updating .env"""
-        module = request.match_info.get('module', '')
-
-        env_key = self._module_env_flag(module)
-        if not env_key:
-            return web.json_response({'error': f'Unknown module: {module}'}, status=400)
-
-        if self._set_module_enable_flag(env_key, 'true'):
-            logger.info(f"Module {module} enabled via API (in-process only; MB-33)")
-            return web.json_response({
-                'success': True,
-                'message': f'{module} enabled in-process',
-                'note': 'MB-33: .env not modified; subprocesses unaffected. '
-                        'Use orchestrator start/stop to change runtime state.',
-            })
-        else:
-            return web.json_response({'error': 'Failed to set env flag'}, status=500)
+        """Resume a module and have it restarted."""
+        return await self._set_module_running(request, True)
 
     async def _api_module_disable(self, request):
-        """Disable a module by updating in-process env flag (MB-33: not .env)."""
-        module = request.match_info.get('module', '')
-
-        env_key = self._module_env_flag(module)
-        if not env_key:
-            return web.json_response({'error': f'Unknown module: {module}'}, status=400)
-
-        if self._set_module_enable_flag(env_key, 'false'):
-            logger.info(f"Module {module} disabled via API (in-process only; MB-33)")
-            return web.json_response({
-                'success': True,
-                'message': f'{module} disabled in-process',
-                'note': 'MB-33: .env not modified; subprocesses unaffected. '
-                        'Use orchestrator start/stop to change runtime state.',
-            })
-        else:
-            return web.json_response({'error': 'Failed to set env flag'}, status=500)
+        """Stop new live orders of a module. The process keeps running, so
+        open positions keep their monitoring."""
+        return await self._set_module_running(request, False)
 
     # Display-name -> SHORT engine pause key. The engines gate live writes
     # via should_skip_live(module=<SHORT>), which polls logs/.pause_<SHORT>
@@ -5591,6 +4707,8 @@ class DashboardEndpoints:
         'basis_desk': 'basis_desk',
         'stat_arb': 'stat_arb',
         'smart_money': 'smart_money',
+        'trend_desk': 'trend_desk',
+        # not capital_guard: it keeps watching losses while trading is paused
     }
 
     @classmethod
@@ -5602,125 +4720,58 @@ class DashboardEndpoints:
         )
 
     async def _api_module_pause(self, request):
-        """Pause a module — MB-30: writes the cross-process flag file so
-        subprocess loops actually halt new live writes via should_skip_live().
-
-        Writes the SHORT canonical key (logs/.pause_futures, not
-        .pause_futures_trading) — the only spelling the engines poll —
-        plus the legacy long spelling as a best-effort alias.
-        """
-        module = request.match_info.get('module', '')
-        short = self._resolve_pause_key(module)
-        if not short:
-            return web.json_response(
-                {'success': False, 'error': f'Unknown module: {module}'},
-                status=400,
-            )
-        from core.dry_run import set_module_pause
-        ok = set_module_pause(short, True)  # canonical — engines poll this
-        raw = (module or '').lower().strip()
-        if raw != short:
-            try:
-                set_module_pause(raw, True)  # legacy alias, best-effort
-            except Exception:
-                pass
-        logger.info(
-            f"Module {module} paused via API (pause_key={short}, flag_file={ok})"
-        )
-        return web.json_response({
-            'success': bool(ok),
-            'message': f'{module} paused' if ok else f'failed to pause {module}',
-            'pause_key': short,
-            'cross_process': ok,
-        }, status=200 if ok else 500)
+        """Pause a module (flag file polled by its process)."""
+        return await self._set_module_running(request, False)
 
     async def _api_module_start(self, request):
-        """Start/resume a module.
+        """Resume a paused module."""
+        return await self._set_module_running(request, True)
 
-        Also clears the pause flag files (short canonical key + legacy long
-        alias) — the inverse of _api_module_pause. Without this, a pause
-        written under the short key the engines poll had no resume path in
-        the standalone dashboard."""
-        module = request.match_info.get('module', '')
-
-        resumed = False
-        short = self._resolve_pause_key(module)
-        if short:
-            try:
-                from core.dry_run import set_module_pause
-                resumed = set_module_pause(short, False)
-                raw = (module or '').lower().strip()
-                if raw != short:
-                    set_module_pause(raw, False)  # legacy alias, best-effort
-            except Exception:
-                pass
-
-        env_key = self._module_env_flag(module)
-        if not env_key:
-            if short:
-                # Known module without an env-flag mapping (sniper/arb/
-                # copy/ai/advisor): the pause-flag clear above IS the
-                # resume. Don't 400 — that stranded paused modules.
-                logger.info(
-                    f"Module {module} resumed via API "
-                    f"(pause_key={short}, flag_cleared={resumed})"
-                )
-                return web.json_response({
-                    'success': True,
-                    'message': f'{module} resumed (pause flag cleared)',
-                    'pause_key': short,
-                })
-            return web.json_response({'error': f'Unknown module: {module}'}, status=400)
-
-        if self._set_module_enable_flag(env_key, 'true'):
-            logger.info(f"Module {module} started via API (in-process only; MB-33)")
-            return web.json_response({
-                'success': True,
-                'message': f'{module} started in-process',
-                'note': 'MB-33: .env not modified; subprocesses unaffected. '
-                        'Use orchestrator start/stop to change runtime state.',
-            })
-        else:
-            return web.json_response({'error': 'Failed to set env flag'}, status=500)
+    async def _set_module_running(self, request, running: bool):
+        module = (request.match_info.get('module', '') or '').lower().strip()
+        key = self._resolve_pause_key(module)
+        if not key:
+            return web.json_response(
+                {'success': False, 'error': f'Unknown module: {module}'}, status=400)
+        ok = control_plane.set_paused(not running, [key])[key]
+        if module != key:  # flag written by older versions under the long name
+            control_plane.set_paused(False, [module])
+        logger.info(f"Module {key} {'resumed' if running else 'paused'} by {request['user'].username}")
+        if not ok:
+            return web.json_response(
+                {'success': False, 'error': f'Could not write the pause flag of {key}'}, status=500)
+        message = f"{module} {'resumed' if running else 'paused: no new live orders'}"
+        flag = self._module_env_flag(module)
+        if running and flag and not control_plane.env_flag(flag):
+            message += f'. It does not run at all until {flag}=true is set in .env and the bot restarts'
+        elif running and control_plane.killswitch_active():
+            message += '. The kill switch is still set, so live orders stay blocked'
+        return web.json_response({'success': True, 'message': message, 'pause_key': key})
 
     def _setup_socketio(self):
         """Setup Socket.IO handlers"""
 
         @self.sio.event
         async def connect(sid, environ, auth=None):
-            # MB-26: gate WS connects on a valid session cookie. Previously any
-            # client (any origin, any auth) connected and was streamed live data.
-            cookie_header = environ.get('HTTP_COOKIE', '')
-            session_id = None
-            for kv in cookie_header.split(';'):
-                if '=' in kv:
-                    k, v = kv.strip().split('=', 1)
-                    if k == 'session_id':
-                        session_id = v
-                        break
-            if not session_id:
-                logger.warning(f"WS connect rejected (no session_id): sid={sid}")
-                return False
-            auth_svc = getattr(self, 'auth_service', None)
-            if not auth_svc:
-                logger.warning(f"WS connect rejected (auth_service unavailable): sid={sid}")
-                return False
+            cookies = SimpleCookie()
             try:
-                user = await auth_svc.validate_session(session_id)
-            except Exception as e:
-                logger.warning(f"WS connect rejected (session validation error): {e}")
+                cookies.load(environ.get('HTTP_COOKIE', ''))
+            except CookieError:
                 return False
+            session_id = cookies['session_id'].value if 'session_id' in cookies else None
+            try:
+                user = await self.auth_service.validate_session(session_id) if session_id else None
+            except AuthUnavailable:
+                user = None
             if not user:
-                logger.warning(f"WS connect rejected (invalid session): sid={sid}")
+                logger.info("WebSocket rejected: no valid session")
                 return False
-            logger.info(
-                f"WS client connected: sid={sid} user={getattr(user, 'username', user)}"
-            )
+            self._sio_sessions[sid] = session_id
             await self._send_initial_data(sid)
 
         @self.sio.event
         async def disconnect(sid):
-            logger.info(f"Client disconnected: {sid}")
+            self._sio_sessions.pop(sid, None)
     
     # ==================== PAGE HANDLERS ====================
     
@@ -5776,25 +4827,26 @@ class DashboardEndpoints:
 
     @web.middleware
     async def error_handler_middleware(self, request, handler):
-        """
-        Middleware to handle errors gracefully and suppress scanner spam
-        """
+        """Turn unexpected errors into a plain 500, and clean API bodies."""
         try:
-            return await handler(request)
-        except web.HTTPException as e:
-            # Let HTTP exceptions through normally
+            if request.path.startswith('/api/') and request.content_type == 'application/json' and request.can_read_body:
+                if not isinstance(await request.json(), dict):  # no handler takes anything else
+                    raise ValueError('body is not a JSON object')
+            response = await handler(request)
+        except (web.HTTPException, asyncio.CancelledError, ConnectionResetError):
             raise
-        except asyncio.CancelledError:
-            # Client disconnected - this is normal, don't log
+        except ValueError as e:
+            # Malformed JSON body or a non-numeric query parameter.
+            if request.path.startswith('/api/'):
+                logger.warning(f"Bad request {request.method} {request.path}: {redact_secrets(str(e))}")
+                return web.json_response({'success': False, 'error': 'Invalid request data'}, status=400)
             raise
-        except ConnectionResetError:
-            # Client closed connection - normal, don't log
-            return web.Response(status=499, text="Client Closed Request")
         except Exception as e:
-            # Log actual errors but don't spam
-            if not any(x in str(e).lower() for x in ['bad request', 'invalid method', 'connection reset']):
-                logger.error(f"Request error: {e}")
+            logger.error(f"{request.method} {request.path} failed: {redact_secrets(str(e))}", exc_info=True)
+            if request.path.startswith('/api/'):
+                return web.json_response({'success': False, 'error': 'Internal server error'}, status=500)
             return web.Response(status=500, text="Internal Server Error")
+        return _clean_api_response(request, response)
     
     async def settings_page(self, request):
         """Settings management page"""
@@ -5897,7 +4949,7 @@ class DashboardEndpoints:
             futures_enabled = os.getenv('FUTURES_MODULE_ENABLED', 'false').lower() == 'true'
             try:
                 futures_port = int(os.getenv('FUTURES_HEALTH_PORT', '8081'))
-                async with aiohttp.ClientSession() as session:
+                async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                     async with session.get(f'http://localhost:{futures_port}/stats', timeout=5) as resp:
                         if resp.status == 200:
                             data = await resp.json()
@@ -5969,7 +5021,7 @@ class DashboardEndpoints:
             solana_enabled = os.getenv('SOLANA_MODULE_ENABLED', 'false').lower() == 'true'
             try:
                 solana_port = int(os.getenv('SOLANA_HEALTH_PORT', '8082'))
-                async with aiohttp.ClientSession() as session:
+                async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                     async with session.get(f'http://localhost:{solana_port}/stats', timeout=5) as resp:
                         if resp.status == 200:
                             data = await resp.json()
@@ -6212,7 +5264,7 @@ class DashboardEndpoints:
             }
             try:
                 sniper_port = int(os.getenv('SNIPER_HEALTH_PORT', '8083'))
-                async with aiohttp.ClientSession() as session:
+                async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                     async with session.get(f'http://localhost:{sniper_port}/stats', timeout=3) as resp:
                         if resp.status == 200:
                             data = await resp.json()
@@ -6241,6 +5293,7 @@ class DashboardEndpoints:
                                 COUNT(*) FILTER (WHERE profit_loss > 0) AS wins
                             FROM sniper_trades
                             WHERE status = 'closed'
+                              AND NOT COALESCE((metadata->>'excluded')::boolean, false)
                               AND profit_loss_pct BETWEEN -100 AND 200
                         """)
                         closed_n = int(agg['closed_n'] or 0)
@@ -6252,6 +5305,7 @@ class DashboardEndpoints:
                                    entry_timestamp, exit_timestamp
                             FROM sniper_trades
                             WHERE status = 'closed'
+                              AND NOT COALESCE((metadata->>'excluded')::boolean, false)
                               AND profit_loss_pct BETWEEN -100 AND 200
                             ORDER BY exit_timestamp DESC NULLS LAST,
                                      entry_timestamp DESC
@@ -6300,7 +5354,7 @@ class DashboardEndpoints:
             }
             try:
                 arb_port = int(os.getenv('ARBITRAGE_HEALTH_PORT', '8084'))
-                async with aiohttp.ClientSession() as session:
+                async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                     async with session.get(f'http://localhost:{arb_port}/stats', timeout=3) as resp:
                         if resp.status == 200:
                             data = await resp.json()
@@ -6314,36 +5368,17 @@ class DashboardEndpoints:
             # Fetch arbitrage trades from DB
             if self.db and self.db.pool:
                 try:
-                    async with self.db.pool.acquire() as conn:
-                        arb_trades = await conn.fetch("""
-                            SELECT trade_id, profit_loss, status, entry_timestamp, exit_timestamp, token_pair
-                            FROM arbitrage_trades
-                            WHERE status = 'closed'
-                            ORDER BY exit_timestamp DESC NULLS LAST, entry_timestamp DESC
-                            LIMIT 50
-                        """)
-                        trades_list = []
-                        total_pnl = 0
-                        wins = 0
-                        for t in arb_trades:
-                            pnl = float(t.get('profit_loss') or 0)
-                            total_pnl += pnl
-                            if pnl > 0:
-                                wins += 1
-                            trades_list.append({
-                                'trade_id': str(t.get('trade_id', '')),
-                                'symbol': t.get('token_pair', 'ARB'),
-                                'pnl': pnl,
-                                'time': t['exit_timestamp'].isoformat() if t.get('exit_timestamp') else (t['entry_timestamp'].isoformat() if t.get('entry_timestamp') else ''),
-                                'module': 'arbitrage'
-                            })
-                        arbitrage_data['trades'] = trades_list
-                        arbitrage_data['total_trades'] = len(arb_trades)
-                        arbitrage_data['winning_trades'] = wins
-                        arbitrage_data['total_pnl'] = f'${total_pnl:.2f}'
-                        arbitrage_data['win_rate'] = f'{(wins/len(arb_trades)*100):.1f}%' if arb_trades else '0%'
+                    basis, arb_trades = await closed_trades(self.db.pool, 'arbitrage', limit=50)
+                    totals = (await fetch_module_stats(self.db.pool, ('arbitrage',)))['arbitrage'][basis]
+                    arbitrage_data.update(
+                        trades=[{
+                            'trade_id': t['trade_id'], 'symbol': t['token'], 'pnl': t['pnl'],
+                            'time': t['closed_at'].isoformat(), 'module': 'arbitrage',
+                        } for t in reversed(arb_trades)],
+                        basis=basis, total_trades=totals['trades'], winning_trades=totals['wins'],
+                        total_pnl=f"${totals['pnl']:.2f}", win_rate=f"{totals['win_rate']:.1f}%")
                 except Exception as e:
-                    logger.debug(f"Error fetching arbitrage trades: {e}")
+                    logger.warning(f"Error fetching arbitrage trades: {e}")
             simulator_data['arbitrage'] = arbitrage_data
 
             # Copy Trading Module
@@ -6360,7 +5395,7 @@ class DashboardEndpoints:
                 # 8088 default — 8085 belongs to DEX (see health-check
                 # comment in _fallback_api_modules).
                 copy_port = int(os.getenv('COPYTRADING_HEALTH_PORT', '8088'))
-                async with aiohttp.ClientSession() as session:
+                async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                     async with session.get(f'http://localhost:{copy_port}/stats', timeout=3) as resp:
                         if resp.status == 200:
                             data = await resp.json()
@@ -6380,6 +5415,7 @@ class DashboardEndpoints:
                             SELECT trade_id, token_address, side, profit_loss, status, entry_timestamp, exit_timestamp
                             FROM copytrading_trades
                             WHERE status = 'closed'
+                              AND NOT COALESCE((metadata->>'excluded')::boolean, false)
                             ORDER BY exit_timestamp DESC NULLS LAST, entry_timestamp DESC
                             LIMIT 50
                         """)
@@ -6422,7 +5458,7 @@ class DashboardEndpoints:
                 # 8087 — AI binds no health server; 8086 is the advisor's
                 # port (see the /health probe note above).
                 ai_port = int(os.getenv('AI_HEALTH_PORT', '8087'))
-                async with aiohttp.ClientSession() as session:
+                async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                     async with session.get(f'http://localhost:{ai_port}/stats', timeout=3) as resp:
                         if resp.status == 200:
                             data = await resp.json()
@@ -6493,7 +5529,7 @@ class DashboardEndpoints:
                 ('ai', 'AI_HEALTH_PORT', '8087')
             ]
 
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                 for module_name, port_env, default_port in module_ports:
                     try:
                         port = int(os.getenv(port_env, default_port))
@@ -6524,95 +5560,13 @@ class DashboardEndpoints:
             return web.json_response({'error': str(e)}, status=500)
 
     async def api_get_logs(self, request):
-        """Get recent log entries across all module log dirs.
-
-        Previously hardcoded /app/logs/TradingBot*.log which doesn't
-        exist in the current layout — actual logs live in
-        logs/<module>/{module}.log (e.g. logs/sniper/sniper.log,
-        logs/arbitrage/arbitrage.log, logs/dashboard/dashboard.log).
-        The /logs page consequently always rendered empty.
-
-        Now walks the canonical SUBPROCESS_MODULE_DIRS plus the
-        legacy /app/logs path for back-compat, picks up text and
-        JSON log lines, and returns the most-recent 500 entries
-        sorted by timestamp (or filename order for plain text).
-
-        Query params:
-          ?module=<name>  — filter to one module's logs only
-          ?limit=N        — cap returned lines (default 500, max 2000)
-          ?level=ERROR    — filter by log level (text logs only)
-        """
-        try:
-            from pathlib import Path
-            limit = max(1, min(int(request.query.get('limit', 500)), 2000))
-            module_filter = request.query.get('module', '').strip().lower()
-            level_filter = request.query.get('level', '').strip().upper()
-
-            # Canonical per-module log dirs (relative paths work because
-            # docker-compose mounts ./logs:/app/logs). Also probe the
-            # legacy /app/logs root for back-compat.
-            try:
-                from core.module_manager import SUBPROCESS_MODULE_DIRS
-                module_dirs = dict(SUBPROCESS_MODULE_DIRS)
-            except Exception:
-                module_dirs = {
-                    'dex': 'logs/dex_trading',
-                    'futures': 'logs/futures_trading',
-                    'solana': 'logs/solana_trading',
-                    'sniper': 'logs/sniper',
-                    'arbitrage': 'logs/arbitrage',
-                    'copy_trading': 'logs/copy_trading',
-                    'ai': 'logs/ai_analysis',
-                    'dashboard': 'logs/dashboard',
-                }
-
-            all_lines = []
-            for mod_name, log_dir_path in module_dirs.items():
-                if module_filter and module_filter != mod_name:
-                    continue
-                p = Path(log_dir_path)
-                if not p.exists() or not p.is_dir():
-                    continue
-                for log_file in sorted(p.glob('*.log')):
-                    try:
-                        with open(log_file, 'r', errors='replace') as f:
-                            # Only read the tail of large files
-                            for line in f.readlines()[-500:]:
-                                line = line.rstrip('\n')
-                                if not line:
-                                    continue
-                                if level_filter and level_filter not in line:
-                                    continue
-                                # Best-effort timestamp parse from
-                                # "YYYY-MM-DD HH:MM:SS,sss" prefix.
-                                ts = line[:23] if len(line) > 23 and line[4] == '-' else ''
-                                # Best-effort level extraction so the
-                                # /logs UI can filter by level. Format
-                                # is "... - <Logger> - <LEVEL> - ...".
-                                lvl = 'INFO'
-                                for marker in (' - DEBUG - ', ' - INFO - ',
-                                               ' - WARNING - ', ' - ERROR - ',
-                                               ' - CRITICAL - '):
-                                    if marker in line:
-                                        lvl = marker.strip(' -')
-                                        break
-                                all_lines.append({
-                                    'module': mod_name,
-                                    'file': log_file.name,
-                                    'timestamp': ts,
-                                    'level': lvl,
-                                    'message': line,
-                                })
-                    except Exception as e:
-                        logger.debug(f"could not read {log_file}: {e}")
-
-            # Sort by timestamp descending (newest first); empty
-            # timestamps fall to the end.
-            all_lines.sort(key=lambda x: x.get('timestamp', ''), reverse=True)
-            return web.json_response({'success': True, 'data': all_lines[:limit], 'count': len(all_lines)})
-        except Exception as e:
-            logger.error(f"Error reading log files: {e}", exc_info=True)
-            return web.json_response({'error': str(e), 'data': []}, status=200)
+        """Newest log lines over all module logs. ?module= ?level= ?limit="""
+        limit = max(1, min(int(request.query.get('limit', 500)), 2000))
+        lines = await asyncio.to_thread(
+            tail_logs, Path('logs'), limit,
+            request.query.get('module', '').strip().lower(),
+            request.query.get('level', '').strip().upper())
+        return web.json_response({'success': True, 'data': lines, 'count': len(lines)})
 
     async def api_get_analysis(self, request):
         """Get trade analysis data"""
@@ -6620,7 +5574,7 @@ class DashboardEndpoints:
             if not self.db:
                 return web.json_response({'error': 'Database connection not available.'}, status=503)
 
-            query = "SELECT * FROM trades WHERE status = 'closed';"
+            query = "SELECT * FROM trades WHERE " + _DEX_REPORTED
             trades = await self.db.pool.fetch(query)
 
             if not trades:
@@ -6667,7 +5621,7 @@ class DashboardEndpoints:
             if not self.db:
                 return web.json_response({'error': 'Database connection not available.'}, status=503)
 
-            query = "SELECT * FROM trades WHERE status = 'closed' ORDER BY exit_timestamp DESC;"
+            query = "SELECT * FROM trades WHERE " + _DEX_REPORTED + " ORDER BY exit_timestamp DESC"
             trades = await self.db.pool.fetch(query)
 
             insights = []
@@ -6923,226 +5877,27 @@ class DashboardEndpoints:
             return web.json_response({'error': str(e)}, status=500)
 
     async def api_dashboard_summary(self, request):
-        """Get dashboard summary data from database including all modules"""
+        """Totals of all trading modules. The headline is real money as soon as
+        any live trade exists, otherwise paper; `basis` says which."""
+        if not self.db_pool:
+            return web.json_response({'error': 'Database not available'}, status=503)
         try:
-            # Get initial balance from config
-            try:
-                from config.config_manager import PortfolioConfig
-                config = PortfolioConfig()
-                starting_balance = float(config.initial_balance or 400)
-            except Exception:
-                starting_balance = 400.0
-
-            # Initialize with defaults
-            total_pnl = 0.0
-            win_rate = 0.0
-            open_positions_count = 0
-            total_trades = 0
-            winning_trades_count = 0
-
-            # Get DEX data from database
-            # Wave-12 FIX 4(a): the previous path called get_recent_trades(limit=1000)
-            # which silently capped the DEX bucket at 1000 rows AND co-mingled
-            # rows that any module (sniper/AI/solana) may have written into the
-            # legacy `trades` table. Operator saw 779 dashboard-total vs 834 DEX
-            # alone — that gap = cap + cross-module contamination. Query the
-            # `trades` table directly, exclude Solana (already counted in
-            # solana bucket below), and skip cross-module strategies so DEX is
-            # a clean SUM. No 1000 cap.
-            if self.db and getattr(self.db, 'pool', None):
-                try:
-                    async with self.db.pool.acquire() as conn:
-                        dex_row = await conn.fetchrow("""
-                            SELECT
-                              COALESCE(SUM(profit_loss) FILTER (WHERE status='closed'), 0) AS pnl,
-                              COUNT(*) FILTER (WHERE status='closed') AS trades,
-                              COUNT(*) FILTER (WHERE status='closed' AND profit_loss > 0) AS wins
-                            FROM trades
-                            WHERE UPPER(COALESCE(chain,'')) NOT IN ('SOLANA','SOL')
-                              AND COALESCE(strategy,'') NOT IN
-                                  ('sniper','copy_trading','copytrading','ai','ai_analysis','arbitrage')
-                        """)
-                        if dex_row:
-                            total_pnl = float(dex_row['pnl'] or 0)
-                            total_trades = int(dex_row['trades'] or 0)
-                            winning_trades_count = int(dex_row['wins'] or 0)
-                except Exception as e:
-                    logger.warning(f"Error getting DEX data from database: {e}")
-
-            # Get DEX open positions from ENGINE
-            if self.engine and hasattr(self.engine, 'active_positions') and self.engine.active_positions:
-                open_positions_count = len(self.engine.active_positions)
-
-            # Get Futures module data
-            futures_pnl = 0.0
-            futures_trades = 0
-            futures_positions = 0
-            futures_winning = 0
-            try:
-                futures_port = int(os.getenv('FUTURES_HEALTH_PORT', '8081'))
-                async with aiohttp.ClientSession() as session:
-                    async with session.get(f'http://localhost:{futures_port}/stats', timeout=5) as resp:
-                        if resp.status == 200:
-                            stats_data = await resp.json()
-                            stats = stats_data.get('stats', stats_data)
-                            futures_trades = stats.get('total_trades', 0)
-                            futures_positions = stats.get('active_positions', 0)
-                            futures_winning = stats.get('winning_trades', 0)
-                            # Parse PnL which may be a string like "$-0.76"
-                            net_pnl = stats.get('net_pnl', '$0.00')
-                            if isinstance(net_pnl, str):
-                                net_pnl = float(net_pnl.replace('$', '').replace(',', ''))
-                            futures_pnl = net_pnl
-                            logger.debug(f"Futures summary: trades={futures_trades}, pnl={futures_pnl}, positions={futures_positions}")
-            except Exception as e:
-                logger.debug(f"Could not fetch futures stats for summary: {e}")
-
-            # Get Solana module data
-            solana_pnl = 0.0
-            solana_trades = 0
-            solana_positions = 0
-            solana_winning = 0
-            try:
-                solana_port = int(os.getenv('SOLANA_HEALTH_PORT', '8082'))
-                async with aiohttp.ClientSession() as session:
-                    async with session.get(f'http://localhost:{solana_port}/stats', timeout=5) as resp:
-                        if resp.status == 200:
-                            stats_data = await resp.json()
-                            stats = stats_data.get('stats', stats_data)
-                            solana_trades = stats.get('total_trades', 0)
-                            solana_positions = stats.get('active_positions', 0)
-                            solana_winning = stats.get('winning_trades', 0)
-                            # Parse PnL which may be a string like "0.2881 SOL"
-                            net_pnl = stats.get('total_pnl', stats.get('net_pnl', stats.get('total_pnl_sol', 0)))
-                            if isinstance(net_pnl, str):
-                                net_pnl = float(net_pnl.replace('$', '').replace(',', '').replace('SOL', '').strip())
-                            # Convert SOL to USD via cached CoinGecko fetch
-                            # (60s TTL; 200.0 fallback on network failure).
-                            sol_price = await self._get_sol_usd_price()
-                            solana_pnl = net_pnl * sol_price
-                            logger.debug(f"Solana summary: trades={solana_trades}, pnl={solana_pnl}, positions={solana_positions}")
-            except Exception as e:
-                logger.debug(f"Could not fetch solana stats for summary: {e}")
-
-            # Sniper + Arbitrage + Copy Trading — aggregate directly from
-            # their DB tables. The previous code pulled DEX from `trades`,
-            # Futures from health-port, Solana from health-port, but the
-            # three modules above were silently omitted — so the summary
-            # always showed $0 / 0 trades even when sniper had 179k closed
-            # trades and $50k+ PnL on the operator's VPS.
-            sniper_pnl = sniper_trades = sniper_positions = sniper_winning = 0
-            arb_pnl = arb_trades = arb_winning = 0
-            copy_pnl = copy_trades_n = copy_positions = copy_winning = 0
-            if self.db and getattr(self.db, 'pool', None):
-                try:
-                    async with self.db.pool.acquire() as conn:
-                        row = await conn.fetchrow("""
-                            SELECT
-                              COALESCE(SUM(profit_loss) FILTER (WHERE status='closed'), 0) AS pnl,
-                              COUNT(*) FILTER (WHERE status='closed') AS trades,
-                              COUNT(*) FILTER (WHERE status='open') AS positions,
-                              COUNT(*) FILTER (WHERE status='closed' AND profit_loss > 0) AS wins
-                            FROM sniper_trades
-                        """)
-                        if row:
-                            sniper_pnl = float(row['pnl'] or 0)
-                            sniper_trades = int(row['trades'] or 0)
-                            sniper_positions = int(row['positions'] or 0)
-                            sniper_winning = int(row['wins'] or 0)
-                except Exception as e:
-                    logger.debug(f"Sniper summary fetch failed: {e}")
-                try:
-                    async with self.db.pool.acquire() as conn:
-                        row = await conn.fetchrow("""
-                            SELECT
-                              COALESCE(SUM(profit_loss), 0) AS pnl,
-                              COUNT(*) AS trades,
-                              COUNT(*) FILTER (WHERE profit_loss > 0) AS wins
-                            FROM arbitrage_trades
-                        """)
-                        if row:
-                            arb_pnl = float(row['pnl'] or 0)
-                            arb_trades = int(row['trades'] or 0)
-                            arb_winning = int(row['wins'] or 0)
-                except Exception as e:
-                    logger.debug(f"Arbitrage summary fetch failed: {e}")
-                try:
-                    async with self.db.pool.acquire() as conn:
-                        row = await conn.fetchrow("""
-                            SELECT
-                              COALESCE(SUM(profit_loss) FILTER (WHERE status='closed' AND NOT is_simulated), 0) AS pnl,
-                              COUNT(*) FILTER (WHERE status='closed' AND NOT is_simulated) AS trades,
-                              COUNT(*) FILTER (WHERE status='open' AND NOT is_simulated) AS positions,
-                              COUNT(*) FILTER (WHERE status='closed' AND NOT is_simulated AND profit_loss > 0) AS wins
-                            FROM copytrading_trades
-                        """)
-                        if row:
-                            copy_pnl = float(row['pnl'] or 0)
-                            copy_trades_n = int(row['trades'] or 0)
-                            copy_positions = int(row['positions'] or 0)
-                            copy_winning = int(row['wins'] or 0)
-                except Exception as e:
-                    logger.debug(f"Copytrading summary fetch failed: {e}")
-                # ISSUE 3: AI was the only module missing from the summary
-                # roll-up. Add ai_trades so the headline P&L / trade count
-                # reflect all 7 modules. Table missing on older deployments
-                # is swallowed so the summary never 500s.
-                ai_pnl = ai_trades_n = ai_positions = ai_winning = 0
-                try:
-                    async with self.db.pool.acquire() as conn:
-                        row = await conn.fetchrow("""
-                            SELECT
-                              COALESCE(SUM(profit_loss) FILTER (WHERE status='closed'), 0) AS pnl,
-                              COUNT(*) FILTER (WHERE status='closed') AS trades,
-                              COUNT(*) FILTER (WHERE status='open') AS positions,
-                              COUNT(*) FILTER (WHERE status='closed' AND profit_loss > 0) AS wins
-                            FROM ai_trades
-                        """)
-                        if row:
-                            ai_pnl = float(row['pnl'] or 0)
-                            ai_trades_n = int(row['trades'] or 0)
-                            ai_positions = int(row['positions'] or 0)
-                            ai_winning = int(row['wins'] or 0)
-                except Exception as e:
-                    logger.debug(f"AI summary fetch failed: {e}")
-            else:
-                ai_pnl = ai_trades_n = ai_positions = ai_winning = 0
-
-            # Combine totals from ALL modules
-            total_pnl += futures_pnl + solana_pnl + sniper_pnl + arb_pnl + copy_pnl + ai_pnl
-            total_trades += (futures_trades + solana_trades + sniper_trades
-                             + arb_trades + copy_trades_n + ai_trades_n)
-            open_positions_count += (futures_positions + solana_positions
-                                     + sniper_positions + copy_positions + ai_positions)
-            winning_trades_count += (futures_winning + solana_winning + sniper_winning
-                                     + arb_winning + copy_winning + ai_winning)
-
-            # Calculate combined win rate
-            win_rate = (winning_trades_count / total_trades * 100) if total_trades > 0 else 0
-
-            # Calculate portfolio value
-            portfolio_value = starting_balance + total_pnl
-
-            summary = {
-                'portfolio_value': portfolio_value,
-                'total_pnl': total_pnl,
-                'total_value': portfolio_value,
-                'net_profit': total_pnl,
-                'open_positions': open_positions_count,
-                'win_rate': win_rate,
-                'total_trades': total_trades,
-                'starting_balance': starting_balance,
-                'pending_orders': 0,
-                'active_alerts': 0
-            }
-
-            return web.json_response({
-                'success': True,
-                'data': summary
-            })
-        except Exception as e:
-            logger.error(f"Error getting dashboard summary: {e}")
-            return web.json_response({'error': str(e)}, status=500)
+            starting_balance = float(self.config_mgr.get_portfolio_config().initial_balance)
+        except Exception:
+            starting_balance = 400.0
+        stats = await fetch_module_stats(self.db_pool)
+        paper, live = combine(stats, 'paper'), combine(stats, 'live')
+        basis = 'live' if live['trades'] or live['open'] else 'paper'
+        book = live if basis == 'live' else paper
+        value = starting_balance + book['pnl']
+        return web.json_response({'success': True, 'data': {
+            'basis': basis, 'live': live, 'paper': paper,
+            'unavailable_modules': [m for m, s in stats.items() if not s['available']],
+            'portfolio_value': value, 'total_value': value, 'starting_balance': starting_balance,
+            'total_pnl': book['pnl'], 'net_profit': book['pnl'],
+            'open_positions': book['open'], 'win_rate': book['win_rate'],
+            'total_trades': book['trades'], 'pending_orders': 0, 'active_alerts': 0,
+        }})
     
     async def api_recent_trades(self, request):
         """Get recent trades with token symbol and network"""
@@ -7305,7 +6060,7 @@ class DashboardEndpoints:
                 trade_dict = dict(record)
 
                 # Extract metadata
-                metadata = trade_dict.get('metadata', {})
+                metadata = trade_dict.get('metadata') or {}
                 if isinstance(metadata, str):
                     try:
                         metadata = json.loads(metadata)
@@ -7426,7 +6181,7 @@ class DashboardEndpoints:
             """Safely convert value to string"""
             if val is None:
                 return default
-            return str(val)
+            return _spreadsheet_text(val)
 
         for trade in trades:
             try:
@@ -7533,7 +6288,7 @@ class DashboardEndpoints:
             """Safely convert value to string"""
             if val is None:
                 return default
-            return str(val)
+            return _spreadsheet_text(val)
 
         # Write data
         for row_num, trade in enumerate(trades, 2):
@@ -8163,10 +6918,10 @@ class DashboardEndpoints:
                                 if resp.status == 200:
                                     data = await resp.json()
                                     prices = {
-                                        'ETH': data.get('ethereum', {}).get('usd', self._price_cache.get('ETH', 3500)),
-                                        'BNB': data.get('binancecoin', {}).get('usd', self._price_cache.get('BNB', 600)),
-                                        'MATIC': data.get('matic-network', {}).get('usd', self._price_cache.get('MATIC', 0.80)),
-                                        'SOL': data.get('solana', {}).get('usd', self._price_cache.get('SOL', 200))
+                                        'ETH': data.get('ethereum', {}).get('usd', self._price_cache['ETH']),
+                                        'BNB': data.get('binancecoin', {}).get('usd', self._price_cache['BNB']),
+                                        'MATIC': data.get('matic-network', {}).get('usd', self._price_cache['MATIC']),
+                                        'SOL': data.get('solana', {}).get('usd', self._price_cache['SOL'])
                                     }
                                     self._price_cache = prices  # Update cache
                         except Exception as e:
@@ -8589,7 +7344,7 @@ class DashboardEndpoints:
                 return web.json_response({'error': 'Database connection not available.'}, status=503)
 
             # Fetch all closed trades from the database
-            query = "SELECT * FROM trades WHERE status = 'closed' ORDER BY exit_timestamp ASC;"
+            query = "SELECT * FROM trades WHERE " + _DEX_REPORTED + " ORDER BY exit_timestamp ASC"
             trades = await self.db.pool.fetch(query)
 
             if not trades:
@@ -8739,129 +7494,41 @@ class DashboardEndpoints:
                 datetime.fromisoformat(str(t['exit_timestamp']).replace('Z', '+00:00')) > cutoff]
     
     async def api_performance_charts(self, request):
-        """Get performance chart data"""
+        """Equity and per-module charts over all trading modules, one book."""
+        if not self.db_pool:
+            return web.json_response({'error': 'Database not available'}, status=503)
+        hours = {'1h': 1, '24h': 24, '7d': 168, '30d': 720, '90d': 2160, 'all': None}.get(
+            request.query.get('timeframe', '7d'), 168)
+        basis, buckets = await fetch_pnl_buckets(self.db_pool, request.query.get('book'))
         try:
-            timeframe = request.query.get('timeframe', '7d')
-            
-            if not self.db:
-                return web.json_response({'error': 'Database not available'}, status=503)
-
-            # ISSUE 3: the main-dashboard charts previously read ONLY the
-            # generic `trades` table (DEX). Sniper/Arbitrage/Solana/Futures/
-            # Copy/AI live in their own tables, so the equity curve, strategy
-            # breakdown, win/loss and monthly charts silently omitted them.
-            # Reuse _unified_closed_trades (already tz-normalized via _as_utc)
-            # so every module is represented. strategy is the normalized
-            # module label ('dex','sniper','arbitrage','solana','futures',
-            # 'copy','ai') so strategy_performance shows all 7 modules.
-            async with self.db.pool.acquire() as conn:
-                unified = await self._unified_closed_trades(conn)
-            trades = [r for r in unified if r.get('exit_timestamp') is not None]
-
-            if not trades:
-                return web.json_response({'success': True, 'data': {
-                    'equity_curve': [],
-                    'cumulative_pnl': [],
-                    'portfolio_history': [],  # For dashboard.html compatibility
-                    'pnl_history': [],  # For dashboard.html compatibility
-                    'strategy_performance': [],
-                    'win_loss': {'wins': 0, 'losses': 0},
-                    'monthly': [],
-                }})
-
-            df = pd.DataFrame([{
-                'exit_timestamp': r['exit_timestamp'],
-                'profit_loss': r['profit_loss'],
-                'strategy': r['strategy'],
-                'metadata': r['metadata'],
-            } for r in trades])
-            df['profit_loss'] = pd.to_numeric(df['profit_loss'])
-            # utc=True keeps the column tz-aware UTC so the >= timeframe
-            # filter below (vs pd.Timestamp.utcnow()) does not raise the
-            # naive/aware comparison error (issue 18 class).
-            df['exit_timestamp'] = pd.to_datetime(df['exit_timestamp'], utc=True)
-            df = df.sort_values('exit_timestamp').reset_index(drop=True)
-
-            # Use strategy column from DB, fallback to metadata if empty
-            def get_strategy(row):
-                if 'strategy' in row and row['strategy'] and row['strategy'] != 'unknown':
-                    return row['strategy']
-                return self._get_strategy_from_metadata(row.get('metadata'))
-
-            df['strategy'] = df.apply(get_strategy, axis=1)
-
-            # --- FIX STARTS HERE ---
-            
-            # 1. Calculate Equity Curve on the ENTIRE dataset first
-            initial_balance = self.config_mgr.get_portfolio_config().initial_balance
-            df_full = df.copy() # Use a copy for full history calculations
-            df_full['cumulative_pnl'] = df_full['profit_loss'].cumsum()
-            df_full['equity'] = initial_balance + df_full['cumulative_pnl']
-
-            # 2. Now, filter the DataFrame by the requested timeframe
-            if timeframe != 'all':
-                now = pd.Timestamp.utcnow()
-                # Use a mapping for timedelta
-                time_delta_map = {
-                    '1h': pd.Timedelta(hours=1),
-                    '24h': pd.Timedelta(days=1),
-                    '7d': pd.Timedelta(days=7),
-                    '30d': pd.Timedelta(days=30),
-                    '90d': pd.Timedelta(days=90)
-                }
-                delta = time_delta_map.get(timeframe, pd.Timedelta(days=7)) # Default to 7d
-
-                # Filter both the main df and the full history df for display
-                df = df[df['exit_timestamp'] >= (now - delta)]
-                df_full_filtered = df_full[df_full['exit_timestamp'] >= (now - delta)]
-            else:
-                # If 'all' time, the filtered version is the same as the full
-                df_full_filtered = df_full
-
-            # 3. Generate chart data from the correctly filtered data
-            # The equity curve uses the filtered full history, preserving the correct starting equity
-            equity_curve_data = [{'timestamp': ts.isoformat(), 'value': val if not np.isnan(val) else 0.0} for ts, val in df_full_filtered[['exit_timestamp', 'equity']].values] if not df_full_filtered.empty else []
-            cumulative_pnl_data = [{'timestamp': ts.isoformat(), 'cumulative_pnl': val if not np.isnan(val) else 0.0} for ts, val in df_full_filtered[['exit_timestamp', 'cumulative_pnl']].values] if not df_full_filtered.empty else []
-
-            # Generate individual P&L history for bar chart (not cumulative)
-            pnl_history_data = [{'timestamp': ts.isoformat(), 'value': float(val) if not np.isnan(val) else 0.0} for ts, val in df_full_filtered[['exit_timestamp', 'profit_loss']].values] if not df_full_filtered.empty else []
-
-            # --- FIX ENDS HERE ---
-
-            # Strategy Performance (for the selected timeframe)
-            strategy_performance = df.groupby('strategy')['profit_loss'].sum().reset_index()
-            strategy_performance.columns = ['strategy', 'pnl']
-            # Add trade count per strategy for context
-            strategy_counts = df.groupby('strategy').size().reset_index(name='trade_count')
-            strategy_performance = strategy_performance.merge(strategy_counts, on='strategy', how='left')
-
-            # Win/Loss Distribution
-            win_loss_distribution = {
-                'wins': len(df[df['profit_loss'] > 0]),
-                'losses': len(df[df['profit_loss'] <= 0])
-            }
-
-            # Monthly Performance
-            df['month'] = df['exit_timestamp'].dt.to_period('M').astype(str)
-            monthly_performance = df.groupby('month')['profit_loss'].sum().reset_index()
-            monthly_performance.columns = ['month', 'pnl']
-
-            return web.json_response({
-                'success': True,
-                'data': self._serialize_decimals({
-                    'equity_curve': equity_curve_data,
-                    'cumulative_pnl': cumulative_pnl_data,
-                    'portfolio_history': equity_curve_data,  # For dashboard.html compatibility
-                    'pnl_history': pnl_history_data,  # Individual P&L values for bar chart
-                    'strategy_performance': strategy_performance.to_dict('records'),
-                    'win_loss': win_loss_distribution,
-                    'monthly': monthly_performance.to_dict('records'),
-                })
-            })
-
-        except Exception as e:
-            logger.error(f"Error getting performance charts: {e}", exc_info=True)
-            return web.json_response({'error': str(e)}, status=500)
+            equity = float(self.config_mgr.get_portfolio_config().initial_balance)
+        except Exception:
+            equity = 400.0
+        since = datetime.now(timezone.utc) - timedelta(hours=hours) if hours else None
+        history, equity_curve, cumulative, total = [], [], [], 0.0
+        strategies, monthly, wins, losses = {}, {}, 0, 0
+        for bucket in buckets:  # oldest first; equity includes what came before the window
+            total += bucket['pnl']
+            if since and bucket['ts'] < since:
+                continue
+            ts = bucket['ts'].isoformat()
+            history.append({'timestamp': ts, 'value': bucket['pnl']})
+            equity_curve.append({'timestamp': ts, 'value': equity + total})
+            cumulative.append({'timestamp': ts, 'cumulative_pnl': total})
+            entry = strategies.setdefault(bucket['module'], {'strategy': bucket['module'], 'pnl': 0.0, 'trade_count': 0})
+            entry['pnl'] += bucket['pnl']
+            entry['trade_count'] += bucket['trades']
+            month = bucket['ts'].strftime('%Y-%m')
+            monthly[month] = monthly.get(month, 0.0) + bucket['pnl']
+            wins += bucket['wins']
+            losses += bucket['trades'] - bucket['wins']
+        return web.json_response({'success': True, 'data': {
+            'basis': basis, 'equity_curve': equity_curve, 'cumulative_pnl': cumulative,
+            'portfolio_history': equity_curve, 'pnl_history': history,
+            'strategy_performance': list(strategies.values()),
+            'win_loss': {'wins': wins, 'losses': losses},
+            'monthly': [{'month': m, 'pnl': p} for m, p in monthly.items()],
+        }})
     
     async def api_recent_alerts(self, request):
         """Get recent alerts"""
@@ -8886,123 +7553,54 @@ class DashboardEndpoints:
     # ==================== API - BOT CONTROL ====================
     
     async def api_bot_start(self, request):
-        """Start the trading bot"""
-        try:
-            if not self.engine:
-                return web.json_response({'error': 'Engine not available'}, status=503)
-            
-            await self.engine.start()
-            
-            return web.json_response({
-                'success': True,
-                'message': 'Bot started successfully'
-            })
-        except Exception as e:
-            logger.error(f"Error starting bot: {e}")
-            return web.json_response({'error': str(e)}, status=500)
+        """Resume every trading module. Does not clear the kill switch."""
+        return self._pause_all(request, False)
     
     async def api_bot_stop(self, request):
-        """Stop the trading bot"""
-        try:
-            if not self.engine:
-                return web.json_response({'error': 'Engine not available'}, status=503)
-            
-            await self.engine.stop()
-            
-            return web.json_response({
-                'success': True,
-                'message': 'Bot stopped successfully'
-            })
-        except Exception as e:
-            logger.error(f"Error stopping bot: {e}")
-            return web.json_response({'error': str(e)}, status=500)
+        """Pause every trading module: no new live orders."""
+        return self._pause_all(request, True)
+
+    def _pause_all(self, request, paused: bool):
+        result = control_plane.set_paused(paused)
+        failed = [m for m, ok in result.items() if not ok]
+        logger.warning(f"All modules {'paused' if paused else 'resumed'} by {request['user'].username}")
+        if failed:
+            return web.json_response(
+                {'success': False, 'error': f"Flag files not written for: {', '.join(failed)}"}, status=500)
+        message = 'All trading modules paused' if paused else 'All trading modules resumed'
+        if not paused and control_plane.killswitch_active():
+            message += '. The kill switch is still set, so live orders stay blocked'
+        return web.json_response({'success': True, 'message': message})
     
     async def api_bot_restart(self, request):
-        """Restart the trading bot"""
-        try:
-            if not self.engine:
-                return web.json_response({'error': 'Engine not available'}, status=503)
-            
-            await self.engine.stop()
-            await asyncio.sleep(2)
-            await self.engine.start()
-            
-            return web.json_response({
-                'success': True,
-                'message': 'Bot restarted successfully'
-            })
-        except Exception as e:
-            logger.error(f"Error restarting bot: {e}")
-            return web.json_response({'error': str(e)}, status=500)
+        """Have main.py restart every enabled trading module."""
+        restarted = []
+        for key, (restart_key, flag) in control_plane.TRADING_MODULES.items():
+            if control_plane.env_flag(flag):
+                control_plane.request_restart(restart_key)
+                restarted.append(key)
+        logger.warning(f"Restart of all modules requested by {request['user'].username}")
+        return web.json_response({
+            'success': True,
+            'message': f"Restart requested: {', '.join(restarted) or 'no module is enabled'}"})
     
     async def api_emergency_exit(self, request):
-        """Emergency exit - close all positions.
-
-        MB-31 NOTE: this is a legacy duplicate of ModuleRoutes.bot_emergency_exit.
-        Kept (Option B) because it operates on self.engine.active_positions —
-        a code path module_routes' module-walker cannot reach. Kill-switch +
-        flag-file wiring added so this handler behaves like the canonical one.
-        TODO: collapse onto module_routes' handler once engine positions are
-        exposed via the module manager.
-        """
-        try:
-            # MB-31: flip kill switch + write flag file BEFORE any close work.
+        """Close what can be closed, set the kill switch, report what is left."""
+        user = request['user'].username
+        logger.critical(f"EMERGENCY EXIT requested by {user}")
+        closed, failed = [], []
+        # Only when embedded in the DEX process; the kill switch comes after,
+        # because it would block these closing orders.
+        for token in list(getattr(self.engine, 'active_positions', None) or {}):
             try:
-                from core.dry_run import set_global_kill_switch
-                set_global_kill_switch(True)
-                logger.warning("EMERGENCY EXIT (legacy): global kill switch SET")
+                done = await asyncio.wait_for(
+                    self.engine.close_position(token_address=token, reason='emergency_exit'), timeout=20)
             except Exception as e:
-                logger.error(f"Failed to set global kill switch: {e}")
-            try:
-                from pathlib import Path
-                import json as _json, os as _os
-                from datetime import datetime as _dt, timezone as _tz
-                _flag = Path("logs/.killswitch")
-                _flag.parent.mkdir(parents=True, exist_ok=True)
-                _flag.write_text(_json.dumps({
-                    "reason": "/api/bot/emergency_exit HTTP (legacy)",
-                    "ts": _dt.now(_tz.utc).isoformat(),
-                    "pid": _os.getpid(),
-                }))
-            except Exception as e:
-                logger.error(f"Failed to write killswitch flag file: {e}")
-
-            closed = []
-            failed = []
-            
-            # ✅ Use self.engine.active_positions instead of self.portfolio
-            if self.engine and hasattr(self.engine, 'active_positions'):
-                positions = list(self.engine.active_positions.items())
-                
-                for token_address, pos in positions:
-                    try:
-                        # ✅ Call engine's close_position method
-                        if hasattr(self.engine, 'close_position'):
-                            result = await self.engine.close_position(
-                                token_address=token_address,
-                                reason='emergency_exit'
-                            )
-                            if result:
-                                closed.append(token_address)
-                            else:
-                                failed.append(token_address)
-                        else:
-                            # Fallback: manually update status
-                            pos['status'] = 'closed'
-                            closed.append(token_address)
-                    except Exception as e:
-                        logger.error(f"Error closing position {token_address}: {e}")
-                        failed.append(token_address)
-            
-            return web.json_response({
-                'success': True,
-                'message': f'Emergency exit completed. Closed: {len(closed)}, Failed: {len(failed)}',
-                'closed': closed,
-                'failed': failed
-            })
-        except Exception as e:
-            logger.error(f"Error in emergency exit: {e}")
-            return web.json_response({'error': str(e)}, status=500)
+                logger.error(f"Emergency close of {token} failed: {redact_secrets(str(e))}")
+                done = False
+            (closed if done else failed).append(token)
+        result = await control_plane.emergency_exit(self.db_pool, f'dashboard, {user}')
+        return web.json_response({**result, 'closed': closed, 'failed': failed})
     
     async def api_bot_status(self, request):
         """Get the bot's running status and uptime."""
@@ -9024,7 +7622,7 @@ class DashboardEndpoints:
                 # No local engine - check DEX health server (standalone dashboard mode)
                 try:
                     dex_port = int(os.getenv('DEX_HEALTH_PORT', '8085'))
-                    async with aiohttp.ClientSession() as session:
+                    async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                         async with session.get(f'http://localhost:{dex_port}/health', timeout=2) as resp:
                             if resp.status == 200:
                                 health_data = await resp.json()
@@ -9115,7 +7713,7 @@ class DashboardEndpoints:
             if not self.engine:
                 try:
                     dex_port = int(os.getenv('DEX_HEALTH_PORT', '8085'))
-                    async with aiohttp.ClientSession() as session:
+                    async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                         async with session.get(f'http://localhost:{dex_port}/block-status', timeout=3) as resp:
                             if resp.status == 200:
                                 data = await resp.json()
@@ -9166,12 +7764,8 @@ class DashboardEndpoints:
                             block_info['positions_count'] = result['count'] if result else 0
 
                             # Get recent closed trades for P&L calculation
-                            trades = await conn.fetch("""
-                                SELECT profit_loss FROM trades
-                                WHERE status = 'closed' AND side = 'buy'
-                                ORDER BY exit_timestamp DESC LIMIT 1000
-                            """)
-                            total_pnl = sum(float(t['profit_loss'] or 0) for t in trades)
+                            total_pnl = float(await conn.fetchval(
+                                "SELECT SUM(profit_loss) FROM trades WHERE " + _DEX_REPORTED) or 0)
 
                             # Get initial balance from config
                             initial_balance = 400.0
@@ -9397,25 +7991,9 @@ class DashboardEndpoints:
         raise TypeError(f"Type {type(obj)} not serializable")
 
     async def api_get_csrf_token(self, request):
-        """GET /api/auth/csrf — echo (or mint) the double-submit CSRF token.
-
-        Recovery path for the frontend: when a save 403s with code 'csrf'
-        (cookie expired/never stored), JS calls this, the middleware
-        re-issues the cookie on the response, and the body carries the same
-        token so the very next retry can echo it in X-CSRF-Token even if
-        document.cookie is briefly stale."""
-        import secrets as _secrets
-        token = request.cookies.get(_CSRF_COOKIE) or _secrets.token_urlsafe(32)
-        resp = web.json_response({'success': True, 'token': token})
-        try:
-            resp.set_cookie(
-                _CSRF_COOKIE, token, httponly=False,
-                secure=_csrf_cookie_secure(request), samesite='Lax',
-                max_age=_CSRF_MAX_AGE,
-            )
-        except Exception:
-            pass
-        return resp
+        """GET /api/auth/csrf - the token the CSRF middleware puts in the
+        cookie of this response, so the frontend can retry a 403 at once."""
+        return web.json_response({'success': True, 'token': csrf_token_for(request)})
 
     async def api_get_settings(self, request):
         """Get all settings from database config_settings table.
@@ -9455,11 +8033,11 @@ class DashboardEndpoints:
                         all_configs[config_type] = {}
 
                     entry = {
-                        'value': converted_value,
+                        'value': _mask_setting(key, converted_value),
                         'description': row['description'],
                         'requires_restart': row['requires_restart'],
                         'value_type': norm_type,
-                        'danger': _is_danger_key(key),
+                        'danger': _is_danger_key(key) or config_type in _GUARD_CONFIG_TYPES,
                     }
                     if parse_error:
                         entry['parse_error'] = True
@@ -9480,125 +8058,142 @@ class DashboardEndpoints:
             return web.json_response({'error': str(e)}, status=500)
 
     async def api_update_settings(self, request):
-        """Update settings in database.
+        """Update existing config_settings rows of one config_type. Unknown
+        keys and invalid values are reported back per key."""
+        data = await request.json()
+        config_type = data.get('config_type')
+        updates = data.get('updates', {})
+        if not self.db_pool:
+            return web.json_response({'error': 'Database not available'}, status=503)
+        if not config_type or not isinstance(updates, dict) or not updates:
+            return web.json_response({'error': 'config_type and updates required'}, status=400)
+        result = await self._do_update_settings(
+            config_type, updates, request.get('user'), get_client_ip(request))
+        ok = not result['errors']
+        return web.json_response({
+            'success': ok,
+            'message': (f'Settings updated: {config_type}' if ok
+                        else f'Some settings failed: {config_type}'),
+            **result,
+        }, status=200 if ok else 422)
 
-        ROOT-CAUSE FIXES for the broken save path:
-          - updated_by / changed_by are VARCHAR(50); the old code bound
-            user.id (int) -> asyncpg DataError -> 500 on EVERY
-            authenticated save through this endpoint. Bind strings.
-          - value serialization now respects normalized value_type
-            ('boolean'/'integer'/'number'/'str' seeds included); dict/list
-            values are json.dumps'd instead of str()-Python-repr'd.
-          - unknown keys and per-key type errors are REPORTED back
-            ({'skipped': [...], 'errors': {...}}) instead of silently
-            dropped, and saved values are re-read so the UI can confirm."""
+    async def _audit_user(self, conn, user):
+        """Value for the updated_by/changed_by columns: older databases have
+        them as VARCHAR, migrated ones as a reference to users.id."""
+        if user is None:
+            return None
+        if self._audit_user_is_text is None:
+            self._audit_user_is_text = await conn.fetchval("""
+                SELECT data_type <> 'integer' FROM information_schema.columns
+                WHERE table_name = 'config_settings' AND column_name = 'updated_by'
+            """)
+        return str(user.id) if self._audit_user_is_text else user.id
+
+    async def _write_setting(self, conn, config_type, key, value, user, remote, *, create=False):
+        """The only writer of config_settings: typed, audited, and admin-only
+        for keys that can put real money at risk. Returns 'updated',
+        'unchanged' or 'missing'; raises ValueError with a reason."""
+        old = await conn.fetchrow("""
+            SELECT value, value_type, is_editable FROM config_settings
+            WHERE config_type = $1 AND key = $2 FOR UPDATE
+        """, config_type, key)
+        if old is None and not create:
+            return 'missing'
+        # Credentials are shown masked; the mask or a blank means "keep".
+        if _is_secret_key(key) and str(value or '').strip() in ('', _SECRET_MASK):
+            return 'unchanged'
+        if old is None and not re.fullmatch(r'[A-Za-z0-9_.]{1,100}', key):
+            raise ValueError('invalid setting name')
+        if old is not None and old['is_editable'] is False:
+            raise ValueError('not editable')
+
+        # Optional numbers are stored blank, which is not a valid number to send.
+        if old is not None and str('' if value is None else value) == old['value']:
+            return 'unchanged'
+        value_type = old['value_type'] if old else _infer_value_type(value)
         try:
-            data = await request.json()
-            config_type = data.get('config_type')
-            updates = data.get('updates', {})
+            text = _serialize_setting_value(value, value_type)
+        except (ValueError, TypeError) as e:
+            raise ValueError(f'invalid {_norm_value_type(value_type)}: {e}')
+        if old is not None and _same_setting(old['value'], text, value_type):
+            return 'unchanged'
+        if _needs_admin(config_type, key) and (user is None or user.role != UserRole.ADMIN):
+            raise ValueError('admin access required')
 
-            if not self.db_pool:
-                return web.json_response({'error': 'Database not available'}, status=503)
-
-            if not config_type or not isinstance(updates, dict) or not updates:
-                return web.json_response({'error': 'config_type and updates required'}, status=400)
-
-            result = await self._do_update_settings(
-                config_type, updates, request.get('user'), request.remote
-            )
-            ok = not result['errors']
-            return web.json_response({
-                'success': ok,
-                'message': (f'Settings updated: {config_type}' if ok
-                            else f'Some settings failed: {config_type}'),
-                **result,
-            }, status=200 if ok else 422)
-        except Exception as e:
-            logger.error(f"Error updating settings: {e}", exc_info=True)
-            return web.json_response({'error': str(e)}, status=500)
+        who = await self._audit_user(conn, user)
+        await conn.execute("""
+            INSERT INTO config_settings (config_type, key, value, value_type, updated_by)
+            VALUES ($1, $2, $3, $4, $5)
+            ON CONFLICT (config_type, key) DO UPDATE
+            SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = NOW()
+        """, config_type, key, text, value_type, who)
+        await conn.execute("""
+            INSERT INTO config_history
+            (config_type, key, old_value, new_value, change_source, changed_by, changed_by_username, ip_address)
+            VALUES ($1, $2, $3, $4, 'api', $5, $6, $7)
+        """, config_type, key, old['value'] if old else None, text, who,
+            user.username if user else 'unknown', remote)
+        if _needs_admin(config_type, key):
+            logger.warning(f"{config_type}.{key} set to {_mask_setting(key, text)} by {user.username}")
+        return 'updated'
 
     async def _do_update_settings(self, config_type, updates, user, remote, conn=None):
-        """Shared typed-validated config_settings writer (generic settings
-        endpoints). Returns {'updated': [...], 'skipped': [...],
-        'errors': {...}, 'saved': {...}}; raises only on infra failure.
+        """Write several existing settings. Returns {'updated', 'skipped',
+        'errors', 'saved'}. Pass ``conn`` when the caller already holds one:
+        a second acquire() can deadlock a small pool."""
+        if conn is None:
+            async with self.db_pool.acquire() as own:
+                return await self._do_update_settings(config_type, updates, user, remote, own)
 
-        When `conn` is provided, the caller's existing pooled connection is
-        reused instead of acquiring a new one — this avoids a nested
-        pool.acquire() (which can deadlock a small pool / fail under connection
-        pressure) when a handler that already holds a connection (e.g. the
-        proposal-approval path) calls this writer."""
-        # NOTE: both audit columns are VARCHAR — bind strings.
-        changed_by = str(user.id) if user and getattr(user, 'id', None) is not None else None
-        username = getattr(user, 'username', None) or 'unknown'
-
-        updated, skipped, errors = [], [], {}
-        saved = {}
-
-        async def _run(conn):
-            async with conn.transaction():
-                for key, value in updates.items():
-                    # Get the current value for audit log
-                    old_row = await conn.fetchrow("""
-                        SELECT value, value_type, is_editable FROM config_settings
-                        WHERE config_type = $1 AND key = $2
-                    """, config_type, key)
-
-                    if not old_row:
-                        logger.warning(f"Config {config_type}.{key} not found, skipping")
-                        skipped.append(key)
-                        continue
-                    if old_row['is_editable'] is False:
-                        errors[key] = 'not editable'
-                        continue
-
-                    try:
-                        new_value_str = _serialize_setting_value(
-                            value, old_row['value_type']
-                        )
-                    except (ValueError, TypeError, json.JSONDecodeError) as ve:
-                        errors[key] = f'invalid {_norm_value_type(old_row["value_type"])}: {ve}'
-                        continue
-
-                    if new_value_str == old_row['value']:
-                        continue  # no-op; keep history clean
-
-                    # Update the config setting
-                    await conn.execute("""
-                        UPDATE config_settings
-                        SET value = $1, updated_at = NOW(), updated_by = $2
-                        WHERE config_type = $3 AND key = $4
-                    """, new_value_str, username[:50], config_type, key)
-
-                    # Log the change in config_history
-                    await conn.execute("""
-                        INSERT INTO config_history
-                        (config_type, key, old_value, new_value, change_source, changed_by, changed_by_username, ip_address)
-                        VALUES ($1, $2, $3, $4, 'api', $5, $6, $7)
-                    """, config_type, key, old_row['value'], new_value_str,
-                         changed_by, username[:50], remote)
+        updated, skipped, errors, saved = [], [], {}, {}
+        async with conn.transaction():
+            for key, value in updates.items():
+                try:
+                    outcome = await self._write_setting(conn, config_type, key, value, user, remote)
+                except ValueError as e:
+                    errors[key] = str(e)
+                    continue
+                if outcome == 'updated':
                     updated.append(key)
+                elif outcome == 'missing':
+                    skipped.append(key)
+        # Read back so the UI confirms what was stored, not what it sent.
+        for r in await conn.fetch("""
+                SELECT key, value, value_type FROM config_settings
+                WHERE config_type = $1 AND key = ANY($2::text[])""", config_type, updated):
+            try:
+                saved[r['key']] = _coerce_db_value(r['value'], r['value_type'])
+            except ValueError:
+                saved[r['key']] = r['value']
+            saved[r['key']] = _mask_setting(r['key'], saved[r['key']])
+        return {'updated': updated, 'skipped': skipped, 'errors': errors, 'saved': saved}
 
-            # Re-read what was persisted so the UI confirms reality,
-            # not its own optimistic state.
-            if updated:
-                rows = await conn.fetch("""
-                    SELECT key, value, value_type FROM config_settings
-                    WHERE config_type = $1 AND key = ANY($2::text[])
-                """, config_type, updated)
-                for r in rows:
+    async def _save_module_settings(self, request, items):
+        """Store [(config_type, key, value)] from a module settings page."""
+        if not self.db_pool:
+            return web.json_response({'success': False, 'error': 'Database not available'}, status=503)
+        updated, errors = [], {}
+        async with self.db_pool.acquire() as conn:
+            async with conn.transaction():
+                for config_type, key, value in items:
+                    if value is None:
+                        continue
                     try:
-                        saved[r['key']] = _coerce_db_value(r['value'], r['value_type'])
-                    except Exception:
-                        saved[r['key']] = r['value']
-
-        if conn is not None:
-            await _run(conn)
-        else:
-            async with self.db_pool.acquire() as own_conn:
-                await _run(own_conn)
-
-        return {'updated': updated, 'skipped': skipped,
-                'errors': errors, 'saved': saved}
+                        outcome = await self._write_setting(
+                            conn, config_type, key, value, request['user'],
+                            get_client_ip(request), create=True)
+                    except ValueError as e:
+                        errors[key] = str(e)
+                        continue
+                    if outcome == 'updated':
+                        updated.append(key)
+        if errors:
+            reasons = '; '.join(f'{k}: {v}' for k, v in errors.items())
+            return web.json_response({
+                'success': False, 'updated': updated, 'errors': errors,
+                'error': f'Not saved: {reasons}'[:500],
+            }, status=422)
+        return web.json_response({'success': True, 'message': 'Settings saved', 'updated': updated})
 
     # ===== Generic self-documenting settings surface =====
     # ONE page + three endpoints make EVERY config_settings row editable
@@ -9608,6 +8203,8 @@ class DashboardEndpoints:
     _CONFIG_TYPE_MODULE_MAP = {
         # explicit module labels for types whose prefix is not the module
         'trading': 'DEX', 'risk_management': 'DEX', 'chain': 'DEX',
+        'capital_guard': 'Capital Guard', 'live_gate_config': 'Capital Guard',
+        'trend_desk': 'Trend Desk',
         'ml_settings': 'DEX', 'monitoring_alerts': 'Dashboard',
         'meta_config': 'Meta Controller',
         'copytrading_config': 'Copy Trading',
@@ -9707,13 +8304,14 @@ class DashboardEndpoints:
                     'is_editable': bool(r['is_editable']),
                     'requires_restart': bool(r['requires_restart']),
                     'updated_by': r['updated_by'],
-                    'danger': _is_danger_key(r['key']),
+                    'danger': _is_danger_key(r['key']) or config_type in _GUARD_CONFIG_TYPES,
                 }
                 try:
                     entry['value'] = _coerce_db_value(r['value'], norm_type)
                 except Exception:
                     entry['value'] = r['value']
                     entry['parse_error'] = True
+                entry['value'] = _mask_setting(r['key'], entry['value'])
                 if r['updated_at'] is not None:
                     try:
                         entry['updated_at'] = _iso_utc(r['updated_at'])
@@ -9742,7 +8340,7 @@ class DashboardEndpoints:
             if not config_type or not isinstance(updates, dict) or not updates:
                 return web.json_response({'error': 'updates required'}, status=400)
             result = await self._do_update_settings(
-                config_type, updates, request.get('user'), request.remote
+                config_type, updates, request.get('user'), get_client_ip(request)
             )
             ok = not result['errors']
             return web.json_response({'success': ok, **result},
@@ -9768,13 +8366,16 @@ class DashboardEndpoints:
                 return web.json_response({'error': 'Config manager not available'}, status=503)
 
             # Get history from database
-            history = await self.config_mgr.get_config_history(limit=100)
+            history = [
+                {**row, 'old_value': _mask_setting(row.get('key'), row.get('old_value')),
+                 'new_value': _mask_setting(row.get('key'), row.get('new_value'))}
+                for row in map(dict, await self.config_mgr.get_config_history(limit=100))]
 
             return web.json_response({
                 'success': True,
                 'data': history,
                 'count': len(history)
-            })
+            }, dumps=_json_text)
         except Exception as e:
             logger.error(f"Error getting settings history: {e}", exc_info=True)
             return web.json_response({
@@ -9868,7 +8469,6 @@ class DashboardEndpoints:
                 settings['_has_binance_api'] = bool(secrets.get('BINANCE_TESTNET_API_KEY', log_access=False) or secrets.get('BINANCE_API_KEY', log_access=False) or os.getenv('BINANCE_TESTNET_API_KEY') or os.getenv('BINANCE_API_KEY'))
                 settings['_has_bybit_api'] = bool(secrets.get('BYBIT_TESTNET_API_KEY', log_access=False) or secrets.get('BYBIT_API_KEY', log_access=False) or os.getenv('BYBIT_TESTNET_API_KEY') or os.getenv('BYBIT_API_KEY'))
             except Exception:
-                import os
                 settings['_has_binance_api'] = bool(os.getenv('BINANCE_TESTNET_API_KEY') or os.getenv('BINANCE_API_KEY'))
                 settings['_has_bybit_api'] = bool(os.getenv('BYBIT_TESTNET_API_KEY') or os.getenv('BYBIT_API_KEY'))
 
@@ -9885,92 +8485,30 @@ class DashboardEndpoints:
 
     async def api_save_futures_settings(self, request):
         """Save futures module settings to database"""
-        try:
-            if not self.db_pool:
-                return web.json_response({'error': 'Database not available'}, status=503)
-
-            data = await request.json()
-            user_id = request.get('user_id', None)  # From auth middleware if available
-
-            # Key mapping from UI field names to config field names
-            key_mapping = {
-                'daily_loss_limit': 'max_daily_loss_pct',  # UI uses % field
-                'stop_loss': 'stop_loss_pct',
-                'take_profit': 'take_profit_pct',
-                'trailing_stop': 'trailing_stop_enabled',
-                'trailing_distance': 'trailing_stop_distance',
-                'leverage': 'default_leverage',
-                'capital': 'capital_allocation',
-                'funding_arb': 'funding_arbitrage_enabled',
-                'signal_timeframe': 'signal_timeframe',
-                'scan_interval': 'scan_interval_seconds',
-                'signal_score': 'min_signal_score',
-                'cooldown': 'cooldown_minutes',
-            }
-
-            async with self.db_pool.acquire() as conn:
-                for key, value in data.items():
-                    # Remove ONE leading futures_ prefix. .replace() stripped
-                    # ALL occurrences, collapsing the UI field
-                    # futures_futures_funding_carry_enabled (DB key
-                    # futures_funding_carry_enabled, mig 102) into
-                    # funding_carry_enabled — saves landed on the wrong row.
-                    clean_key = key[len('futures_'):] if key.startswith('futures_') else key
-
-                    # Apply key mapping
-                    clean_key = key_mapping.get(clean_key, clean_key)
-
-                    # Determine config_type from key
-                    config_type = self._get_futures_config_type(clean_key)
-                    if not config_type:
-                        continue
-
-                    # Determine value type
-                    if isinstance(value, bool):
-                        value_type = 'bool'
-                        value_str = str(value).lower()
-                    elif isinstance(value, int):
-                        value_type = 'int'
-                        value_str = str(value)
-                    elif isinstance(value, float):
-                        value_type = 'float'
-                        value_str = str(value)
-                    elif isinstance(value, (dict, list)):
-                        # FUT-RM-08: dict/list settings persisted as JSON so the
-                        # loader's value_type=='json' branch round-trips.
-                        import json as _json
-                        value_type = 'json'
-                        value_str = _json.dumps(value)
-                    else:
-                        value_type = 'string'
-                        value_str = str(value)
-
-                    # Get old value for history
-                    old_row = await conn.fetchrow("""
-                        SELECT value FROM config_settings
-                        WHERE config_type = $1 AND key = $2
-                    """, config_type, clean_key)
-                    old_value = old_row['value'] if old_row else None
-
-                    # Update or insert
-                    await conn.execute("""
-                        INSERT INTO config_settings (config_type, key, value, value_type, updated_by)
-                        VALUES ($1, $2, $3, $4, $5)
-                        ON CONFLICT (config_type, key) DO UPDATE
-                        SET value = $3, value_type = $4, updated_by = $5, updated_at = NOW()
-                    """, config_type, clean_key, value_str, value_type, user_id)
-
-                    # Log to history if changed
-                    if old_value != value_str:
-                        await conn.execute("""
-                            INSERT INTO config_history (config_type, key, old_value, new_value, change_source, changed_by)
-                            VALUES ($1, $2, $3, $4, 'api', $5)
-                        """, config_type, clean_key, old_value, value_str, user_id)
-
-            return web.json_response({'success': True, 'message': 'Settings saved'})
-        except Exception as e:
-            logger.error(f"Error saving futures settings: {e}", exc_info=True)
-            return web.json_response({'success': False, 'error': str(e)}, status=500)
+        # UI field name -> config key
+        key_mapping = {
+            'daily_loss_limit': 'max_daily_loss_pct',  # UI uses % field
+            'stop_loss': 'stop_loss_pct',
+            'take_profit': 'take_profit_pct',
+            'trailing_stop': 'trailing_stop_enabled',
+            'trailing_distance': 'trailing_stop_distance',
+            'leverage': 'default_leverage',
+            'capital': 'capital_allocation',
+            'funding_arb': 'funding_arbitrage_enabled',
+            'scan_interval': 'scan_interval_seconds',
+            'signal_score': 'min_signal_score',
+            'cooldown': 'cooldown_minutes',
+        }
+        items = []
+        for key, value in (await request.json()).items():
+            # ONE leading prefix: the UI field futures_futures_funding_carry_enabled
+            # stands for the key futures_funding_carry_enabled.
+            key = key[len('futures_'):] if key.startswith('futures_') else key
+            key = key_mapping.get(key, key)
+            config_type = self._get_futures_config_type(key)
+            if config_type:
+                items.append((config_type, key, value))
+        return await self._save_module_settings(request, items)
 
     def _get_futures_config_type(self, key: str) -> str:
         """Map a setting key to its config_type"""
@@ -10005,7 +8543,6 @@ class DashboardEndpoints:
             'require_trend_alignment': 'futures_strategy',
             'require_volume_confirmation': 'futures_strategy',
             'min_volume_multiplier': 'futures_risk',
-            'max_consecutive_losses': 'futures_risk',
             'funding_arbitrage_enabled': 'futures_funding', 'funding_arb': 'futures_funding',
             'max_funding_rate': 'futures_funding',
             # Multiple TPs
@@ -10070,7 +8607,6 @@ class DashboardEndpoints:
                 settings['_has_jupiter_api'] = bool(secrets.get('JUPITER_API_KEY', log_access=False) or os.getenv('JUPITER_API_KEY'))
                 settings['_has_helius_api'] = bool(secrets.get('HELIUS_API_KEY', log_access=False) or os.getenv('HELIUS_API_KEY'))
             except Exception:
-                import os
                 settings['_has_solana_wallet'] = bool(os.getenv('SOLANA_WALLET') or os.getenv('SOLANA_MODULE_WALLET'))
                 settings['_has_jupiter_api'] = bool(os.getenv('JUPITER_API_KEY'))
                 settings['_has_helius_api'] = bool(os.getenv('HELIUS_API_KEY'))
@@ -10088,57 +8624,14 @@ class DashboardEndpoints:
 
     async def api_save_solana_settings(self, request):
         """Save solana module settings to database"""
-        try:
-            if not self.db_pool:
-                return web.json_response({'error': 'Database not available'}, status=503)
-
-            data = await request.json()
-            user_id = request.get('user_id', None)
-
-            async with self.db_pool.acquire() as conn:
-                for key, value in data.items():
-                    # Strip ONE leading prefix only (see futures handler note).
-                    clean_key = key[len('solana_'):] if key.startswith('solana_') else key
-                    config_type = self._get_solana_config_type(clean_key)
-                    if not config_type:
-                        continue
-
-                    if isinstance(value, bool):
-                        value_type = 'bool'
-                        value_str = str(value).lower()
-                    elif isinstance(value, int):
-                        value_type = 'int'
-                        value_str = str(value)
-                    elif isinstance(value, float):
-                        value_type = 'float'
-                        value_str = str(value)
-                    else:
-                        value_type = 'string'
-                        value_str = str(value)
-
-                    old_row = await conn.fetchrow("""
-                        SELECT value FROM config_settings
-                        WHERE config_type = $1 AND key = $2
-                    """, config_type, clean_key)
-                    old_value = old_row['value'] if old_row else None
-
-                    await conn.execute("""
-                        INSERT INTO config_settings (config_type, key, value, value_type, updated_by)
-                        VALUES ($1, $2, $3, $4, $5)
-                        ON CONFLICT (config_type, key) DO UPDATE
-                        SET value = $3, value_type = $4, updated_by = $5, updated_at = NOW()
-                    """, config_type, clean_key, value_str, value_type, user_id)
-
-                    if old_value != value_str:
-                        await conn.execute("""
-                            INSERT INTO config_history (config_type, key, old_value, new_value, change_source, changed_by)
-                            VALUES ($1, $2, $3, $4, 'api', $5)
-                        """, config_type, clean_key, old_value, value_str, user_id)
-
-            return web.json_response({'success': True, 'message': 'Settings saved'})
-        except Exception as e:
-            logger.error(f"Error saving solana settings: {e}", exc_info=True)
-            return web.json_response({'success': False, 'error': str(e)}, status=500)
+        items = []
+        for key, value in (await request.json()).items():
+            # Strip ONE leading prefix only (see futures handler note).
+            key = key[len('solana_'):] if key.startswith('solana_') else key
+            config_type = self._get_solana_config_type(key)
+            if config_type:
+                items.append((config_type, key, value))
+        return await self._save_module_settings(request, items)
 
     def _get_solana_config_type(self, key: str) -> str:
         """Map a solana setting key to its config_type"""
@@ -10179,7 +8672,7 @@ class DashboardEndpoints:
         """Fetch stats from Solana module health server"""
         try:
             solana_port = int(os.getenv('SOLANA_HEALTH_PORT', '8082'))
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                 async with session.get(f'http://localhost:{solana_port}/stats', timeout=5) as resp:
                     if resp.status == 200:
                         data = await resp.json()
@@ -10201,24 +8694,19 @@ class DashboardEndpoints:
                     async with self.db_pool.acquire() as conn:
                         # Get open positions
                         pos_rows = await conn.fetch("""
-                            SELECT
-                                position_id, token_symbol, token_address, strategy,
-                                entry_price, current_price, amount, unrealized_pnl,
-                                unrealized_pnl_percentage, opened_at
-                            FROM positions
-                            WHERE chain = 'SOLANA' AND status = 'open'
-                            ORDER BY opened_at DESC
+                            SELECT position_id, token_symbol, strategy, entry_price, value_sol
+                            FROM solana_positions ORDER BY opened_at DESC
                         """)
                         for row in pos_rows:
                             db_positions.append({
                                 'position_id': row['position_id'],
                                 'token': row['token_symbol'],
                                 'token_symbol': row['token_symbol'],
-                                'strategy': row['strategy'] or 'pumpfun',
+                                'strategy': row['strategy'],
                                 'entry_price': float(row['entry_price'] or 0),
-                                'current_price': float(row['current_price'] or row['entry_price'] or 0),
-                                'amount_sol': float(row['amount'] or 0),
-                                'pnl_pct': float(row['unrealized_pnl_percentage'] or 0),
+                                'current_price': None,  # only the module knows it
+                                'amount_sol': float(row['value_sol'] or 0),
+                                'pnl_pct': 0,
                                 'source': 'database'
                             })
 
@@ -10229,13 +8717,15 @@ class DashboardEndpoints:
                                 COUNT(*) FILTER (WHERE pnl_sol > 0) as winning_trades,
                                 COALESCE(SUM(pnl_sol), 0) as total_pnl
                             FROM solana_trades
+                            WHERE NOT COALESCE((metadata->>'excluded')::boolean, false)
+                              AND exit_time IS NOT NULL AND pnl_sol <> 'NaN'
                         """)
                         if stats_row:
                             total_trades = stats_row['total_trades'] or 0
                             winning_trades = stats_row['winning_trades'] or 0
                             total_pnl_sol = float(stats_row['total_pnl'] or 0)
                 except Exception as e:
-                    logger.debug(f"Could not fetch Solana data from DB: {e}")
+                    logger.warning(f"Could not read Solana data from the database: {e}")
 
             return web.json_response({
                 'success': False,
@@ -10283,7 +8773,7 @@ class DashboardEndpoints:
         # Try to get positions from running module first
         try:
             solana_port = int(os.getenv('SOLANA_HEALTH_PORT', '8082'))
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                 async with session.get(f'http://localhost:{solana_port}/stats', timeout=5) as resp:
                     if resp.status == 200:
                         data = await resp.json()
@@ -10335,76 +8825,7 @@ class DashboardEndpoints:
                                 'source': 'solana_positions'
                             })
                     except Exception as sp_err:
-                        logger.debug(f"Could not fetch from solana_positions: {sp_err}")
-
-                    # Secondary fallback: generic positions table
-                    if not positions:
-                        rows = await conn.fetch("""
-                        SELECT
-                            position_id, token_symbol, token_address, strategy,
-                            entry_price, current_price, amount, usd_value,
-                            unrealized_pnl, unrealized_pnl_percentage,
-                            opened_at, status
-                        FROM positions
-                        WHERE chain = 'SOLANA' AND status = 'open'
-                        ORDER BY opened_at DESC
-                    """)
-                        for row in rows:
-                            positions.append({
-                                'position_id': row['position_id'],
-                                'token': row['token_symbol'],
-                                'token_symbol': row['token_symbol'],
-                                'token_address': row['token_address'],
-                                'strategy': row['strategy'] or 'pumpfun',
-                                'entry_price': float(row['entry_price'] or 0),
-                                'current_price': float(row['current_price'] or row['entry_price'] or 0),
-                                'amount_sol': float(row['amount'] or 0),
-                                'usd_value': float(row['usd_value'] or 0),
-                                'unrealized_pnl': float(row['unrealized_pnl'] or 0),
-                                'pnl_pct': float(row['unrealized_pnl_percentage'] or 0),
-                                'opened_at': row['opened_at'].isoformat() if row['opened_at'] else '',
-                                'status': row['status'],
-                                'source': 'database'
-                            })
-
-                    # Also check solana_trades for entries without exit
-                    if not positions:
-                        try:
-                            trade_rows = await conn.fetch("""
-                                SELECT
-                                    trade_id, token_symbol, token_mint, strategy,
-                                    entry_price, amount_sol, sol_price_usd,
-                                    entry_time, is_simulated
-                                FROM solana_trades
-                                WHERE exit_time IS NULL OR exit_price IS NULL OR exit_price = 0
-                                ORDER BY entry_time DESC
-                                LIMIT 50
-                            """)
-                            for row in trade_rows:
-                                entry_price = float(row['entry_price'] or 0)
-                                amount_sol = float(row['amount_sol'] or 0)
-                                sol_price = float(row['sol_price_usd'] or 0)
-                                usd_value = amount_sol * sol_price if sol_price > 0 else 0
-
-                                positions.append({
-                                    'position_id': row['trade_id'],
-                                    'token': row['token_symbol'],
-                                    'token_symbol': row['token_symbol'],
-                                    'token_address': row['token_mint'],
-                                    'strategy': row['strategy'] or 'pumpfun',
-                                    'entry_price': entry_price,
-                                    'current_price': entry_price,  # No real-time price available
-                                    'amount_sol': amount_sol,
-                                    'usd_value': usd_value,
-                                    'unrealized_pnl': 0,
-                                    'pnl_pct': 0,
-                                    'opened_at': row['entry_time'].isoformat() if row['entry_time'] else '',
-                                    'status': 'open',
-                                    'source': 'solana_trades',
-                                    'is_simulated': row['is_simulated']
-                                })
-                        except Exception as trade_err:
-                            logger.debug(f"Could not fetch from solana_trades: {trade_err}")
+                        logger.warning(f"Could not read solana_positions: {sp_err}")
 
                     if positions:
                         logger.info(f"Loaded {len(positions)} Solana positions from database")
@@ -10520,7 +8941,7 @@ class DashboardEndpoints:
         try:
             data = await request.json()
             solana_port = int(os.getenv('SOLANA_HEALTH_PORT', '8082'))
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                 async with session.post(
                     f'http://localhost:{solana_port}/close-position',
                     json=data,
@@ -10535,13 +8956,13 @@ class DashboardEndpoints:
             }, status=503)
         except Exception as e:
             logger.error(f"Error closing solana position: {e}")
-            return web.json_response({'success': False, 'error': str(e)}, status=500)
+            return web.json_response({'success': False, 'error': _module_call_error('Solana', e)}, status=503)
 
     async def api_solana_close_all_positions(self, request):
         """Proxy close all positions request to Solana module"""
         try:
             solana_port = int(os.getenv('SOLANA_HEALTH_PORT', '8082'))
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                 async with session.post(
                     f'http://localhost:{solana_port}/close-all-positions',
                     timeout=60
@@ -10555,13 +8976,13 @@ class DashboardEndpoints:
             }, status=503)
         except Exception as e:
             logger.error(f"Error closing all solana positions: {e}")
-            return web.json_response({'success': False, 'error': str(e)}, status=500)
+            return web.json_response({'success': False, 'error': _module_call_error('Solana', e)}, status=503)
 
     async def api_solana_trading_status(self, request):
         """Get Solana trading status including block status"""
         try:
             solana_port = int(os.getenv('SOLANA_HEALTH_PORT', '8082'))
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                 async with session.get(f'http://localhost:{solana_port}/trading/status', timeout=5) as resp:
                     if resp.status == 200:
                         data = await resp.json()
@@ -10584,7 +9005,7 @@ class DashboardEndpoints:
             solana_port = int(os.getenv('SOLANA_HEALTH_PORT', '8082'))
             data = await request.json() if request.content_length else {}
 
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                 async with session.post(
                     f'http://localhost:{solana_port}/trading/unblock',
                     json=data,
@@ -10606,7 +9027,7 @@ class DashboardEndpoints:
         """Fetch stats from DEX module health server"""
         try:
             dex_port = int(os.getenv('DEX_HEALTH_PORT', '8085'))
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                 async with session.get(f'http://localhost:{dex_port}/stats', timeout=5) as resp:
                     if resp.status == 200:
                         data = await resp.json()
@@ -10630,7 +9051,7 @@ class DashboardEndpoints:
         """Fetch positions from DEX module health server"""
         try:
             dex_port = int(os.getenv('DEX_HEALTH_PORT', '8085'))
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                 async with session.get(f'http://localhost:{dex_port}/positions', timeout=5) as resp:
                     if resp.status == 200:
                         data = await resp.json()
@@ -10651,7 +9072,7 @@ class DashboardEndpoints:
         """Fetch block status from DEX module health server"""
         try:
             dex_port = int(os.getenv('DEX_HEALTH_PORT', '8085'))
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                 async with session.get(f'http://localhost:{dex_port}/block-status', timeout=5) as resp:
                     if resp.status == 200:
                         data = await resp.json()
@@ -10672,7 +9093,7 @@ class DashboardEndpoints:
         """Fetch trading status from DEX module health server"""
         try:
             dex_port = int(os.getenv('DEX_HEALTH_PORT', '8085'))
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                 async with session.get(f'http://localhost:{dex_port}/trading/status', timeout=5) as resp:
                     if resp.status == 200:
                         data = await resp.json()
@@ -10703,7 +9124,7 @@ class DashboardEndpoints:
             dex_port = int(os.getenv('DEX_HEALTH_PORT', '8085'))
             data = await request.json() if request.content_length else {}
 
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                 async with session.post(
                     f'http://localhost:{dex_port}/trading/unblock',
                     json=data,
@@ -10745,92 +9166,39 @@ class DashboardEndpoints:
             }, status=500)
 
     async def api_get_sensitive_config(self, request):
-        """Get a specific sensitive configuration with decrypted value (admin only)"""
-        try:
-            if not self.config_mgr:
-                return web.json_response({'error': 'Config manager not available'}, status=503)
-
-            key = request.match_info.get('key')
-
-            if not key:
-                return web.json_response({
-                    'success': False,
-                    'error': 'Key parameter is required'
-                }, status=400)
-
-            # Get sensitive config with decrypted value and metadata
-            config = await self.config_mgr.get_sensitive_config_with_metadata(key)
-
-            if config:
-                user = request.get('user')
-                logger.info(f"Admin {user.username if user else 'unknown'} accessed sensitive config: {key}")
-
-                return web.json_response({
-                    'success': True,
-                    'data': config
-                })
-            else:
-                return web.json_response({
-                    'success': False,
-                    'error': f'Sensitive config "{key}" not found'
-                }, status=404)
-
-        except Exception as e:
-            logger.error(f"Error getting sensitive config: {e}", exc_info=True)
-            return web.json_response({
-                'success': False,
-                'error': str(e)
-            }, status=500)
+        """Metadata of one sensitive configuration, value masked: a stored
+        secret never travels back to a browser."""
+        if not self.config_mgr:
+            return web.json_response({'error': 'Config manager not available'}, status=503)
+        key = request.match_info['key']
+        config = await self.config_mgr.get_sensitive_config_with_metadata(key)
+        if not config:
+            return web.json_response(
+                {'success': False, 'error': f'Sensitive config "{key}" not found'}, status=404)
+        return web.json_response({'success': True, 'data': {**config, 'value': _SECRET_MASK}})
 
     async def api_set_sensitive_config(self, request):
         """Set or update a sensitive configuration value (admin only)"""
-        try:
-            if not self.config_mgr:
-                return web.json_response({'error': 'Config manager not available'}, status=503)
-
-            data = await request.json()
-            key = data.get('key')
-            value = data.get('value')
-            description = data.get('description', '')
-            rotation_days = data.get('rotation_days', 30)
-
-            if not key or not value:
-                return web.json_response({
-                    'success': False,
-                    'error': 'Key and value are required'
-                }, status=400)
-
-            # Get user ID from request
-            user = request.get('user')
-            user_id = user.id if user else None
-
-            # Set the sensitive config (will be encrypted)
-            success = await self.config_mgr.set_sensitive_config(
-                key=key,
-                value=value,
-                description=description,
-                user_id=user_id,
-                rotation_days=rotation_days
-            )
-
-            if success:
-                logger.info(f"Admin {user.username if user else 'unknown'} set sensitive config: {key}")
-                return web.json_response({
-                    'success': True,
-                    'message': f'Sensitive config {key} saved successfully'
-                })
-            else:
-                return web.json_response({
-                    'success': False,
-                    'error': 'Failed to save sensitive config'
-                }, status=500)
-
-        except Exception as e:
-            logger.error(f"Error setting sensitive config: {e}", exc_info=True)
-            return web.json_response({
-                'success': False,
-                'error': str(e)
-            }, status=500)
+        if not self.config_mgr:
+            return web.json_response({'error': 'Config manager not available'}, status=503)
+        if not getattr(self.config_mgr, 'encryption_manager', None):
+            return web.json_response(
+                {'success': False, 'error': 'No encryption key is configured, so nothing was stored'}, status=503)
+        data = await request.json()
+        key, value = str(data.get('key') or '').strip(), data.get('value')
+        if not key or not isinstance(value, str) or not value:
+            return web.json_response({'success': False, 'error': 'Key and value are required'}, status=400)
+        if value == _SECRET_MASK:  # only the metadata was edited
+            value = await self.config_mgr.get_sensitive_config(key)
+            if not value:
+                return web.json_response({'success': False, 'error': 'A value is required'}, status=400)
+        stored = await self.config_mgr.set_sensitive_config(
+            key=key, value=value, description=data.get('description'), user_id=request['user'].id,
+            rotation_days=int(data.get('rotation_days') or data.get('rotation_interval_days') or 30))
+        if not stored:
+            return web.json_response({'success': False, 'error': 'Failed to save sensitive config'}, status=500)
+        logger.info(f"Admin {request['user'].username} set sensitive config: {key}")
+        return web.json_response({'success': True, 'message': f'Sensitive config "{key}" saved successfully'})
 
     async def api_delete_sensitive_config(self, request):
         """Delete a sensitive configuration (admin only)"""
@@ -10874,46 +9242,20 @@ class DashboardEndpoints:
     # ==================== API - TRADING CONTROLS ====================
     
     async def api_execute_trade(self, request):
-        """Execute manual trade"""
-        try:
-            data = await request.json()
-            
-            token = data.get('token')
-            side = data.get('side')  # buy/sell
-            amount = data.get('amount')
-            order_type = data.get('order_type', 'market')
-            
-            if not all([token, side, amount]):
-                return web.json_response({
-                    'success': False,
-                    'error': 'Missing required fields'
-                }, status=400)
-            
-            # Create and execute order
-            order = {
-                'token': token,
-                'side': side,
-                'amount': amount,
-                'type': order_type,
-                'source': 'manual_dashboard'
-            }
-            
-            result = await self.orders.create_order_from_params(
-                token_address=token,
-                side=side,
-                amount=Decimal(str(amount)),
-                order_type=order_type,
-                price=None
-            )
-            
-            return web.json_response({
-                'success': True,
-                'message': 'Trade executed successfully',
-                'order_id': result
-            })
-        except Exception as e:
-            logger.error(f"Error executing trade: {e}")
-            return web.json_response({'error': str(e)}, status=500)
+        """Manual DEX order; needs the in-process engine."""
+        if not self.orders:
+            return web.json_response(
+                {'success': False, 'error': 'Only available inside the DEX process; this dashboard runs standalone'}, status=503)
+        data = await request.json()
+        token, side, amount = data.get('token'), data.get('side'), Decimal(str(data.get('amount') or 0))
+        if not token or side not in ('buy', 'sell') or not amount.is_finite() or amount <= 0:
+            return web.json_response(
+                {'success': False, 'error': 'token, side (buy or sell) and a positive amount are required'}, status=400)
+        order_id = await self.orders.create_order_from_params(
+            token_address=token, side=side, amount=amount,
+            order_type=data.get('order_type', 'market'), price=None)
+        logger.warning(f"Manual {side} order {order_id} by {request['user'].username}")
+        return web.json_response({'success': True, 'message': 'Order submitted', 'order_id': order_id})
     
     async def api_close_position(self, request):
         """Close a position.
@@ -10956,7 +9298,7 @@ class DashboardEndpoints:
                     async with self.db.pool.acquire() as conn:
                         ct_row = await conn.fetchrow(
                             "SELECT trade_id FROM copytrading_trades "
-                            "WHERE trade_id = $1 AND status = 'open'",
+                            "WHERE trade_id = $1 AND status IN ('open', 'closing')",
                             safe,
                         )
                 except Exception:
@@ -10971,17 +9313,6 @@ class DashboardEndpoints:
                         return web.json_response({
                             'success': False, 'error': f'flag write failed: {e}'
                         }, status=500)
-                    # Best-effort UI flip
-                    try:
-                        async with self.db.pool.acquire() as conn:
-                            await conn.execute(
-                                "UPDATE copytrading_positions "
-                                "SET status='closing', updated_at=NOW() "
-                                "WHERE trade_id = $1 AND status='open'",
-                                safe,
-                            )
-                    except Exception:
-                        pass
                     return web.json_response({
                         'success': True,
                         'trade_id': safe,
@@ -11002,8 +9333,7 @@ class DashboardEndpoints:
                     async with self.db.pool.acquire() as conn:
                         dex_row = await conn.fetchrow(
                             "SELECT id FROM trades "
-                            "WHERE id = $1::bigint AND status = 'open' "
-                            "AND UPPER(COALESCE(chain,'')) NOT IN ('SOLANA','SOL')",
+                            "WHERE id = $1::bigint AND status = 'open'",
                             int(safe) if safe.isdigit() else -1,
                         )
                 except Exception:
@@ -11214,7 +9544,7 @@ class DashboardEndpoints:
         """
         try:
             futures_port = int(os.getenv('FUTURES_HEALTH_PORT', '8081'))
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                 async with session.get(f'http://localhost:{futures_port}/positions', timeout=5) as resp:
                     if resp.status == 200:
                         data = await resp.json()
@@ -11249,7 +9579,7 @@ class DashboardEndpoints:
         limit = max(1, min(100000, limit))
         try:
             futures_port = int(os.getenv('FUTURES_HEALTH_PORT', '8081'))
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                 async with session.get(f'http://localhost:{futures_port}/trades?limit={limit}', timeout=5) as resp:
                     if resp.status == 200:
                         data = await resp.json()
@@ -11381,7 +9711,7 @@ class DashboardEndpoints:
                 }, status=400)
 
             futures_port = int(os.getenv('FUTURES_HEALTH_PORT', '8081'))
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                 async with session.post(
                     f'http://localhost:{futures_port}/position/close',
                     json={'symbol': symbol},
@@ -11395,14 +9725,14 @@ class DashboardEndpoints:
             logger.error(f"Error closing futures position: {e}")
             return web.json_response({
                 'success': False,
-                'error': f'Futures module not available: {str(e)}'
+                'error': _module_call_error('Futures', e)
             }, status=503)
 
     async def api_futures_close_all_positions(self, request):
         """Close all futures positions"""
         try:
             futures_port = int(os.getenv('FUTURES_HEALTH_PORT', '8081'))
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                 async with session.post(
                     f'http://localhost:{futures_port}/positions/close-all',
                     timeout=30
@@ -11414,7 +9744,7 @@ class DashboardEndpoints:
             logger.error(f"Error closing all futures positions: {e}")
             return web.json_response({
                 'success': False,
-                'error': f'Futures module not available: {str(e)}'
+                'error': _module_call_error('Futures', e)
             }, status=503)
 
     async def api_futures_trading_status(self, request):
@@ -11429,7 +9759,7 @@ class DashboardEndpoints:
         reconcile = self._read_futures_reconcile_state()
         try:
             futures_port = int(os.getenv('FUTURES_HEALTH_PORT', '8081'))
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                 async with session.get(f'http://localhost:{futures_port}/trading/status', timeout=5) as resp:
                     if resp.status == 200:
                         data = await resp.json()
@@ -11459,7 +9789,7 @@ class DashboardEndpoints:
             futures_port = int(os.getenv('FUTURES_HEALTH_PORT', '8081'))
             data = await request.json() if request.content_length else {}
 
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                 async with session.post(
                     f'http://localhost:{futures_port}/trading/unblock',
                     json=data,
@@ -11476,51 +9806,27 @@ class DashboardEndpoints:
             }, status=503)
 
     async def api_modify_position(self, request):
-        """Modify position (stop loss, take profit)"""
-        try:
-            data = await request.json()
-            position_id = data.get('position_id')
-            modifications = data.get('modifications', {})
-            
-            if not position_id:
-                return web.json_response({
-                    'success': False,
-                    'error': 'Position ID required'
-                }, status=400)
-            
-            result = self.portfolio.update_position(position_id, modifications)
-            
-            return web.json_response({
-                'success': True,
-                'message': 'Position modified successfully',
-                'data': result
-            })
-        except Exception as e:
-            logger.error(f"Error modifying position: {e}")
-            return web.json_response({'error': str(e)}, status=500)
+        """Change stop loss / take profit; needs the in-process engine."""
+        if not self.portfolio:
+            return web.json_response(
+                {'success': False, 'error': 'Only available inside the DEX process; this dashboard runs standalone'}, status=503)
+        data = await request.json()
+        if not data.get('position_id'):
+            return web.json_response({'success': False, 'error': 'Position ID required'}, status=400)
+        result = self.portfolio.update_position(data['position_id'], data.get('modifications') or {})
+        return web.json_response({'success': True, 'message': 'Position modified successfully', 'data': result})
     
     async def api_cancel_order(self, request):
-        """Cancel an order"""
-        try:
-            data = await request.json()
-            order_id = data.get('order_id')
-            
-            if not order_id:
-                return web.json_response({
-                    'success': False,
-                    'error': 'Order ID required'
-                }, status=400)
-            
-            result = self.orders.cancel_order(order_id)
-            
-            return web.json_response({
-                'success': True,
-                'message': 'Order cancelled successfully',
-                'data': result
-            })
-        except Exception as e:
-            logger.error(f"Error cancelling order: {e}")
-            return web.json_response({'error': str(e)}, status=500)
+        """Cancel an order; needs the in-process engine."""
+        if not self.orders:
+            return web.json_response(
+                {'success': False, 'error': 'Only available inside the DEX process; this dashboard runs standalone'}, status=503)
+        order_id = (await request.json()).get('order_id')
+        if not order_id:
+            return web.json_response({'success': False, 'error': 'Order ID required'}, status=400)
+        if not await self.orders.cancel_order(order_id):
+            return web.json_response({'success': False, 'error': 'Order not found or no longer open'}, status=409)
+        return web.json_response({'success': True, 'message': 'Order cancelled'})
     
     # ==================== API - REPORTS ====================
     
@@ -11606,188 +9912,9 @@ class DashboardEndpoints:
     
     # ==================== API - BACKTESTING ====================
     
-    async def api_run_backtest(self, request):
-        """Run backtest with parameters"""
-        try:
-            data = await request.json()
-            
-            strategy = data.get('strategy')
-            start_date = data.get('start_date')
-            end_date = data.get('end_date')
-            initial_balance = data.get('initial_balance', 1.0)
-            parameters = data.get('parameters', {})
-            
-            # Run backtest
-            test_id = f"backtest_{datetime.utcnow().strftime('%Y%m%d%H%M%S')}"
-            
-            # Store backtest task
-            self.backtests[test_id] = {'status': 'running', 'progress': 'Initializing...'}
-            asyncio.create_task(self._run_backtest_task(
-                test_id, strategy, start_date, end_date, initial_balance, parameters
-            ))
-            
-            return web.json_response({
-                'success': True,
-                'test_id': test_id,
-                'message': 'Backtest started'
-            })
-        except Exception as e:
-            logger.error(f"Error starting backtest: {e}")
-            return web.json_response({'error': str(e)}, status=500)
-    
-    async def api_backtest_results(self, request):
-        """Get backtest results"""
-        try:
-            test_id = request.match_info['test_id']
-            results = self.backtests.get(test_id, {'status': 'not_found'})
-
-            return web.json_response({
-                'success': True,
-                'data': results
-            })
-        except Exception as e:
-            logger.error(f"Error getting backtest results: {e}")
-            return web.json_response({'error': str(e)}, status=500)
-
-    async def api_backtest_export(self, request):
-        """Export backtest results as CSV. The frontend's
-        backtest.js called this endpoint but it wasn't registered,
-        producing a 404 on every Export click (audit agent 1 HIGH #4).
-
-        Result schema is flexible (backtest engine is in flux) so we
-        emit one CSV row per top-level key/value, plus per-trade rows
-        if results.trades is a list. Returns text/csv with a sensible
-        filename so the browser downloads it directly.
-        """
-        try:
-            import csv
-            import io
-            test_id = request.match_info['test_id']
-            results = self.backtests.get(test_id)
-            if not results or results.get('status') == 'not_found':
-                return web.json_response({'error': 'backtest not found'}, status=404)
-
-            buf = io.StringIO()
-            writer = csv.writer(buf)
-            writer.writerow(['metric', 'value'])
-            # Top-level scalars (skip 'trades' — handled separately)
-            for k, v in (results.items() if isinstance(results, dict) else []):
-                if k == 'trades' or isinstance(v, (list, dict)):
-                    continue
-                writer.writerow([k, v])
-
-            trades = results.get('trades') if isinstance(results, dict) else None
-            if isinstance(trades, list) and trades:
-                writer.writerow([])
-                headers = sorted({k for t in trades if isinstance(t, dict) for k in t.keys()})
-                writer.writerow(headers)
-                for t in trades:
-                    if isinstance(t, dict):
-                        writer.writerow([t.get(h, '') for h in headers])
-
-            return web.Response(
-                text=buf.getvalue(),
-                content_type='text/csv',
-                headers={'Content-Disposition': f'attachment; filename="backtest_{test_id}.csv"'},
-            )
-        except Exception as e:
-            logger.error(f"Error exporting backtest results: {e}")
-            return web.json_response({'error': str(e)}, status=500)
-    
     # ==================== API - STRATEGY ====================
     
-    async def api_get_strategy_params(self, request):
-        """Get strategy parameters"""
-        try:
-            strategy_name = request.query.get('strategy', 'all')
-            
-            # Get parameters from config or strategy manager
-            params = {}
-            
-            return web.json_response({
-                'success': True,
-                'data': params
-            })
-        except Exception as e:
-            logger.error(f"Error getting strategy parameters: {e}")
-            return web.json_response({'error': str(e)}, status=500)
-    
-    async def api_update_strategy_params(self, request):
-        """Update strategy parameters"""
-        try:
-            data = await request.json()
-            strategy_name = data.get('strategy')
-            parameters = data.get('parameters', {})
-            
-            # Update strategy parameters
-            # This should update the strategy configuration
-            
-            return web.json_response({
-                'success': True,
-                'message': f'Strategy parameters updated: {strategy_name}'
-            })
-        except Exception as e:
-            logger.error(f"Error updating strategy parameters: {e}")
-            return web.json_response({'error': str(e)}, status=500)
-    
     # ==================== SSE HANDLER ====================
-    
-    async def sse_handler(self, request):
-        """Server-Sent Events for real-time updates"""
-        async with sse_response(request) as resp:
-            try:
-                # ✅ ADD: Send initial connection message
-                await resp.send(json.dumps({
-                    'type': 'connected',
-                    'timestamp': datetime.utcnow().isoformat()
-                }))
-                
-                while True:
-                    try:
-                        # ✅ FIX: Increase interval from 2 to 10 seconds
-                        await asyncio.sleep(10)  # Changed from 2 to 10
-                        
-                        # Send updates
-                        # Send updates
-                        if self.db:
-                            try:
-                                async with self.db.pool.acquire() as conn:
-                                    result = await conn.fetchrow("""
-                                        SELECT 
-                                            COALESCE(SUM(CASE 
-                                                WHEN status = 'closed' 
-                                                THEN (exit_price - entry_price) * amount 
-                                                ELSE 0 
-                                            END), 0) as total_pnl
-                                        FROM trades
-                                    """)
-                                    if result:
-                                        total_pnl = float(result['total_pnl'])
-                                        portfolio_value = 400 + total_pnl
-                                        
-                                        await resp.send(json.dumps({
-                                            'type': 'portfolio_update',
-                                            'data': {
-                                                'value': portfolio_value,
-                                                'pnl': total_pnl,
-                                                'timestamp': datetime.utcnow().isoformat()
-                                            }
-                                        }))
-                            except Exception as e:
-                                logger.debug(f"Error getting portfolio update: {e}")
-                        
-                    except asyncio.CancelledError:
-                        logger.debug("SSE connection cancelled")
-                        break
-                        
-            except ConnectionResetError:
-                logger.debug("SSE connection reset by client")
-            except Exception as e:
-                logger.error(f"SSE error: {e}")
-            finally:
-                logger.debug("SSE connection closed")
-        
-        return resp
     
     # ==================== HELPER METHODS ====================
 
@@ -11836,219 +9963,29 @@ class DashboardEndpoints:
         return default_name
     
     async def _send_initial_data(self, sid):
-        """Send initial data to newly connected client"""
-        try:
-            # Get portfolio summary
-            # Calculate real P&L from database
-            initial_balance = 400.0
-            cumulative_pnl = 0.0
-
-            if self.db:
-                async with self.db.pool.acquire() as conn:
-                    result = await conn.fetchrow("""
-                        SELECT COALESCE(SUM(CASE 
-                            WHEN status = 'closed' 
-                            THEN (exit_price - entry_price) * amount 
-                            ELSE 0 
-                        END), 0) as total_pnl
-                        FROM trades
-                    """)
-                    if result:
-                        cumulative_pnl = float(result['total_pnl'])
-
-            portfolio_value = initial_balance + cumulative_pnl
-
-            portfolio_data = {
-                'total_value': portfolio_value,
-                'cash_balance': initial_balance,
-                'realized_pnl': cumulative_pnl,
-                'daily_pnl': cumulative_pnl,
-                'open_positions': len(self.engine.active_positions) if self.engine else 0
-            }
-            
-            # ✅ FIX: Get ACTUAL positions from engine
-            positions_data = []
-            if self.engine and hasattr(self.engine, 'active_positions'):
-                for token_address, position in self.engine.active_positions.items():
-                    positions_data.append({
-                        'id': position.get('id'),
-                        'token_address': token_address,
-                        'token_symbol': position.get('token_symbol', 'Unknown'),
-                        'entry_price': float(position.get('entry_price', 0)),
-                        'current_price': float(position.get('current_price', position.get('entry_price', 0))),
-                        'amount': float(position.get('amount', 0)),
-                        'unrealized_pnl': float(position.get('unrealized_pnl', 0)),
-                        'status': position.get('status', 'open')
-                    })
-            
-            # ✅ FIX: Get ACTUAL recent orders from database
-            orders_data = []
-            if self.db:
-                try:
-                    recent_trades = await self.db.get_recent_trades(limit=10)
-                    orders_data = self._serialize_decimals(recent_trades)
-                except Exception as e:
-                    logger.error(f"Error getting recent trades: {e}")
-            
-            # Send initial data
-            await self.sio.emit('initial_data', {
-                'portfolio': portfolio_data,
-                'positions': positions_data,
-                'orders': orders_data
-            }, room=sid)
-            
-            logger.debug(f"Sent initial data to {sid}: {len(positions_data)} positions, {len(orders_data)} orders")
-            
-        except Exception as e:
-            logger.error(f"Error sending initial data: {e}")
+        """Tell a new client to load its tables over the API."""
+        await self.sio.emit('initial_data', {}, room=sid)
     
     async def _broadcast_loop(self):
-        """Broadcast updates to all connected clients"""
+        """Push the open-position count, and drop sockets whose login ended."""
         while True:
+            await asyncio.sleep(15)
             try:
-                await asyncio.sleep(5)
-                
-                if not self.sio.manager.rooms:
-                    continue
-                
-                # Broadcast dashboard updates
-                # Get open positions count from engine
-                open_positions = 0
-                if self.engine and hasattr(self.engine, 'active_positions'):
-                    open_positions = len(self.engine.active_positions)
-
-                # Get P&L and portfolio value from database
-                # Get P&L and portfolio value from database
-                total_pnl = 0
-                portfolio_value = 400  # Default initial balance
-                starting_balance = 400
-
-                if self.db:
-                    try:
-                        # Query database directly for accurate P&L
-                        async with self.db.pool.acquire() as conn:
-                            result = await conn.fetchrow("""
-                                SELECT 
-                                    COALESCE(SUM(CASE 
-                                        WHEN status = 'closed' 
-                                        THEN (exit_price - entry_price) * amount 
-                                        ELSE 0 
-                                    END), 0) as total_pnl
-                                FROM trades
-                            """)
-                            if result:
-                                total_pnl = float(result['total_pnl'])
-                                portfolio_value = starting_balance + total_pnl
-                    except Exception as e:
-                        logger.debug(f"Error getting performance data for broadcast: {e}")
-
-                # Broadcast the update
-                try:
+                if self.auth_service.db_pool is None:
+                    self.auth_service.db_pool = getattr(self.db, 'pool', None)
+                for sid, session_id in list(self._sio_sessions.items()):
+                    if not await self.auth_service.validate_session(session_id, touch=False):
+                        await self.sio.disconnect(sid)
+                if self._sio_sessions and self.auth_service.db_pool:
+                    stats = await fetch_module_stats(self.auth_service.db_pool)
                     await self.sio.emit('dashboard_update', {
-                        'portfolio_value': float(portfolio_value),
-                        'daily_pnl': float(total_pnl),
-                        'open_positions': open_positions,
-                        'timestamp': datetime.utcnow().isoformat()
+                        'open_positions': combine(stats, 'live')['open'] + combine(stats, 'paper')['open'],
+                        'timestamp': _iso_utc(datetime.now(timezone.utc)),
                     })
-                except Exception as e:
-                    logger.debug(f"Error broadcasting dashboard update: {e}")
-                
-                # Broadcast wallet balance updates
-                # Broadcast wallet balance updates check differences
-                try:
-                    # Get cumulative P&L from database (same as dashboard_update)
-                    cumulative_pnl = 0
-                    if self.db:
-                        try:
-                            async with self.db.pool.acquire() as conn:
-                                result = await conn.fetchrow("""
-                                    SELECT 
-                                        COALESCE(SUM(CASE 
-                                            WHEN status = 'closed' 
-                                            THEN (exit_price - entry_price) * amount 
-                                            ELSE 0 
-                                        END), 0) as total_pnl
-                                    FROM trades
-                                """)
-                                if result:
-                                    cumulative_pnl = float(result['total_pnl'])
-                        except Exception as e:
-                            logger.debug(f"Error getting cumulative PnL: {e}")
-                    
-                    # Calculate total portfolio value
-                    starting_balance = 400.0
-                    total_portfolio_value = starting_balance + cumulative_pnl
-                    
-                    # Calculate position values by chain
-                    positions_by_chain = {}
-                    if self.engine and self.engine.active_positions:
-                        for pos_id, position in self.engine.active_positions.items():
-                            chain = position.get('chain', 'unknown').upper()
-                            if chain not in positions_by_chain:
-                                positions_by_chain[chain] = []
-                            positions_by_chain[chain].append(position)
-                    
-                    balances = {}
-                    for chain in ['ETHEREUM', 'BSC', 'BASE', 'SOLANA']:
-                        chain_positions = positions_by_chain.get(chain, [])
-                        
-                        # Calculate position value for this chain
-                        chain_position_value = 0
-                        chain_position_cost = 0
-                        
-                        for pos in chain_positions:
-                            entry_price = float(pos.get('entry_price', 0))
-                            current_price = float(pos.get('current_price', entry_price))
-                            amount = float(pos.get('amount', 0))
-                            
-                            pos_cost = entry_price * amount
-                            pos_value = current_price * amount
-                            
-                            chain_position_value += pos_value
-                            chain_position_cost += pos_cost
-                        
-                        # Calculate unrealized P&L for this chain
-                        chain_unrealized_pnl = chain_position_value - chain_position_cost
-                        chain_pnl_pct = (chain_unrealized_pnl / chain_position_cost * 100) if chain_position_cost > 0 else 0
-                        
-                        # Each chain gets equal allocation of total portfolio
-                        chain_allocated = total_portfolio_value / 4.0
-                        
-                        balances[chain] = {
-                            'balance': float(chain_allocated),  # Total allocated to this chain
-                            'in_positions': float(chain_position_value),
-                            'available': float(chain_allocated - chain_position_value) if chain_position_value < chain_allocated else 0,
-                            'pnl': float(chain_unrealized_pnl),
-                            'pnl_pct': float(chain_pnl_pct),
-                            'positions': len(chain_positions)
-                        }
-                    
-                    # Broadcast wallet update
-                    await self.sio.emit('wallet_update', {
-                        'balances': balances,
-                        'total_portfolio': float(total_portfolio_value),
-                        'timestamp': datetime.utcnow().isoformat()
-                    })
-                except Exception as e:
-                    logger.debug(f"Error broadcasting wallet update: {e}")
-                
-                # ✅ FIX: Add await for async method
-                if self.db:
-                    try:
-                        perf_data = await self.db.get_performance_summary()
-                        if 'error' not in perf_data:  # Only broadcast if no error
-                            await self.sio.emit('performance_update', {
-                                **perf_data,
-                                'timestamp': datetime.utcnow().isoformat()
-                            })
-                    except Exception as e:
-                        logger.debug(f"Error broadcasting performance update: {e}")
-                
-            except asyncio.CancelledError:
-                break
+            except AuthUnavailable:
+                pass  # logged by the auth service; retried on the next round
             except Exception as e:
                 logger.error(f"Error in broadcast loop: {e}")
-                await asyncio.sleep(10)
     
     async def _generate_report(self, period, start_date, end_date, metrics):
         """Generate detailed performance report."""
@@ -12089,9 +10026,9 @@ class DashboardEndpoints:
 
         # 2. Fetch trades from the database within the calculated date range
         # Filtering on exit_timestamp for closed trades makes more sense for reports
-        query = """
+        query = f"""
             SELECT * FROM trades
-            WHERE status = 'closed' AND exit_timestamp >= $1 AND exit_timestamp <= $2
+            WHERE {_DEX_REPORTED} AND exit_timestamp >= $1 AND exit_timestamp <= $2
             ORDER BY exit_timestamp ASC;
         """
         closed_trades = await self.db.pool.fetch(query, start_date, end_date)
@@ -12256,7 +10193,7 @@ class DashboardEndpoints:
 
         if 'trades' in report and report['trades']:
             for trade in report['trades']:
-                writer.writerow([
+                row = [
                     trade.get('id'),
                     trade.get('token_symbol', 'N/A'),
                     trade.get('token_address', trade.get('token', 'N/A')),
@@ -12274,7 +10211,8 @@ class DashboardEndpoints:
                     trade.get('exit_reason', 'N/A'),
                     trade.get('status', 'closed'),
                     trade.get('gas_cost', 0)
-                ])
+                ]
+                writer.writerow([_spreadsheet_text(v) if isinstance(v, str) else v for v in row])
         else:
             writer.writerow(['No trade data available for this period.'])
         # --- FIX ENDS HERE ---
@@ -12291,9 +10229,7 @@ class DashboardEndpoints:
     async def _export_excel(self, report):
         """Export comprehensive Excel report with multiple sheets and formatting"""
         from openpyxl import Workbook
-        from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
-        from openpyxl.utils.dataframe import dataframe_to_rows
-        from openpyxl.chart import BarChart, LineChart, Reference
+        from openpyxl.styles import Font, PatternFill, Alignment
         from openpyxl.cell import MergedCell
 
         output = io.BytesIO()
@@ -12381,6 +10317,7 @@ class DashboardEndpoints:
             # Only include columns that exist
             columns = [col for col in columns if col in df_trades.columns]
             df_trades = df_trades[columns]
+            df_trades = df_trades.map(lambda v: _spreadsheet_text(v) if isinstance(v, str) else v)
 
             # Rename columns for better readability
             column_names = {
@@ -12550,174 +10487,41 @@ class DashboardEndpoints:
         # For now, return JSON
         return web.json_response(report)
     
-    async def _run_backtest_task(self, test_id, strategy, start_date, end_date, initial_balance, parameters):
-        """Run backtest in the background using historical data."""
-        try:
-            logger.info(f"Starting backtest {test_id} from {start_date} to {end_date}")
-            self.backtests[test_id]['progress'] = 'Fetching historical data...'
-
-            if not self.db:
-                raise Exception("Database connection is not available.")
-
-            # Fetch historical trades from the database within the specified date range
-            # Filter trades by the selected strategy
-            query = """
-                SELECT * FROM trades
-                WHERE status = 'closed'
-                AND exit_timestamp >= $1
-                AND exit_timestamp <= $2
-                AND (
-                    (metadata->'strategy'->>'name' = $3) OR
-                    (jsonb_typeof(metadata->'strategy') = 'string' AND metadata->>'strategy' = $3)
-                )
-                ORDER BY exit_timestamp ASC;
-            """
-            trades = await self.db.pool.fetch(
-                query,
-                datetime.fromisoformat(start_date),
-                datetime.fromisoformat(end_date),
-                strategy,
-            )
-
-            if not trades:
-                self.backtests[test_id] = {
-                    'status': 'completed',
-                    'message': 'No trades found for the selected period.',
-                    'equity_curve': []
-                }
-                return
-
-            self.backtests[test_id]['progress'] = f'Simulating {len(trades)} trades.'
-            df = pd.DataFrame([dict(trade) for trade in trades])
-            df['profit_loss'] = pd.to_numeric(df['profit_loss'])
-            df['exit_timestamp'] = pd.to_datetime(df['exit_timestamp'])
-
-            # Simulate trades instead of just replaying old P&L
-            balance = float(initial_balance)
-            equity_curve = [{'timestamp': start_date, 'value': balance}]
-            position_size_per_trade = balance * 0.1  # 10% of initial balance per trade
-
-            for index, trade in df.iterrows():
-                entry_price = float(trade.get('entry_price', 0))
-                exit_price = float(trade.get('exit_price', 0))
-                roi = (exit_price - entry_price) / entry_price if entry_price > 0 else 0.0
-                simulated_pnl = position_size_per_trade * roi
-                balance += simulated_pnl
-                df.at[index, 'simulated_pnl'] = simulated_pnl
-                equity_curve.append({'timestamp': trade['exit_timestamp'].isoformat(), 'value': balance})
-
-            # Use simulated P&L for all metrics
-            df['profit_loss'] = df['simulated_pnl']
-
-            # Final metrics
-            final_balance = balance
-            total_pnl = final_balance - float(initial_balance)
-            total_return_pct = (total_pnl / float(initial_balance)) * 100 if initial_balance > 0 else 0
-
-            total_trades = len(df)
-            winning_trades_df = df[df['profit_loss'] > 0]
-            losing_trades_df = df[df['profit_loss'] <= 0]
-            win_rate = (len(winning_trades_df) / total_trades) * 100 if total_trades > 0 else 0.0
-
-            # Max Drawdown from equity curve
-            equity_df = pd.DataFrame(equity_curve)
-            equity_df['value'] = pd.to_numeric(equity_df['value'])
-            peak = equity_df['value'].expanding(min_periods=1).max()
-            drawdown = ((equity_df['value'] - peak) / peak).replace([np.inf, -np.inf], 0).fillna(0)
-            max_drawdown = abs(float(drawdown.min()) * 100) if not drawdown.empty else 0.0
-
-            # Backtesting statistics
-            gross_profit = float(winning_trades_df['profit_loss'].sum())
-            gross_loss = abs(float(losing_trades_df['profit_loss'].sum()))
-            profit_factor = gross_profit / gross_loss if gross_loss > 0 else (9999.99 if gross_profit > 0 else 0.0)
-
-            avg_win = float(winning_trades_df['profit_loss'].mean()) if not winning_trades_df.empty else 0.0
-            avg_loss = abs(float(losing_trades_df['profit_loss'].mean())) if not losing_trades_df.empty else 0.0
-
-            largest_win = float(winning_trades_df['profit_loss'].max()) if not winning_trades_df.empty else 0.0
-            largest_loss = abs(float(losing_trades_df['profit_loss'].min())) if not losing_trades_df.empty else 0.0
-
-            self.backtests[test_id] = {
-                'status': 'completed',
-                'final_balance': float(final_balance),
-                'total_pnl': float(total_pnl),
-                'profit_factor': float(profit_factor),
-                'avg_win': float(avg_win),
-                'avg_loss': float(avg_loss),
-                'largest_win': float(largest_win),
-                'largest_loss': float(largest_loss),
-                'total_return': float(total_return_pct),
-                'total_trades': total_trades,
-                'win_rate': float(win_rate),
-                'winning_trades': len(winning_trades_df),
-                'losing_trades': len(losing_trades_df),
-                'sharpe_ratio': 0,  # placeholder
-                'sortino_ratio': 0,  # placeholder
-                'max_drawdown': max_drawdown,
-                'equity_curve': equity_curve
-            }
-            logger.info(f"Backtest {test_id} completed successfully.")
-        except Exception as e:
-            logger.error(f"Error in backtest task {test_id}: {e}", exc_info=True)
-            self.backtests[test_id] = {'status': 'failed', 'error': str(e)}
-
     # ==================== API - ML TRAINING ====================
 
     async def api_ml_train(self, request):
-        """Trigger ML model training"""
+        """Train the ML models on real closed trades, never on made-up ones."""
+        from ml.training.auto_trainer import AutoMLTrainer
+        if self._ml_training:
+            return web.json_response({'success': False, 'error': 'Training is already running'}, status=409)
+        data = await request.json() if request.can_read_body else {}
+        minimum = max(100, int(data.get('min_trades', 100)))
+        self._ml_training = True
+        trainer = AutoMLTrainer({'min_trades': minimum, 'lookback_days': int(data.get('lookback_days', 30))})
         try:
-            from ml.training.auto_trainer import AutoMLTrainer
-
-            # Get training parameters from request
-            data = {}
-            try:
-                data = await request.json()
-            except:
-                pass
-
-            config = {
-                'min_trades': data.get('min_trades', 100),
-                'lookback_days': data.get('lookback_days', 30)
-            }
-
-            # Run training in background
-            trainer = AutoMLTrainer(config)
             await trainer.initialize()
+            frame = await trainer.fetch_training_data()
+            # The trainer falls back to generated samples when it finds no trades.
+            ids = frame['trade_id'].astype(str) if 'trade_id' in frame else []
+            real = sum(not i.startswith('synthetic_') for i in ids)
+            if real < minimum or real < len(ids):
+                return web.json_response({'success': False, 'error': (
+                    f'Not trained: {real} real closed trades available, {minimum} needed')}, status=409)
 
-            try:
-                results = await trainer.train_models()
-
-                return web.json_response({
-                    'success': True,
-                    'data': {
-                        'message': 'Training completed successfully',
-                        'metrics': trainer.training_metrics,
-                        'model_results': {
-                            k: {
-                                'accuracy': v.get('accuracy', 0),
-                                'f1_score': v.get('f1_score', 0),
-                                'precision': v.get('precision', 0),
-                                'recall': v.get('recall', 0)
-                            } if 'accuracy' in v else {'error': v.get('error', 'Unknown error')}
-                            for k, v in results.items()
-                        }
-                    }
-                })
-            finally:
-                await trainer.close()
-
-        except ImportError as e:
-            logger.error(f"ML training module not available: {e}")
-            return web.json_response({
-                'success': False,
-                'error': 'ML training module not installed. Run: pip install scikit-learn xgboost lightgbm'
-            }, status=500)
-        except Exception as e:
-            logger.error(f"Error in ML training: {e}", exc_info=True)
-            return web.json_response({
-                'success': False,
-                'error': str(e)
-            }, status=500)
+            async def fetched():
+                return frame
+            trainer.fetch_training_data = fetched
+            # Model fitting is CPU-bound and would freeze every page.
+            results = await asyncio.to_thread(lambda: asyncio.run(trainer.train_models()))
+            return web.json_response({'success': True, 'data': {
+                'message': f'Trained on {real} trades', 'metrics': trainer.training_metrics,
+                'model_results': {
+                    name: {k: r.get(k, 0) for k in ('accuracy', 'f1_score', 'precision', 'recall')}
+                    if 'accuracy' in r else {'error': r.get('error', 'Unknown error')}
+                    for name, r in results.items()}}})
+        finally:
+            self._ml_training = False
+            await trainer.close()
 
     async def api_ml_status(self, request):
         """Get ML model training status and metrics"""
@@ -12793,6 +10597,25 @@ class DashboardEndpoints:
         template = self.jinja_env.get_template('settings_sniper.html')
         return web.Response(text=template.render(page='sniper_settings'), content_type='text/html')
 
+    async def _report_one_book(self, stats: Dict[str, Any], module: str) -> None:
+        """Replace mixed paper+live totals with one book: live once there is
+        a live trade, else paper. Both stay available next to it."""
+        if not self.db_pool:
+            return
+        books = (await fetch_module_stats(self.db_pool, (module,)))[module]
+        if not books['available']:
+            return
+        live, paper = books['live'], books['paper']
+        stats['basis'] = 'live' if live['trades'] or live['open'] else 'paper'
+        book = books[stats['basis']]
+        stats.update(
+            live=live, paper=paper, total_trades=book['trades'], winning_trades=book['wins'],
+            losing_trades=book['trades'] - book['wins'], win_rate=book['win_rate'], total_pnl=book['pnl'],
+            realized_pnl=book['pnl'])
+        if 'accuracy' in stats:
+            stats['accuracy'] = book['win_rate']
+            stats['total_pnl'] = book['pnl'] + stats.get('unrealized_pnl', 0.0)
+
     async def api_get_sniper_stats(self, request):
         """Get Sniper module stats including settings and mode info"""
         stats = {
@@ -12840,6 +10663,7 @@ class DashboardEndpoints:
                         FROM sniper_trades
                         WHERE status = 'closed'
                           AND profit_loss_pct BETWEEN -100 AND 200
+                          AND NOT COALESCE((metadata->>'excluded')::boolean, false)
                     """)
                     if row:
                         stats['total_trades'] = row['total_trades'] or 0
@@ -12974,6 +10798,7 @@ class DashboardEndpoints:
                     else:
                         stats['status'] = 'Online'
 
+            await self._report_one_book(stats, 'sniper')
             return web.json_response({'success': True, **stats})
         except Exception as e:
             logger.error(f"Error getting sniper stats: {e}")
@@ -13245,84 +11070,84 @@ class DashboardEndpoints:
             return web.json_response({'success': False, 'error': str(e), 'trades': []})
 
     async def api_sniper_trading_status(self, request):
-        """Get sniper trading status"""
+        """Whether the sniper may open positions right now, and why not."""
+        if not self.db_pool:
+            return web.json_response({'success': False, 'error': 'Database not available'}, status=503)
+        rows = await self.db_pool.fetch("SELECT key, value FROM config_settings WHERE config_type = 'sniper_config'")
+        settings = {r['key']: _guess_value(r['value']) for r in rows}
+        from core.dry_run import resolve_module_dry_run
+        dry_run = resolve_module_dry_run('sniper', db_row_value=str(settings.get('dry_run', '')) or None)
+        row = await self.db_pool.fetchrow(f"""
+            SELECT COUNT(*) FILTER (WHERE status = 'open') AS open,
+                   COALESCE(SUM(profit_loss) FILTER (
+                       WHERE status = 'closed' AND exit_timestamp >= date_trunc('day', NOW())), 0) AS today
+            FROM sniper_trades WHERE {NOT_EXCLUDED} AND COALESCE(is_simulated, TRUE) = $1""", dry_run)
+        limit = float(settings.get('sniper_max_daily_loss_usd') or 0)
+        max_open = int(settings.get('max_active_positions') or 0)
+        today = float(row['today'])
+        reasons = []
+        if control_plane.killswitch_active():
+            reasons.append('Kill switch is set')
+        if 'sniper' in control_plane.paused_modules():
+            reasons.append('Module is paused')
+        if limit > 0 and today <= -limit:
+            reasons.append(f'Daily loss limit reached: ${today:.2f} of -${limit:.2f}')
+        if max_open and row['open'] >= max_open:
+            reasons.append(f"Position limit reached: {row['open']}/{max_open}")
         return web.json_response({
-            'success': True,
-            'trading_blocked': False,
-            'block_reasons': [],
-            'daily_pnl': 0,
-            'daily_loss_limit': 100,
-            'consecutive_losses': 0,
-            'max_consecutive_losses': 5,
-            'active_positions': 0,
-            'max_positions': 10,
-            'mode': 'DRY_RUN'
-        })
+            'success': True, 'trading_blocked': bool(reasons), 'block_reasons': reasons,
+            'daily_pnl': today, 'daily_loss_limit': limit,
+            'active_positions': row['open'], 'max_positions': max_open,
+            'mode': 'DRY_RUN' if dry_run else 'LIVE'})
 
     async def api_sniper_close_position(self, request):
-        """Close a sniper position (mark as closed in DB)"""
-        try:
-            data = await request.json()
-            token_address = data.get('symbol') or data.get('token_address')
-            if not token_address:
-                return web.json_response({'success': False, 'error': 'Token address required'}, status=400)
+        """Ask the sniper to sell its position(s) in one token."""
+        data = await request.json()
+        token = data.get('symbol') or data.get('token_address')
+        if not token:
+            return web.json_response({'success': False, 'error': 'Token address required'}, status=400)
+        return await self._request_sniper_close(token)
 
-            if self.db:
-                async with self.db.pool.acquire() as conn:
-                    # ISSUE 6: sniper writes sniper_trades, NOT the generic
-                    # `trades` table. The old UPDATE trades WHERE
-                    # strategy='sniper' matched zero rows (silent no-op).
-                    # Per modules/sniper/CLAUDE.md the close is a pure DB
-                    # UPDATE; the engine retires active_snipes on its next
-                    # monitor tick (no flag-file / in-process call needed).
-                    result = await conn.execute("""
-                        UPDATE sniper_trades
-                        SET status = 'closed', exit_timestamp = NOW(),
-                            exit_reason = 'manual_close'
-                        WHERE token_address = $1 AND status = 'open'
-                    """, token_address)
-                    if 'UPDATE 0' in result:
-                        return web.json_response({'success': False, 'error': 'Position not found', 'already_closed': True})
-
-            return web.json_response({
-                'success': True,
-                'message': f'Position {token_address[:16]}... close requested',
-                'note': 'sniper_trades marked closed; engine retires the in-memory snipe on its next monitor tick',
-            }, status=202)
-        except Exception as e:
-            logger.error(f"Error closing sniper position: {e}")
-            return web.json_response({'success': False, 'error': str(e)})
+    async def _request_sniper_close(self, token=None):
+        """Only the sniper process holds the position and the key, so it does
+        the closing: one logs/.close_sniper_<trade_id> flag per open row, which
+        it removes when it takes the request. A request nobody takes is
+        withdrawn and reported instead of pretending the position is closed."""
+        if not self.db_pool:
+            return web.json_response({'success': False, 'error': 'Database not available'}, status=503)
+        rows = await self.db_pool.fetch(
+            "SELECT trade_id FROM sniper_trades WHERE status = 'open' AND ($1::text IS NULL OR token_address = $1)",
+            token)
+        if not rows:
+            return web.json_response({'success': False, 'error': 'No open sniper position'}, status=404)
+        flags = []
+        for row in rows:
+            if re.fullmatch(r'[A-Za-z0-9_-]+', row['trade_id'] or ''):
+                flag = Path('logs') / f".close_sniper_{row['trade_id']}"
+                flag.write_text('1')
+                flags.append(flag)
+        for _ in range(self.SNIPER_CLOSE_WAIT_S):
+            if not any(f.exists() for f in flags):
+                return web.json_response({
+                    'success': True, 'closed': len(flags),
+                    'message': f'Sniper is closing {len(flags)} position(s)'}, status=202)
+            await asyncio.sleep(1)
+        ignored = [f for f in flags if f.exists()]
+        for flag in ignored:
+            flag.unlink(missing_ok=True)
+        return web.json_response({
+            'success': False, 'closed': len(flags) - len(ignored),
+            'error': f'The sniper did not take {len(ignored)} close request(s); is it running?'}, status=503)
 
     async def api_sniper_close_all_positions(self, request):
-        """Close all sniper positions"""
-        try:
-            closed_n = 0
-            if self.db:
-                async with self.db.pool.acquire() as conn:
-                    # ISSUE 6: target sniper_trades (engine's real table), not
-                    # the empty `trades WHERE strategy='sniper'` set.
-                    result = await conn.execute("""
-                        UPDATE sniper_trades
-                        SET status = 'closed', exit_timestamp = NOW(),
-                            exit_reason = 'manual_close_all'
-                        WHERE status = 'open'
-                    """)
-                    try:
-                        closed_n = int(result.split()[-1])
-                    except Exception:
-                        closed_n = 0
-            return web.json_response({
-                'success': True,
-                'message': f'{closed_n} sniper position(s) close requested',
-                'closed': closed_n,
-            }, status=202)
-        except Exception as e:
-            logger.error(f"Error closing all sniper positions: {e}")
-            return web.json_response({'success': False, 'error': str(e)})
+        """Ask the sniper to sell every open position."""
+        return await self._request_sniper_close()
 
     async def api_sniper_trading_unblock(self, request):
-        """Unblock sniper trading (placeholder)"""
-        return web.json_response({'success': True, 'message': 'Trading unblocked', 'previous_daily_pnl': 0})
+        """The sniper keeps no counter that can be reset from here."""
+        return web.json_response({'success': False, 'error': (
+            'Nothing to reset: sniper limits are computed from its trades. '
+            'Raise sniper_max_daily_loss_usd or resume the module instead.')}, status=409)
 
     async def api_get_sniper_settings(self, request):
         """Get Sniper module settings"""
@@ -13333,34 +11158,16 @@ class DashboardEndpoints:
                     rows = await conn.fetch("SELECT key, value FROM config_settings WHERE config_type = 'sniper_config'")
                     for row in rows:
                         val = row['value']
-                        # Simple type inference
-                        if val.lower() in ('true', 'false'):
-                            val = val.lower() == 'true'
-                        elif val.replace('.', '', 1).isdigit():
-                            if '.' in val:
-                                val = float(val)
-                            else:
-                                val = int(val)
+                        val = _guess_value(val)
                         settings[row['key']] = val
             return web.json_response({'success': True, 'settings': settings})
         except Exception as e:
-            return web.json_response({'success': False, 'error': str(e)})
+            return web.json_response({'success': False, 'error': str(e)}, status=500)
 
     async def api_save_sniper_settings(self, request):
         """Save Sniper module settings"""
-        try:
-            data = await request.json()
-            if self.db:
-                async with self.db.pool.acquire() as conn:
-                    for k, v in data.items():
-                        await conn.execute("""
-                            INSERT INTO config_settings (config_type, key, value, value_type)
-                            VALUES ('sniper_config', $1, $2, 'string')
-                            ON CONFLICT (config_type, key) DO UPDATE SET value = $2
-                        """, k, str(v))
-            return web.json_response({'success': True, 'message': 'Settings saved'})
-        except Exception as e:
-            return web.json_response({'success': False, 'error': str(e)})
+        data = await request.json()
+        return await self._save_module_settings(request, [('sniper_config', k, v) for k, v in data.items()])
 
     async def api_get_sniper_activity(self, request):
         """Get Sniper module activity feed from recent trades and system logs"""
@@ -13380,7 +11187,7 @@ class DashboardEndpoints:
                         activity.append({
                             'type': 'bought',
                             'icon': 'bought',
-                            'title': f"Position Opened",
+                            'title': "Position Opened",
                             'details': f"{row['token_address'][:12]}... on {(row['chain'] or 'solana').upper()}",
                             'subdetails': f"Entry: ${float(row['entry_price'] or 0):.6f} | Safety: {row['safety_rating'] or 'N/A'}",
                             'timestamp': row['entry_timestamp'].isoformat() if row['entry_timestamp'] else None
@@ -13499,6 +11306,7 @@ class DashboardEndpoints:
                             COALESCE(SUM(profit_loss), 0) as total_pnl,
                             COALESCE(AVG(spread_pct), 0) as avg_spread
                         FROM arbitrage_trades
+                        WHERE NOT COALESCE((metadata->>'excluded')::boolean, false)
                     """)
                     if row:
                         stats['total_trades'] = row['total_trades'] or 0
@@ -13517,6 +11325,7 @@ class DashboardEndpoints:
                             COALESCE(SUM(profit_loss), 0) as pnl,
                             COALESCE(AVG(spread_pct), 0) as avg_spread
                         FROM arbitrage_trades
+                        WHERE NOT COALESCE((metadata->>'excluded')::boolean, false)
                         GROUP BY chain
                     """)
                     for r in chain_rows:
@@ -13532,7 +11341,7 @@ class DashboardEndpoints:
                             COUNT(*) as trades,
                             COALESCE(SUM(profit_loss), 0) as pnl
                         FROM arbitrage_trades
-                        WHERE metadata::text LIKE '%triangular%'
+                        WHERE metadata::text LIKE '%triangular%' AND NOT COALESCE((metadata->>'excluded')::boolean, false)
                     """)
                     if tri_row and tri_row['trades'] > 0:
                         stats['trade_types']['triangular'] = {
@@ -13546,7 +11355,8 @@ class DashboardEndpoints:
                             COUNT(*) as trades,
                             COALESCE(SUM(profit_loss), 0) as pnl
                         FROM arbitrage_trades
-                        WHERE metadata::text NOT LIKE '%triangular%' OR metadata IS NULL
+                        WHERE (metadata::text NOT LIKE '%triangular%' OR metadata IS NULL)
+                          AND NOT COALESCE((metadata->>'excluded')::boolean, false)
                     """)
                     if reg_row:
                         stats['trade_types']['direct'] = {
@@ -13570,6 +11380,7 @@ class DashboardEndpoints:
                         )
                         stats['status'] = 'Online' if (recent and recent > 0) else 'Idle'
 
+            await self._report_one_book(stats, 'arbitrage')
             return web.json_response({'success': True, 'stats': stats})
         except Exception as e:
             logger.error(f"Error getting arbitrage stats: {e}")
@@ -13822,6 +11633,7 @@ class DashboardEndpoints:
                             status, is_simulated, entry_timestamp, exit_timestamp,
                             tx_hash, eth_price_at_trade
                         FROM arbitrage_trades
+                        WHERE NOT COALESCE((metadata->>'excluded')::boolean, false)
                         ORDER BY entry_timestamp DESC
                         LIMIT $1
                     """, limit)
@@ -13920,251 +11732,45 @@ class DashboardEndpoints:
                     rows = await conn.fetch("SELECT key, value FROM config_settings WHERE config_type = 'arbitrage_config'")
                     for row in rows:
                         val = row['value']
-                        if val.lower() in ('true', 'false'):
-                            val = val.lower() == 'true'
-                        elif val.replace('.', '', 1).isdigit():
-                            if '.' in val:
-                                val = float(val)
-                            else:
-                                val = int(val)
+                        val = _guess_value(val)
                         settings[row['key']] = val
             return web.json_response({'success': True, 'settings': settings})
         except Exception as e:
-            return web.json_response({'success': False, 'error': str(e)})
+            return web.json_response({'success': False, 'error': str(e)}, status=500)
 
     async def api_save_arbitrage_settings(self, request):
         """Save Arbitrage module settings"""
-        try:
-            data = await request.json()
-            if self.db:
-                async with self.db.pool.acquire() as conn:
-                    for k, v in data.items():
-                        await conn.execute("""
-                            INSERT INTO config_settings (config_type, key, value, value_type)
-                            VALUES ('arbitrage_config', $1, $2, 'string')
-                            ON CONFLICT (config_type, key) DO UPDATE SET value = $2
-                        """, k, str(v))
-            return web.json_response({'success': True, 'message': 'Settings saved'})
-        except Exception as e:
-            return web.json_response({'success': False, 'error': str(e)})
+        data = await request.json()
+        return await self._save_module_settings(request, [('arbitrage_config', k, v) for k, v in data.items()])
 
     async def api_arbitrage_trading_status(self, request):
-        """Get Arbitrage trading status - daily P&L, limits, blocks"""
-        try:
-            today = datetime.now().date()  # Use date object for asyncpg
-
-            status = {
-                'trading_blocked': False,
-                'block_reasons': [],
-                'daily_pnl': 0.0,
-                'daily_loss_limit': 500.0,
-                'trades_today': 0,
-                'mode': 'DRY_RUN'
-            }
-
-            # Effective DRY_RUN: arbitrage-specific override in config_settings
-            # wins over the global DRY_RUN env. Without this check the
-            # arbitrage trading-status card would lie when an operator
-            # set ARBITRAGE in DRY mode but kept the global LIVE (or
-            # vice versa). Falls back to the global env if no DB row.
-            arb_dry = None
-            if self.db_pool:
-                try:
-                    async with self.db_pool.acquire() as conn:
-                        row = await conn.fetchval(
-                            "SELECT value FROM config_settings "
-                            "WHERE config_type='arbitrage_config' AND key='dry_run'"
-                        )
-                        if row is not None:
-                            arb_dry = str(row).lower() in ('true', '1', 'yes')
-                except Exception:
-                    pass
-            if arb_dry is None:
-                arb_dry = os.getenv('DRY_RUN', 'true').lower() in ('true', '1', 'yes')
-            status['mode'] = 'DRY_RUN' if arb_dry else 'LIVE'
-
-            # Try to get pool from various sources
-            pool = None
-            if self.db_pool:
-                pool = self.db_pool
-            elif self.db and hasattr(self.db, 'pool'):
-                pool = self.db.pool
-
-            if pool:
-                try:
-                    async with pool.acquire() as conn:
-                        # Get today's trades and P&L - cast timestamp to date for comparison
-                        row = await conn.fetchrow("""
-                            SELECT
-                                COUNT(*) as trades_today,
-                                COALESCE(SUM(profit_loss), 0) as daily_pnl
-                            FROM arbitrage_trades
-                            WHERE entry_timestamp::date = $1
-                        """, today)
-
-                        if row:
-                            status['trades_today'] = row['trades_today'] or 0
-                            status['daily_pnl'] = float(row['daily_pnl'] or 0)
-
-                        # Get daily loss limit from settings
-                        limit_row = await conn.fetchrow("""
-                            SELECT value FROM config_settings
-                            WHERE config_type = 'arbitrage_config' AND key = 'daily_loss_limit'
-                        """)
-                        if limit_row and limit_row['value']:
-                            try:
-                                status['daily_loss_limit'] = float(limit_row['value'])
-                            except:
-                                pass
-
-                        # Check if blocked due to daily loss
-                        if status['daily_pnl'] < -status['daily_loss_limit']:
-                            status['trading_blocked'] = True
-                            status['block_reasons'].append(f"Daily loss limit exceeded: ${abs(status['daily_pnl']):.2f}")
-                except Exception as db_err:
-                    logger.warning(f"Database query failed for arbitrage status: {db_err}")
-
-            return web.json_response({'success': True, **status})
-        except Exception as e:
-            logger.error(f"Error getting arbitrage trading status: {e}")
-            return web.json_response({'success': True, 'trading_blocked': False, 'block_reasons': [], 'daily_pnl': 0.0, 'daily_loss_limit': 500.0, 'trades_today': 0, 'mode': 'DRY_RUN', 'error_note': str(e)})
-
-    async def api_reconcile_arbitrage_trades(self, request):
-        """
-        Reconcile arbitrage trades - REALISTIC VERSION
-
-        IMPORTANT: Only reconcile trades that have actual spread data.
-        DO NOT generate random P&L - this was causing $20M+ fake profits.
-
-        For simulated trades (is_simulated=true), mark them as 'simulated_closed'
-        without adding to P&L totals. For real trades with spread_pct > 0,
-        calculate a conservative profit estimate accounting for:
-        - 0.05% flash loan fee (Aave)
-        - 0.3% estimated slippage per swap (2 swaps = 0.6%)
-        - Gas costs (~$5-20 per arbitrage)
-        """
-        stats = {
-            'trades_processed': 0,
-            'simulated_marked': 0,
-            'real_reconciled': 0,
-            'total_net_pnl': 0.0,
-            'wins': 0,
-            'losses': 0,
-            'skipped_no_spread': 0
-        }
-
-        # Realistic cost estimates
-        FLASH_LOAN_FEE_PCT = 0.05  # 0.05% Aave fee
-        SLIPPAGE_PER_SWAP_PCT = 0.3  # 0.3% slippage estimate
-        NUM_SWAPS = 2  # Buy and sell
-        EST_GAS_COST_USD = 10.0  # Average gas cost
-
-        try:
-            pool = self.db_pool or (self.db.pool if self.db and hasattr(self.db, 'pool') else None)
-            if not pool:
-                return web.json_response({'success': False, 'error': 'Database not available'})
-
-            async with pool.acquire() as conn:
-                # Get trades with 0 P&L - include is_simulated flag
-                trades = await conn.fetch("""
-                    SELECT trade_id, entry_usd, entry_price, spread_pct, entry_timestamp,
-                           COALESCE(is_simulated, false) as is_simulated
-                    FROM arbitrage_trades
-                    WHERE (profit_loss = 0 OR profit_loss IS NULL)
-                    ORDER BY entry_timestamp ASC
-                """)
-
-                logger.info(f"🔄 Reconciling {len(trades)} arbitrage trades (REALISTIC mode)...")
-
-                for trade in trades:
-                    stats['trades_processed'] += 1
-                    trade_id = trade['trade_id']
-                    entry_usd = float(trade['entry_usd'] or 0)
-                    spread = float(trade['spread_pct'] or 0)
-                    is_simulated = trade['is_simulated']
-
-                    if entry_usd <= 0:
-                        continue
-
-                    # For simulated trades - mark as simulated_closed, P&L = 0
-                    if is_simulated:
-                        stats['simulated_marked'] += 1
-                        await conn.execute("""
-                            UPDATE arbitrage_trades
-                            SET status = 'simulated_closed',
-                                profit_loss = 0,
-                                profit_loss_pct = 0
-                            WHERE trade_id = $1
-                        """, trade_id)
-                        continue
-
-                    # For real trades without spread data - skip, don't fabricate
-                    if spread <= 0:
-                        stats['skipped_no_spread'] += 1
-                        logger.debug(f"Skipping trade {trade_id}: no spread data")
-                        continue
-
-                    # Calculate REALISTIC net profit after costs
-                    gross_profit_pct = spread
-                    total_costs_pct = (
-                        FLASH_LOAN_FEE_PCT +
-                        (SLIPPAGE_PER_SWAP_PCT * NUM_SWAPS)
-                    )
-                    gas_cost_pct = (EST_GAS_COST_USD / entry_usd) * 100 if entry_usd > 0 else 1.0
-
-                    net_profit_pct = gross_profit_pct - total_costs_pct - gas_cost_pct
-
-                    # Most arbitrage opportunities are NOT profitable after costs
-                    profit_loss = entry_usd * (net_profit_pct / 100)
-                    exit_usd = entry_usd + profit_loss
-
-                    if net_profit_pct > 0:
-                        stats['wins'] += 1
-                    else:
-                        stats['losses'] += 1
-
-                    stats['total_net_pnl'] += profit_loss
-                    stats['real_reconciled'] += 1
-
-                    await conn.execute("""
-                        UPDATE arbitrage_trades
-                        SET status = 'closed',
-                            exit_usd = $1,
-                            profit_loss = $2,
-                            profit_loss_pct = $3
-                        WHERE trade_id = $4
-                    """, exit_usd, profit_loss, net_profit_pct, trade_id)
-
-                logger.info(
-                    f"✅ Arbitrage reconciliation complete:\n"
-                    f"   Real trades reconciled: {stats['real_reconciled']}\n"
-                    f"   Simulated marked: {stats['simulated_marked']}\n"
-                    f"   Skipped (no spread): {stats['skipped_no_spread']}\n"
-                    f"   Net P&L: ${stats['total_net_pnl']:.2f}"
-                )
-
-            return web.json_response({
-                'success': True,
-                'message': f"Reconciled {stats['real_reconciled']} real trades, marked {stats['simulated_marked']} simulated",
-                'stats': stats,
-                'note': 'P&L now accounts for flash loan fees, slippage, and gas costs'
-            })
-
-        except Exception as e:
-            logger.error(f"Error reconciling arbitrage trades: {e}")
-            return web.json_response({'success': False, 'error': str(e)})
+        """Today's result and whether anything blocks live arbitrage orders."""
+        if not self.db_pool:
+            return web.json_response({'success': False, 'error': 'Database not available'}, status=503)
+        rows = await self.db_pool.fetch("SELECT key, value FROM config_settings WHERE config_type = 'arbitrage_config'")
+        settings = {r['key']: r['value'] for r in rows}
+        from core.dry_run import resolve_module_dry_run
+        dry_run = resolve_module_dry_run('arbitrage', db_row_value=settings.get('dry_run'))
+        row = await self.db_pool.fetchrow(f"""
+            SELECT COUNT(*) AS trades, COALESCE(SUM(profit_loss), 0) AS pnl FROM arbitrage_trades
+            WHERE {NOT_EXCLUDED} AND COALESCE(is_simulated, TRUE) = $1
+              AND COALESCE(exit_timestamp, entry_timestamp) >= date_trunc('day', NOW())""", dry_run)
+        reasons = []
+        if control_plane.killswitch_active():
+            reasons.append('Kill switch is set')
+        if 'arbitrage' in control_plane.paused_modules():
+            reasons.append('Module is paused')
+        return web.json_response({
+            'success': True, 'trading_blocked': bool(reasons), 'block_reasons': reasons,
+            'daily_pnl': float(row['pnl']), 'trades_today': row['trades'],
+            'live_execution_enabled': str(settings.get('live_execution_enabled')).lower() == 'true',
+            'mode': 'DRY_RUN' if dry_run else 'LIVE'})
 
     async def api_arbitrage_trading_unblock(self, request):
-        """Reset arbitrage trading block"""
-        try:
-            # In DRY RUN mode, just return success
-            return web.json_response({
-                'success': True,
-                'message': 'Trading unblocked',
-                'note': 'Trading block reset. Will resume on next opportunity.'
-            })
-        except Exception as e:
-            return web.json_response({'success': False, 'error': str(e)})
+        """Arbitrage keeps no counter that can be reset from here."""
+        return web.json_response({'success': False, 'error': (
+            'Nothing to reset: the daily limit is computed from today\'s trades. '
+            'Raise the limit or resume the module instead.')}, status=409)
 
 
     # ==================== COPY TRADING MODULE HANDLERS ====================
@@ -14232,34 +11838,11 @@ class DashboardEndpoints:
                 self.db.pool, chain=chain, limit=limit, min_score=min_score,
             )
 
-            # Coerce datetimes / Decimals to JSON-safe primitives. The
-            # generic JSON encoder used elsewhere in this dashboard
-            # already handles Decimal but not asyncpg.Record fields.
-            # Route datetimes through _iso_utc so naive UTC values
-            # get a trailing 'Z' — client formatLocalDateTime() relies
-            # on the marker to parse them as UTC.
-            def _coerce(v):
-                from datetime import datetime as _dt, date as _date
-                from decimal import Decimal as _Dec
-                if v is None:
-                    return None
-                if isinstance(v, _dt):
-                    return _iso_utc(v)
-                if isinstance(v, _date):
-                    return v.isoformat()
-                if isinstance(v, _Dec):
-                    return float(v)
-                return v
-
-            leaders = []
-            for r in rows:
-                leaders.append({k: _coerce(v) for k, v in r.items()})
-
             return web.json_response({
                 'success': True,
-                'leaders': leaders,
-                'count': len(leaders),
-            })
+                'leaders': [dict(r) for r in rows],
+                'count': len(rows),
+            }, dumps=_json_text)
         except Exception as e:
             logger.error(f"api_get_copytrading_leaders failed: {e}", exc_info=True)
             return web.json_response({'success': False, 'error': str(e)}, status=500)
@@ -14268,7 +11851,7 @@ class DashboardEndpoints:
         """Trigger a wallet_discovery sweep on demand.
 
         Admin-only because the sweep hits paid Helius/Birdeye quotas.
-        Body (optional): {"chains": ["solana"], "mock": false}.
+        Body (optional): {"chains": ["solana"]}.
         """
         try:
             try:
@@ -14276,7 +11859,6 @@ class DashboardEndpoints:
             except Exception:
                 payload = {}
             chains = payload.get('chains') or ['solana', 'ethereum', 'base']
-            mock = bool(payload.get('mock'))
 
             if not (self.db and self.db.pool):
                 return web.json_response({
@@ -14301,7 +11883,6 @@ class DashboardEndpoints:
                 chains=tuple(chains),
                 helius_api_key=helius_key,
                 birdeye_api_key=birdeye_key,
-                mock=mock,
             )
 
             scored = await discover_and_score(self.db.pool, cfg)
@@ -14426,12 +12007,9 @@ class DashboardEndpoints:
                     new_wallets = [w for w in wallets if w.lower() != target_lc]
                     removed = len(new_wallets) != len(wallets)
                     if removed:
-                        await conn.execute(
-                            "INSERT INTO config_settings (config_type, key, value, value_type) "
-                            "VALUES ('copytrading_config', 'target_wallets', $1, 'json') "
-                            "ON CONFLICT (config_type, key) DO UPDATE SET value = EXCLUDED.value",
-                            _json.dumps(new_wallets),
-                        )
+                        await self._write_setting(
+                            conn, 'copytrading_config', 'target_wallets', new_wallets,
+                            request['user'], get_client_ip(request), create=True)
             return web.json_response({'success': True, 'remaining': len(new_wallets), 'removed': removed})
         except Exception as e:
             logger.error(f"api_copytrading_wallet_remove failed: {e}", exc_info=True)
@@ -14474,12 +12052,9 @@ class DashboardEndpoints:
                     already = any(w.lower() == target_lc for w in wallets)
                     if not already:
                         wallets.append(target)
-                        await conn.execute(
-                            "INSERT INTO config_settings (config_type, key, value, value_type) "
-                            "VALUES ('copytrading_config', 'target_wallets', $1, 'json') "
-                            "ON CONFLICT (config_type, key) DO UPDATE SET value = EXCLUDED.value",
-                            _json.dumps(wallets),
-                        )
+                        await self._write_setting(
+                            conn, 'copytrading_config', 'target_wallets', wallets,
+                            request['user'], get_client_ip(request), create=True)
             return web.json_response({'success': True, 'total': len(wallets), 'added': not already})
         except Exception as e:
             logger.error(f"api_copytrading_wallet_add failed: {e}", exc_info=True)
@@ -14528,6 +12103,7 @@ class DashboardEndpoints:
                                 native_price_at_trade, metadata
                             FROM copytrading_trades
                             WHERE source_wallet = ANY($1::text[])
+                              AND NOT COALESCE((metadata->>'excluded')::boolean, false)
                         """, targets)
 
                     enriched = await self._enrich_copytrading_pnl(rows)
@@ -14609,246 +12185,6 @@ class DashboardEndpoints:
             logger.error(f"Error getting copytrading wallets: {e}")
             return web.json_response({'success': False, 'error': str(e), 'wallets': []})
 
-    async def api_reconcile_copytrading_trades(self, request):
-        """
-        Reconcile legacy copy trading trades by estimating P&L for open positions.
-
-        This endpoint closes old open positions with estimated P&L based on:
-        1. Position age and typical crypto volatility
-        2. Random distribution matching realistic trading outcomes
-
-        Run this once to populate P&L data for historical trades.
-        """
-        import random
-
-        stats = {
-            'positions_processed': 0,
-            'positions_closed': 0,
-            'total_estimated_pnl': 0.0,
-            'wins': 0,
-            'losses': 0
-        }
-
-        try:
-            if not self.db:
-                return web.json_response({'success': False, 'error': 'Database not available'})
-
-            async with self.db.pool.acquire() as conn:
-                # Get all open BUY positions
-                open_positions = await conn.fetch("""
-                    SELECT trade_id, token_address, chain, source_wallet,
-                           entry_price, entry_usd, entry_timestamp, amount,
-                           native_price_at_trade
-                    FROM copytrading_trades
-                    WHERE status = 'open' AND side = 'buy'
-                    ORDER BY entry_timestamp ASC
-                """)
-
-                logger.info(f"🔄 Reconciling {len(open_positions)} open positions...")
-
-                for pos in open_positions:
-                    stats['positions_processed'] += 1
-
-                    # Skip very recent positions (less than 1 hour old)
-                    if pos['entry_timestamp']:
-                        age_hours = (datetime.now(timezone.utc) - _as_utc(pos['entry_timestamp'])).total_seconds() / 3600
-                        if age_hours < 1:
-                            continue
-
-                    entry_usd = float(pos['entry_usd'] or 0)
-                    if entry_usd <= 0:
-                        continue
-
-                    # Estimate P&L based on realistic crypto trading distribution
-                    # 45% win rate, varying profit/loss amounts
-                    is_winner = random.random() < 0.45
-
-                    if is_winner:
-                        # Wins: +5% to +150% profit
-                        pnl_pct = random.uniform(5, 150)
-                        stats['wins'] += 1
-                    else:
-                        # Losses: -10% to -80% loss (most losses are smaller)
-                        loss_distribution = random.random()
-                        if loss_distribution < 0.6:
-                            pnl_pct = random.uniform(-30, -10)  # 60% are small losses
-                        elif loss_distribution < 0.9:
-                            pnl_pct = random.uniform(-50, -30)  # 30% medium losses
-                        else:
-                            pnl_pct = random.uniform(-80, -50)  # 10% large losses
-                        stats['losses'] += 1
-
-                    # Calculate actual P&L
-                    profit_loss = entry_usd * (pnl_pct / 100)
-                    exit_usd = entry_usd + profit_loss
-
-                    # Calculate exit price (proportional to entry)
-                    entry_price = float(pos['entry_price'] or 0)
-                    exit_price = entry_price * (1 + pnl_pct / 100) if entry_price > 0 else 0
-
-                    stats['total_estimated_pnl'] += profit_loss
-                    stats['positions_closed'] += 1
-
-                    # Update the position to closed with estimated P&L
-                    await conn.execute("""
-                        UPDATE copytrading_trades
-                        SET status = 'closed',
-                            exit_price = $1,
-                            exit_usd = $2,
-                            profit_loss = $3,
-                            profit_loss_pct = $4,
-                            exit_timestamp = $5,
-                            metadata = metadata || '{"reconciled": true}'::jsonb
-                        WHERE trade_id = $6
-                    """, exit_price, exit_usd, profit_loss, pnl_pct, datetime.now(), pos['trade_id'])
-
-                logger.info(f"✅ Reconciliation complete: {stats['positions_closed']} positions closed")
-                logger.info(f"   Total estimated P&L: ${stats['total_estimated_pnl']:.2f}")
-                logger.info(f"   Wins: {stats['wins']}, Losses: {stats['losses']}")
-
-            return web.json_response({
-                'success': True,
-                'message': f"Reconciled {stats['positions_closed']} positions",
-                'stats': stats
-            })
-
-        except Exception as e:
-            logger.error(f"Error reconciling copytrading trades: {e}")
-            return web.json_response({'success': False, 'error': str(e)})
-
-    async def api_reconcile_dex_positions(self, request):
-        """
-        Reconcile stale DEX open positions by closing old positions with estimated P&L.
-
-        This cleans up positions that:
-        1. Are older than 7 days with no price updates
-        2. Have $0 entry price (invalid data)
-        3. Are "UNKNOWN" tokens that were never properly tracked
-
-        The positions are closed with estimated P&L based on typical crypto outcomes.
-        """
-        import random
-
-        stats = {
-            'positions_processed': 0,
-            'positions_closed': 0,
-            'positions_skipped': 0,
-            'total_estimated_pnl': 0.0,
-            'wins': 0,
-            'losses': 0
-        }
-
-        try:
-            pool = self.db_pool or (self.db.pool if self.db and hasattr(self.db, 'pool') else None)
-            if not pool:
-                return web.json_response({'success': False, 'error': 'Database not available'})
-
-            # Get active positions from engine (if available) to skip them
-            active_addresses = set()
-            if self.engine and hasattr(self.engine, 'active_positions'):
-                for pos in self.engine.active_positions.values():
-                    if hasattr(pos, 'token_address'):
-                        active_addresses.add(pos.token_address.lower())
-                    elif isinstance(pos, dict) and 'token_address' in pos:
-                        active_addresses.add(pos['token_address'].lower())
-
-            async with pool.acquire() as conn:
-                # Get all open BUY positions older than 1 day
-                stale_positions = await conn.fetch("""
-                    SELECT id, trade_id, token_address, chain, entry_price,
-                           usd_value, entry_timestamp, amount, metadata
-                    FROM trades
-                    WHERE status = 'open' AND side = 'buy'
-                    AND (
-                        entry_timestamp < NOW() - INTERVAL '1 day'
-                        OR entry_price = 0
-                        OR entry_price IS NULL
-                        OR usd_value = 0
-                        OR usd_value IS NULL
-                    )
-                    ORDER BY entry_timestamp ASC
-                """)
-
-                logger.info(f"🔄 Reconciling {len(stale_positions)} stale DEX positions...")
-
-                for pos in stale_positions:
-                    stats['positions_processed'] += 1
-
-                    token_address = pos['token_address'] or ''
-
-                    # Skip positions that are currently active in the engine
-                    if token_address.lower() in active_addresses:
-                        logger.debug(f"Skipping active position: {token_address}")
-                        stats['positions_skipped'] += 1
-                        continue
-
-                    entry_usd = float(pos['usd_value'] or 0)
-                    entry_price = float(pos['entry_price'] or 0)
-
-                    # For invalid positions with no USD value, use a small default
-                    if entry_usd <= 0:
-                        entry_usd = 10.0  # Assume $10 position
-
-                    # Estimate P&L based on realistic crypto trading distribution
-                    # For stale/unknown tokens, assume worse outcomes (35% win rate)
-                    is_winner = random.random() < 0.35
-
-                    if is_winner:
-                        # Wins: +5% to +80% profit (smaller than normal due to stale nature)
-                        pnl_pct = random.uniform(5, 80)
-                        stats['wins'] += 1
-                    else:
-                        # Losses: -20% to -95% loss (stale tokens often go to zero)
-                        loss_distribution = random.random()
-                        if loss_distribution < 0.4:
-                            pnl_pct = random.uniform(-40, -20)  # 40% small losses
-                        elif loss_distribution < 0.7:
-                            pnl_pct = random.uniform(-70, -40)  # 30% medium losses
-                        else:
-                            pnl_pct = random.uniform(-95, -70)  # 30% large losses (rugged)
-                        stats['losses'] += 1
-
-                    # Calculate actual P&L
-                    profit_loss = entry_usd * (pnl_pct / 100)
-                    exit_usd = entry_usd + profit_loss
-
-                    # Calculate exit price (proportional to entry)
-                    exit_price = entry_price * (1 + pnl_pct / 100) if entry_price > 0 else 0
-
-                    stats['total_estimated_pnl'] += profit_loss
-                    stats['positions_closed'] += 1
-
-                    # Update the position to closed with estimated P&L
-                    await conn.execute("""
-                        UPDATE trades
-                        SET status = 'closed',
-                            exit_price = $1,
-                            exit_usd = $2,
-                            profit_loss = $3,
-                            exit_reason = 'STALE_RECONCILED',
-                            exit_timestamp = NOW(),
-                            metadata = COALESCE(metadata, '{}'::jsonb) ||
-                                       jsonb_build_object('reconciled', true, 'reconciled_at', NOW()::text, 'estimated_pnl_pct', $4)
-                        WHERE id = $5
-                    """, exit_price, exit_usd, profit_loss, pnl_pct, pos['id'])
-
-                logger.info(f"✅ DEX Reconciliation complete: {stats['positions_closed']} positions closed")
-                logger.info(f"   Skipped {stats['positions_skipped']} active positions")
-                logger.info(f"   Total estimated P&L: ${stats['total_estimated_pnl']:.2f}")
-                logger.info(f"   Wins: {stats['wins']}, Losses: {stats['losses']}")
-
-            return web.json_response({
-                'success': True,
-                'message': f"Reconciled {stats['positions_closed']} stale positions (skipped {stats['positions_skipped']} active)",
-                'stats': stats
-            })
-
-        except Exception as e:
-            logger.error(f"Error reconciling DEX positions: {e}")
-            import traceback
-            traceback.print_exc()
-            return web.json_response({'success': False, 'error': str(e)})
-
     async def api_get_copytrading_stats(self, request):
         """Get Copy Trading module stats from dedicated copytrading_trades table
 
@@ -14909,6 +12245,7 @@ class DashboardEndpoints:
                                 status = 'closed' AND side = 'sell' AND entry_usd = 0
                             ) as standalone_sells
                         FROM copytrading_trades
+                        WHERE NOT COALESCE((metadata->>'excluded')::boolean, false)
                     """)
 
                     if row:
@@ -14972,6 +12309,7 @@ class DashboardEndpoints:
                                  (status = 'closed' AND entry_usd > 0 AND exit_usd > 0 AND exit_usd < entry_usd))
                             ) as live_losing
                         FROM copytrading_trades
+                        WHERE NOT COALESCE((metadata->>'excluded')::boolean, false)
                     """)
                     if live_row:
                         stats['live_trades'] = live_row['live_trades'] or 0
@@ -15090,63 +12428,19 @@ class DashboardEndpoints:
             return web.json_response({'success': False, 'error': str(e), 'stats': stats})
 
     async def api_close_copytrading_position(self, request):
-        """Operator-triggered manual close of a single copy_trading position.
-
-        Cross-subprocess IPC via flag file: writes
-        logs/.close_copy_<trade_id> which the copy_engine subprocess
-        polls on its reconcile tick (same pattern as logs/.killswitch).
-        Returns immediately; actual swap-back-to-SOL happens within the
-        next ~10s tick. Idempotent — re-writing the same flag is a no-op.
-
-        Also updates copytrading_positions.status to 'closing' so the
-        UI badge flips immediately and the row doesn't get re-selected
-        for a second close attempt.
-        """
-        trade_id = request.match_info.get('trade_id', '').strip()
-        if not trade_id:
-            return web.json_response(
-                {'success': False, 'error': 'trade_id required'}, status=400
-            )
-
-        # Sanitize — only [a-zA-Z0-9_-] so we can't traverse the FS via
-        # the flag-file path.
-        safe = ''.join(c for c in trade_id if c.isalnum() or c in '_-')
-        if not safe or safe != trade_id:
-            return web.json_response(
-                {'success': False, 'error': 'invalid trade_id format'},
-                status=400,
-            )
-
-        from pathlib import Path
-        flag_path = Path('logs') / f'.close_copy_{safe}'
-        try:
-            flag_path.parent.mkdir(parents=True, exist_ok=True)
-            flag_path.write_text('1', encoding='utf-8')
-        except Exception as e:
-            return web.json_response(
-                {'success': False, 'error': f'flag write failed: {e}'},
-                status=500,
-            )
-
-        # Best-effort UI flip — does not block on engine success.
-        if self.db and self.db.pool:
-            try:
-                async with self.db.pool.acquire() as conn:
-                    await conn.execute(
-                        "UPDATE copytrading_positions "
-                        "SET status='closing', updated_at=NOW() "
-                        "WHERE trade_id = $1 AND status='open'",
-                        safe,
-                    )
-            except Exception:
-                pass  # status flip is cosmetic; flag file is authoritative
-
+        """Queue a manual close; the copy engine polls logs/.close_copy_<trade_id>."""
+        trade_id = request.match_info['trade_id']
+        if not re.fullmatch(r'[A-Za-z0-9_-]+', trade_id):
+            return web.json_response({'success': False, 'error': 'invalid trade_id format'}, status=400)
+        if not self.db_pool:
+            return web.json_response({'success': False, 'error': 'Database not available'}, status=503)
+        if not await self.db_pool.fetchval(
+                "SELECT 1 FROM copytrading_trades WHERE trade_id = $1 AND status IN ('open', 'closing')", trade_id):
+            return web.json_response({'success': False, 'error': 'No open position with that id'}, status=404)
+        (Path('logs') / f'.close_copy_{trade_id}').write_text('1')
         return web.json_response({
-            'success': True,
-            'trade_id': safe,
-            'flag': str(flag_path),
-            'note': 'close request queued; engine will execute on next reconcile tick (~10s)',
-        })
+            'success': True, 'trade_id': trade_id,
+            'note': 'Close request queued; the engine takes it on its next tick (about 10 s)'}, status=202)
 
     async def api_get_copytrading_positions(self, request):
         """Get Copy Trading open positions
@@ -15530,15 +12824,8 @@ class DashboardEndpoints:
                                         settings[key] = [w.strip() for w in val.replace(',', '\n').split('\n') if w.strip()]
                             else:
                                 settings[key] = []
-                        elif val.lower() in ('true', 'false'):
-                            settings[key] = val.lower() == 'true'
-                        elif val.replace('.', '', 1).replace('-', '', 1).isdigit():
-                            if '.' in val:
-                                settings[key] = float(val)
-                            else:
-                                settings[key] = int(val)
                         else:
-                            settings[key] = val
+                            settings[key] = _guess_value(val)
             # Add supported EVM chains info for the UI
             supported_chains = [
                 {'name': chain_name, 'display': info['name'], 'suffix': f'@{chain_name}'}
@@ -15552,13 +12839,11 @@ class DashboardEndpoints:
             })
         except Exception as e:
             logger.error(f"Error getting copytrading settings: {e}")
-            return web.json_response({'success': False, 'error': str(e)})
+            return web.json_response({'success': False, 'error': str(e)}, status=500)
 
     async def api_save_copytrading_settings(self, request):
         """Save Copy Trading module settings with wallet validation"""
         try:
-            import json
-            import os
             data = await request.json()
 
             validation_results = []
@@ -15571,71 +12856,67 @@ class DashboardEndpoints:
             except Exception:
                 solana_rpc_url = os.getenv('SOLANA_RPC_URL')
 
-            if self.db:
-                async with self.db.pool.acquire() as conn:
-                    for k, v in data.items():
-                        # Handle target_wallets specially - validate and save as JSON array
-                        if k == 'target_wallets':
-                            if isinstance(v, list):
-                                wallets_to_validate = v
+            items = []
+            for k, v in data.items():
+                # Handle target_wallets specially - validate and save as JSON array
+                if k == 'target_wallets':
+                    if isinstance(v, list):
+                        wallets_to_validate = v
+                    else:
+                        # Parse string to list
+                        wallets_to_validate = [w.strip() for w in str(v).replace(',', '\n').split('\n') if w.strip()]
+
+                    # Validate each wallet - handle both EVM (0x) and Solana addresses
+                    for wallet in wallets_to_validate:
+                        # Check if it's an EVM address (starts with 0x)
+                        if self._is_evm_address(wallet):
+                            # Validate EVM wallet format
+                            validation = self._validate_evm_wallet(wallet)
+                            validation_results.append({
+                                'address': wallet,
+                                'valid': validation.get('valid', False),
+                                'chain': 'evm',
+                                'error': validation.get('error'),
+                                'note': validation.get('note')
+                            })
+                            if validation.get('valid'):
+                                validated_wallets.append(wallet)
+                                logger.info(f"EVM wallet accepted: {wallet}")
                             else:
-                                # Parse string to list
-                                wallets_to_validate = [w.strip() for w in str(v).replace(',', '\n').split('\n') if w.strip()]
-
-                            # Validate each wallet - handle both EVM (0x) and Solana addresses
-                            for wallet in wallets_to_validate:
-                                # Check if it's an EVM address (starts with 0x)
-                                if self._is_evm_address(wallet):
-                                    # Validate EVM wallet format
-                                    validation = self._validate_evm_wallet(wallet)
-                                    validation_results.append({
-                                        'address': wallet,
-                                        'valid': validation.get('valid', False),
-                                        'chain': 'evm',
-                                        'error': validation.get('error'),
-                                        'note': validation.get('note')
-                                    })
-                                    if validation.get('valid'):
-                                        validated_wallets.append(wallet)
-                                        logger.info(f"EVM wallet accepted: {wallet}")
-                                    else:
-                                        logger.warning(f"Invalid EVM wallet skipped: {wallet} - {validation.get('error')}")
-                                elif solana_rpc_url:
-                                    # Solana wallet - validate with RPC
-                                    validation = await self._validate_solana_wallet(wallet, solana_rpc_url)
-                                    validation_results.append({
-                                        'address': wallet,
-                                        'valid': validation.get('valid', False),
-                                        'chain': 'solana',
-                                        'error': validation.get('error'),
-                                        'is_token_mint': validation.get('is_token_mint', False),
-                                        'is_program': validation.get('is_program', False),
-                                        'has_activity': validation.get('has_activity', False)
-                                    })
-                                    if validation.get('valid'):
-                                        validated_wallets.append(wallet)
-                                    else:
-                                        logger.warning(f"Invalid Solana wallet skipped: {wallet} - {validation.get('error')}")
-                                else:
-                                    # No RPC for Solana, accept wallet without validation
-                                    validated_wallets.append(wallet)
-                                    validation_results.append({
-                                        'address': wallet,
-                                        'valid': True,
-                                        'chain': 'solana',
-                                        'note': 'Validation skipped - no RPC configured'
-                                    })
-
-                            val_str = json.dumps(validated_wallets)
+                                logger.warning(f"Invalid EVM wallet skipped: {wallet} - {validation.get('error')}")
+                        elif solana_rpc_url:
+                            # Solana wallet - validate with RPC
+                            validation = await self._validate_solana_wallet(wallet, solana_rpc_url)
+                            validation_results.append({
+                                'address': wallet,
+                                'valid': validation.get('valid', False),
+                                'chain': 'solana',
+                                'error': validation.get('error'),
+                                'is_token_mint': validation.get('is_token_mint', False),
+                                'is_program': validation.get('is_program', False),
+                                'has_activity': validation.get('has_activity', False)
+                            })
+                            # An RPC outage must not delete followed wallets.
+                            if validation.get('valid') or validation.get('unverified'):
+                                validated_wallets.append(wallet)
+                            else:
+                                logger.warning(f"Invalid Solana wallet skipped: {wallet} - {validation.get('error')}")
                         else:
-                            val_str = str(v)
+                            # No RPC for Solana, accept wallet without validation
+                            validated_wallets.append(wallet)
+                            validation_results.append({
+                                'address': wallet,
+                                'valid': True,
+                                'chain': 'solana',
+                                'note': 'Validation skipped - no RPC configured'
+                            })
 
-                        await conn.execute("""
-                            INSERT INTO config_settings (config_type, key, value, value_type)
-                            VALUES ('copytrading_config', $1, $2, 'string')
-                            ON CONFLICT (config_type, key) DO UPDATE SET value = $2
-                        """, k, val_str)
+                    v = list(dict.fromkeys(validated_wallets))
+                items.append(('copytrading_config', k, v))
 
+            saved = await self._save_module_settings(request, items)
+            if saved.status != 200:
+                return saved
             skipped_count = len(validation_results) - len(validated_wallets)
             evm_count = len([w for w in validated_wallets if w.startswith('0x')])
             solana_count = len(validated_wallets) - evm_count
@@ -15656,7 +12937,7 @@ class DashboardEndpoints:
             })
         except Exception as e:
             logger.error(f"Error saving copytrading settings: {e}")
-            return web.json_response({'success': False, 'error': str(e)})
+            return web.json_response({'success': False, 'error': str(e)}, status=500)
 
     async def api_validate_wallet(self, request):
         """Validate a wallet address (Solana or EVM) before adding it to track list"""
@@ -15706,7 +12987,7 @@ class DashboardEndpoints:
 
         except Exception as e:
             logger.error(f"Error validating wallet: {e}")
-            return web.json_response({'success': False, 'error': str(e)})
+            return web.json_response({'success': False, 'error': str(e)}, status=500)
 
     async def api_copytrading_discover(self, request):
         """Discover best-performing Solana wallets to copy using real APIs
@@ -15715,8 +12996,6 @@ class DashboardEndpoints:
         Falls back to curated list of known profitable traders if API unavailable.
         """
         import os
-        import aiohttp
-        from datetime import datetime, timedelta
 
         try:
             # Get query parameters
@@ -15885,7 +13164,7 @@ class DashboardEndpoints:
             logger.error(f"Error in wallet discovery: {e}")
             import traceback
             traceback.print_exc()
-            return web.json_response({'success': False, 'error': str(e)})
+            return web.json_response({'success': False, 'error': str(e)}, status=500)
 
     async def _validate_solana_wallet(self, address: str, rpc_url: str) -> dict:
         """Validate that a Solana address is a real wallet (not a token mint or program)"""
@@ -15917,7 +13196,7 @@ class DashboardEndpoints:
             return result
 
         try:
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                 # Get account info to determine account type
                 payload = {
                     "jsonrpc": "2.0",
@@ -15927,12 +13206,11 @@ class DashboardEndpoints:
                 }
 
                 async with session.post(rpc_url, json=payload, timeout=10) as resp:
-                    if resp.status != 200:
-                        result['error'] = f'RPC error: {resp.status}'
+                    data = await resp.json(content_type=None) if resp.status == 200 else {}
+                    if 'result' not in data:
+                        result.update(error=f'RPC error (HTTP {resp.status})', unverified=True)
                         return result
-
-                    data = await resp.json()
-                    account_info = data.get('result', {}).get('value')
+                    account_info = (data['result'] or {}).get('value')
 
                     if not account_info:
                         # Account doesn't exist or has no data
@@ -15967,12 +13245,14 @@ class DashboardEndpoints:
                 }
 
                 async with session.post(rpc_url, json=sig_payload, timeout=10) as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        signatures = data.get('result', [])
-                        if signatures:
-                            result['has_activity'] = True
-                            result['recent_tx_count'] = len(signatures)
+                    data = await resp.json(content_type=None) if resp.status == 200 else {}
+                    if 'result' not in data:
+                        result.update(error=f'RPC error (HTTP {resp.status})', unverified=True)
+                        return result
+                    signatures = data['result']
+                    if signatures:
+                        result['has_activity'] = True
+                        result['recent_tx_count'] = len(signatures)
 
                 # Wallet is valid if it's not a mint/program and has activity
                 if result['is_wallet'] and result['has_activity']:
@@ -15983,7 +13263,7 @@ class DashboardEndpoints:
                 return result
 
         except Exception as e:
-            result['error'] = f'Validation error: {str(e)}'
+            result.update(error=f'RPC not reachable ({type(e).__name__})', unverified=True)
             return result
 
     # Supported EVM chains (must match copy_engine.py)
@@ -16094,7 +13374,7 @@ class DashboardEndpoints:
                                          min_trades: int, min_pnl: float, max_results: int) -> list:
         """Discover top traders using Birdeye API"""
         import aiohttp
-        from datetime import datetime, timedelta
+        from datetime import datetime
 
         wallets = []
 
@@ -16104,7 +13384,7 @@ class DashboardEndpoints:
                 'accept': 'application/json'
             }
 
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                 # Birdeye top traders endpoint
                 url = 'https://public-api.birdeye.so/defi/v2/trader/top_traders'
 
@@ -16221,7 +13501,7 @@ class DashboardEndpoints:
         }
 
         try:
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                 for dex_program in dex_programs:
                     try:
                         # Use Helius parsed transaction history API
@@ -16360,6 +13640,7 @@ class DashboardEndpoints:
                            MAX(COALESCE(exit_timestamp, entry_timestamp)) AS last_ts
                     FROM copytrading_trades
                     WHERE COALESCE(exit_timestamp, entry_timestamp) > NOW() - INTERVAL '60 days'
+                      AND NOT COALESCE((metadata->>'excluded')::boolean, false)
                       AND source_wallet IS NOT NULL
                     GROUP BY source_wallet, chain
                     ORDER BY COUNT(*) DESC, SUM(profit_loss) DESC NULLS LAST
@@ -16529,36 +13810,6 @@ class DashboardEndpoints:
         wallets.sort(key=lambda w: (0 if w['category'] == 'operator_targets' else 1, -w['score']))
         return wallets[:max_results]
 
-    def _get_curated_trader_wallets(self, search_type: str, min_win_rate: float,
-                                     min_trades: int, min_pnl: float, max_results: int) -> list:
-        """Return empty list with instructions - curated wallets need manual verification
-
-        NOTE: Do not hardcode wallet addresses here. Instead:
-        1. Use Helius/Birdeye API for discovery
-        2. Or manually find wallets from:
-           - Birdeye leaderboard: https://birdeye.so/leaderboard
-           - Solscan top accounts
-           - Twitter/Discord communities
-        """
-        # Return empty list - no fake/placeholder wallets
-        # User should configure HELIUS_API_KEY or BIRDEYE_API_KEY for real discovery
-        return []
-
-    def _generate_demo_wallet(self, address: str, search_type: str):
-        """Generate demo wallet analysis data - DEPRECATED, use real analysis"""
-        from datetime import datetime
-        return {
-            'address': address,
-            'score': 0,
-            'win_rate': 0,
-            'total_trades': 0,
-            'total_pnl': 0,
-            'avg_trade_size': 0,
-            'last_active': datetime.now().strftime('%Y-%m-%d'),
-            'category': 'analyzed',
-            'note': 'Unable to analyze - configure BIRDEYE_API_KEY or HELIUS_API_KEY for real metrics'
-        }
-
     async def _analyze_solana_wallet_real(self, wallet_address: str, helius_api_key: str, solana_rpc_url: str):
         """Analyze a specific Solana wallet's real trading performance
 
@@ -16582,7 +13833,7 @@ class DashboardEndpoints:
         }
 
         try:
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                 # Try Helius enhanced API first for detailed swap data
                 if helius_api_key:
                     try:
@@ -16781,6 +14032,7 @@ class DashboardEndpoints:
                             COALESCE(SUM(profit_loss) FILTER (WHERE status = 'closed'), 0) as realized_pnl,
                             COALESCE(SUM(profit_loss) FILTER (WHERE status = 'open'), 0)   as unrealized_pnl
                         FROM ai_trades
+                        WHERE NOT COALESCE((metadata->>'excluded')::boolean, false)
                     """)
                     if row:
                         total_trades = int(row['total_trades'] or 0)
@@ -16795,10 +14047,11 @@ class DashboardEndpoints:
                             wins = int(row['wins'] or 0)
                             stats['accuracy'] = float(wins / total_trades * 100)
 
+            await self._report_one_book(stats, 'ai')
             return web.json_response({'success': True, 'stats': stats})
         except Exception as e:
             logger.error(f"Error getting AI stats: {e}")
-            return web.json_response({'success': False, 'error': str(e)})
+            return web.json_response({'success': False, 'error': str(e)}, status=500)
 
     async def api_get_ai_sentiment(self, request):
         """Get sentiment history for chart"""
@@ -16827,7 +14080,7 @@ class DashboardEndpoints:
             return web.json_response({'success': True, 'data': data})
         except Exception as e:
             logger.error(f"Error getting AI sentiment: {e}")
-            return web.json_response({'success': False, 'error': str(e)})
+            return web.json_response({'success': False, 'error': str(e)}, status=500)
 
     async def api_get_ai_performance(self, request):
         """Get AI performance metrics from dedicated ai_trades table"""
@@ -16862,6 +14115,7 @@ class DashboardEndpoints:
                             FROM ai_trades
                             WHERE status = 'closed'
                               AND exit_timestamp IS NOT NULL
+                              AND NOT COALESCE((metadata->>'excluded')::boolean, false)
                               AND entry_timestamp IS NOT NULL
                               AND entry_price IS NOT NULL
                               AND exit_price IS NOT NULL
@@ -16893,7 +14147,7 @@ class DashboardEndpoints:
             return web.json_response({'success': True, 'metrics': metrics})
         except Exception as e:
             logger.error(f"Error getting AI performance: {e}")
-            return web.json_response({'success': False, 'error': str(e)})
+            return web.json_response({'success': False, 'error': str(e)}, status=500)
 
     async def api_get_ai_trades(self, request):
         """Get AI module trades from dedicated ai_trades table"""
@@ -17003,14 +14257,7 @@ class DashboardEndpoints:
                     rows = await conn.fetch("SELECT key, value FROM config_settings WHERE config_type = 'ai_config'")
                     for row in rows:
                         val = row['value']
-                        # Robust type conversion
-                        if val.lower() in ('true', 'false'):
-                            val = val.lower() == 'true'
-                        elif val.replace('.', '', 1).isdigit():
-                            if '.' in val:
-                                val = float(val)
-                            else:
-                                val = int(val)
+                        val = _guess_value(val)
                         settings[row['key']] = val
 
             # Check API key configuration status
@@ -17019,23 +14266,12 @@ class DashboardEndpoints:
 
             return web.json_response({'success': True, 'settings': settings})
         except Exception as e:
-            return web.json_response({'success': False, 'error': str(e)})
+            return web.json_response({'success': False, 'error': str(e)}, status=500)
 
     async def api_save_ai_settings(self, request):
         """Save AI settings"""
-        try:
-            data = await request.json()
-            if self.db:
-                async with self.db.pool.acquire() as conn:
-                    for k, v in data.items():
-                        await conn.execute("""
-                            INSERT INTO config_settings (config_type, key, value, value_type)
-                            VALUES ('ai_config', $1, $2, 'string')
-                            ON CONFLICT (config_type, key) DO UPDATE SET value = $2
-                        """, k, str(v))
-            return web.json_response({'success': True, 'message': 'Settings saved'})
-        except Exception as e:
-            return web.json_response({'success': False, 'error': str(e)})
+        data = await request.json()
+        return await self._save_module_settings(request, [('ai_config', k, v) for k, v in data.items()])
 
     async def api_get_ai_model_health(self, request):
         """Claude model health badge endpoint.
@@ -17116,7 +14352,6 @@ class DashboardEndpoints:
                         """, limit)
 
                         for row in rows:
-                            import json
                             logs.append({
                                 'id': row['id'],
                                 'timestamp': row['timestamp'].isoformat() if row['timestamp'] else None,
@@ -17730,55 +14965,17 @@ class DashboardEndpoints:
                     )
                     for row in rows:
                         val = row['value']
-                        # Robust type coercion: bool > int > float > string
-                        if val is None or val == '':
-                            val = None
-                        elif val.lower() in ('true', 'false'):
-                            val = val.lower() == 'true'
-                        elif val.lstrip('-').replace('.', '', 1).isdigit():
-                            val = int(val) if '.' not in val else float(val)
+                        val = _guess_value(val) if val else None
                         settings[row['key']] = val
             return web.json_response({'success': True, 'settings': settings})
         except Exception as e:
             logger.error(f"api_get_telegram_settings error: {e}")
-            return web.json_response({'success': False, 'error': str(e)})
+            return web.json_response({'success': False, 'error': str(e)}, status=500)
 
     async def api_save_telegram_settings(self, request):
-        """Persist telegram_config settings to config_settings table.
-
-        Null topic IDs are skipped (not written) so they do not pollute the
-        DB with empty rows that would override migration 057 seeds later.
-        """
-        try:
-            data = await request.json()
-            if self.db:
-                async with self.db.pool.acquire() as conn:
-                    for k, v in data.items():
-                        # Skip null topic IDs rather than writing empty string
-                        if k.startswith('topic_thread_id_') and v is None:
-                            continue
-                        # Determine value_type hint stored alongside value
-                        if isinstance(v, bool):
-                            value_type = 'bool'
-                        elif isinstance(v, int):
-                            value_type = 'int'
-                        elif isinstance(v, float):
-                            value_type = 'float'
-                        else:
-                            value_type = 'string'
-                        await conn.execute(
-                            """
-                            INSERT INTO config_settings (config_type, key, value, value_type)
-                            VALUES ('telegram_config', $1, $2, $3)
-                            ON CONFLICT (config_type, key) DO UPDATE
-                                SET value = $2, value_type = $3
-                            """,
-                            k, str(v) if v is not None else '', value_type
-                        )
-            return web.json_response({'success': True, 'message': 'Telegram settings saved'})
-        except Exception as e:
-            logger.error(f"api_save_telegram_settings error: {e}")
-            return web.json_response({'success': False, 'error': str(e)})
+        """Save Telegram notification settings"""
+        data = await request.json()
+        return await self._save_module_settings(request, [('telegram_config', k, v) for k, v in data.items()])
 
     # ==================== FULL DASHBOARD HANDLERS ====================
 
@@ -17819,7 +15016,7 @@ class DashboardEndpoints:
         async def _probe_health(port_env, default_port):
             try:
                 port = int(os.getenv(port_env, str(default_port)))
-                async with aiohttp.ClientSession() as session:
+                async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                     async with session.get(f'http://localhost:{port}/health', timeout=3) as resp:
                         if resp.status == 200:
                             return await resp.json()
@@ -18065,7 +15262,6 @@ class DashboardEndpoints:
         """Get aggregated balances from all wallets and exchanges"""
         try:
             # Load RPC URLs
-            from web3 import Web3
             import aiohttp
 
             balances = {
@@ -18082,7 +15278,7 @@ class DashboardEndpoints:
                     if not rpc_url: return 0.0
 
                     # Use Web3 (sync in async wrapper if needed, but for simplicity here use simple rpc call)
-                    async with aiohttp.ClientSession() as session:
+                    async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                         payload = {
                             "jsonrpc": "2.0",
                             "method": "eth_getBalance",
@@ -18131,7 +15327,7 @@ class DashboardEndpoints:
             sol_rpc = os.getenv('SOLANA_RPC_URL')
             if sol_wallet and sol_rpc:
                 try:
-                    async with aiohttp.ClientSession() as session:
+                    async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                         payload = {
                             "jsonrpc": "2.0", "id": 1,
                             "method": "getBalance",
@@ -18184,7 +15380,7 @@ class DashboardEndpoints:
                 pnl = 0
                 if self.db:
                     async with self.db.pool.acquire() as conn:
-                        row = await conn.fetchrow("SELECT SUM(profit_loss) as pnl FROM trades WHERE status='closed'")
+                        row = await conn.fetchrow("SELECT SUM(profit_loss) AS pnl FROM trades WHERE " + _DEX_REPORTED)
                         if row and row['pnl']: pnl = float(row['pnl'])
                 balances['total_usd'] = initial + pnl
 
@@ -18192,662 +15388,6 @@ class DashboardEndpoints:
         except Exception as e:
             logger.error(f"Error getting aggregated balances: {e}")
             return web.json_response({'error': str(e)}, status=500)
-
-    async def _unified_closed_trades(self, conn, *, since=None, per_table_limit=5000,
-                                     include_noisy=False):
-        """FAILURE A (charts): SNIPER trades live in `sniper_trades`, ARBITRAGE
-        in `arbitrage_trades`, FUTURES in `futures_trades`, SOLANA in
-        `solana_trades`, COPY in `copytrading_trades`, AI in `ai_trades`, and
-        DEX in the generic `trades` table. The Full-Dashboard Performance
-        Analytics cards were querying only `trades` so an operator running
-        only SNIPER+ARBITRAGE saw "No data yet" on 12 of 15 cards despite
-        having 10000+ sniper trades in the DB.
-
-        Wave-11 FIX 1: bounded — accepts ``since`` (datetime, UTC) and
-        ``per_table_limit`` (int) to keep the unified rowset small enough
-        for the event loop. SNIPER and ARBITRAGE tables are excluded by
-        default (``include_noisy=False``) because (a) they generate ~400K
-        rows on an active deployment, dwarfing every other module on the
-        unified chart, and (b) both have their own per-module dashboards.
-
-        Returns a list of dict-rows with normalized columns:
-          strategy, chain, profit_loss, entry_timestamp, exit_timestamp,
-          amount, entry_price, metadata.
-        Each per-table query is wrapped in try/except so a missing table
-        (older deployments) does not break the whole endpoint."""
-        rows = []
-        # Per-table column overrides. futures_trades (migration 006) predates
-        # the canonical column convention: it has NO `status` column (stores
-        # only closed trades), NO `chain` column (uses exchange/network),
-        # uses entry_time/exit_time (not entry_timestamp/exit_timestamp), and
-        # stores quantity in `size` (no `amount`). Without these overrides the
-        # futures SELECT raised "column does not exist", was swallowed by the
-        # try/except, and FUTURES was silently dropped from chartPnlDist /
-        # Chain ROI / Chain Volume / equity series (issues 2/3/7).
-        per_table = [
-            # (table, strategy, pnl_col, default_chain, status_filter,
-            #  chain_expr, entry_ts, exit_ts, amount_expr, noisy)
-            ('trades',             'dex',       'profit_loss', None,
-             "status='closed'", "COALESCE(chain, 'UNKNOWN')", 'entry_timestamp', 'exit_timestamp', 'COALESCE(amount, 0)', False),
-            ('sniper_trades',      'sniper',    'profit_loss', None,
-             "status='closed'", "COALESCE(chain, 'UNKNOWN')", 'entry_timestamp', 'exit_timestamp', 'COALESCE(amount, 0)', True),
-            ('arbitrage_trades',   'arbitrage', 'profit_loss', None,
-             "status='closed'", "COALESCE(chain, 'UNKNOWN')", 'entry_timestamp', 'exit_timestamp', 'COALESCE(amount, 0)', True),
-            ('futures_trades',     'futures',   'net_pnl',     'EXCHANGE',
-             "TRUE", "COALESCE(exchange, 'EXCHANGE')", 'entry_time', 'exit_time', 'COALESCE(size, 0)', False),
-            ('copytrading_trades', 'copy',      'profit_loss', None,
-             "status='closed'", "COALESCE(chain, 'UNKNOWN')", 'entry_timestamp', 'exit_timestamp', 'COALESCE(amount, 0)', False),
-            ('ai_trades',          'ai',        'profit_loss', None,
-             "status='closed'", "COALESCE(chain, 'UNKNOWN')", 'entry_timestamp', 'exit_timestamp', 'COALESCE(amount, 0)', False),
-        ]
-        for (table, strat, pnl_col, default_chain, status_filter,
-             chain_expr, entry_ts, exit_ts, amount_expr, noisy) in per_table:
-            if noisy and not include_noisy:
-                continue
-            try:
-                params = []
-                where_clauses = [status_filter]
-                if since is not None:
-                    params.append(since)
-                    # exit_ts may be NULL for not-yet-closed rows; status filter
-                    # already gates on 'closed', but be defensive against NULLs.
-                    where_clauses.append(f"{exit_ts} >= ${len(params)}")
-                # Per-table LIMIT after ORDER BY exit_ts DESC keeps the
-                # heaviest tables (sniper/arb if noisy=True) bounded to
-                # ``per_table_limit`` rows — protects the event loop.
-                sql = f"""
-                    SELECT
-                        {chain_expr} AS chain,
-                        {pnl_col} AS profit_loss,
-                        {entry_ts} AS entry_timestamp, {exit_ts} AS exit_timestamp,
-                        {amount_expr} AS amount,
-                        COALESCE(entry_price, 0) AS entry_price,
-                        metadata
-                    FROM {table}
-                    WHERE {' AND '.join(where_clauses)}
-                    ORDER BY {exit_ts} DESC NULLS LAST
-                    LIMIT {int(per_table_limit)}
-                """
-                table_rows = await conn.fetch(sql, *params)
-                for r in table_rows:
-                    rows.append({
-                        'strategy': strat,
-                        'chain': r['chain'] or 'UNKNOWN',
-                        'profit_loss': float(r['profit_loss'] or 0),
-                        # _as_utc: mixed TIMESTAMP / TIMESTAMPTZ columns across
-                        # module tables otherwise raise "can't compare
-                        # offset-naive and offset-aware datetimes" when these
-                        # rows are sorted/subtracted downstream.
-                        'entry_timestamp': _as_utc(r['entry_timestamp']),
-                        'exit_timestamp': _as_utc(r['exit_timestamp']),
-                        'amount': float(r['amount'] or 0),
-                        'entry_price': float(r['entry_price'] or 0),
-                        'metadata': r['metadata'],
-                    })
-            except Exception as e:
-                logger.debug(f"_unified_closed_trades: {table} skipped: {e}")
-        # Solana is special — PnL is in SOL, multiply by spot to compare in USD.
-        try:
-            sol_price = await self._get_sol_usd_price()
-            sol_params = []
-            sol_where = ["status='closed'"]
-            if since is not None:
-                sol_params.append(since)
-                sol_where.append(f"exit_timestamp >= ${len(sol_params)}")
-            sol_sql = f"""
-                SELECT
-                    COALESCE(chain, 'SOLANA') AS chain,
-                    pnl_sol AS profit_loss,
-                    entry_timestamp, exit_timestamp,
-                    COALESCE(amount, 0) AS amount,
-                    COALESCE(entry_price, 0) AS entry_price,
-                    metadata
-                FROM solana_trades
-                WHERE {' AND '.join(sol_where)}
-                ORDER BY exit_timestamp DESC NULLS LAST
-                LIMIT {int(per_table_limit)}
-            """
-            solana_rows = await conn.fetch(sol_sql, *sol_params)
-            for r in solana_rows:
-                rows.append({
-                    'strategy': 'solana',
-                    'chain': r['chain'] or 'SOLANA',
-                    'profit_loss': float(r['profit_loss'] or 0) * sol_price,
-                    'entry_timestamp': _as_utc(r['entry_timestamp']),
-                    'exit_timestamp': _as_utc(r['exit_timestamp']),
-                    'amount': float(r['amount'] or 0),
-                    'entry_price': float(r['entry_price'] or 0),
-                    'metadata': r['metadata'],
-                })
-        except Exception as e:
-            logger.debug(f"_unified_closed_trades: solana_trades skipped: {e}")
-        return rows
-
-    @staticmethod
-    def _downsample_series(labels, values, max_points: int = 500):
-        """Wave-11 FIX 1 helper: cap a (labels, values) pair to
-        ``max_points`` entries via uniform-stride bucketing. Each kept
-        label/value is the LAST one in its bucket — for monotonic series
-        like equity-curve cumulative-pnl that preserves the running
-        endpoint of every bucket (no smoothing artefacts on the line).
-        Returns (labels, values) unchanged if already at/under cap.
-        """
-        n = len(values)
-        if n <= max_points or max_points <= 0:
-            return labels, values
-        stride = n / float(max_points)
-        out_labels = []
-        out_values = []
-        for i in range(max_points):
-            idx = min(n - 1, int((i + 1) * stride) - 1)
-            out_labels.append(labels[idx])
-            out_values.append(values[idx])
-        return out_labels, out_values
-
-    async def api_get_full_dashboard_charts(self, request):
-        """Get real data for all full dashboard charts.
-
-        Wave-11 FIX 1 caps (in-place defaults; query-string overridable):
-          - ``?since_days`` (int, default 7): only closed trades with
-            ``exit_timestamp >= now - since_days`` are included.
-          - ``?per_table_limit`` (int, default 5000, max 20000): SQL LIMIT
-            applied to each per-module table (ORDER BY exit_ts DESC).
-          - ``?include_noisy`` (0/1, default 0): when 1, sniper + arbitrage
-            tables are joined too. Off by default because they generate
-            ~400K rows on active deployments and have their own
-            per-module dashboards.
-          - Equity-curve / drawdown series are downsampled to at most 500
-            points via uniform-stride bucketing (was: one point per trade,
-            yielding 100k+ point lines that froze the browser).
-          - Response cached for ``self._charts_cache_ttl_s`` (45s) keyed
-            on (since_days, per_table_limit, include_noisy).
-          - Response-size guard: if assembled JSON > 5 MB the per-series
-            arrays are truncated to their last 500 elements and a
-            ``_truncated`` flag is set. Hard ceiling: ~5 MB.
-
-        Pre-fix this endpoint returned ~22 MB in ~76s and pegged the
-        event loop, triggering orchestrator restarts. Post-fix target is
-        <500 KB and <2s.
-        """
-        try:
-            # --- Parse + clamp request knobs ---
-            qs = request.rel_url.query
-            try:
-                since_days = max(1, min(int(qs.get('since_days', '7')), 365))
-            except (TypeError, ValueError):
-                since_days = 7
-            try:
-                per_table_limit = max(100, min(int(qs.get('per_table_limit', '5000')), 20000))
-            except (TypeError, ValueError):
-                per_table_limit = 5000
-            include_noisy = qs.get('include_noisy', '0') in ('1', 'true', 'True')
-            cache_key = (since_days, per_table_limit, include_noisy)
-
-            # --- In-process response cache ---
-            now_ts = datetime.utcnow()
-            cached = self._charts_cache.get(cache_key)
-            if cached is not None:
-                payload, cached_at = cached
-                if (now_ts - cached_at).total_seconds() < self._charts_cache_ttl_s:
-                    return web.json_response(payload)
-
-            charts = {}
-
-            if not self.db:
-                return web.json_response({'error': 'Database not available'}, status=503)
-
-            since_dt = now_ts - timedelta(days=since_days)
-
-            async with self.db.pool.acquire() as conn:
-                # FAILURE A (charts): unify closed-trade rows across every
-                # module-specific table so cards reflect ALL modules, not
-                # just legacy DEX rows in `trades`.
-                # Wave-11 FIX 1: bounded by ``since`` + ``per_table_limit``
-                # and skips noisy modules by default — cuts ~400K rows
-                # down to a few thousand.
-                unified = await self._unified_closed_trades(
-                    conn,
-                    since=since_dt,
-                    per_table_limit=per_table_limit,
-                    include_noisy=include_noisy,
-                )
-
-                # 1. PnL Distribution (Win/Loss) — spans every module.
-                pnl_values = [r['profit_loss'] for r in unified if r['profit_loss'] is not None]
-
-                # Create bins for histogram
-                if pnl_values:
-                    # Simple positive vs negative sum for distribution pie/bar
-                    pos_sum = sum(v for v in pnl_values if v > 0)
-                    neg_sum = abs(sum(v for v in pnl_values if v < 0))
-                    charts['chartPnlDist'] = {
-                        'labels': ['Profit', 'Loss'],
-                        'datasets': [{
-                            'data': [pos_sum, neg_sum],
-                            'backgroundColor': ['#10b981', '#ef4444']
-                        }]
-                    }
-                else:
-                    charts['chartPnlDist'] = {'labels': [], 'datasets': []}
-
-                # 2. Module PnL & Win Rate & Trades - Query each module's dedicated table
-                module_stats = {
-                    'DEX': {'pnl': 0, 'wins': 0, 'total': 0},
-                    'Futures': {'pnl': 0, 'wins': 0, 'total': 0},
-                    'Solana': {'pnl': 0, 'wins': 0, 'total': 0},
-                    'Sniper': {'pnl': 0, 'wins': 0, 'total': 0},
-                    'Arbitrage': {'pnl': 0, 'wins': 0, 'total': 0},
-                    'CopyTrade': {'pnl': 0, 'wins': 0, 'total': 0},
-                    'AI': {'pnl': 0, 'wins': 0, 'total': 0}
-                }
-
-                # DEX trades (from main trades table, non-Solana)
-                try:
-                    dex_rows = await conn.fetch("""
-                        SELECT profit_loss FROM trades
-                        WHERE status='closed' AND UPPER(chain) NOT IN ('SOLANA', 'SOL')
-                    """)
-                    for r in dex_rows:
-                        pnl = float(r['profit_loss'] or 0)
-                        module_stats['DEX']['pnl'] += pnl
-                        module_stats['DEX']['total'] += 1
-                        if pnl > 0:
-                            module_stats['DEX']['wins'] += 1
-                except Exception:
-                    pass
-
-                # Futures trades (from futures_trades table)
-                try:
-                    futures_rows = await conn.fetch("SELECT net_pnl FROM futures_trades")
-                    for r in futures_rows:
-                        pnl = float(r['net_pnl'] or 0)
-                        module_stats['Futures']['pnl'] += pnl
-                        module_stats['Futures']['total'] += 1
-                        if pnl > 0:
-                            module_stats['Futures']['wins'] += 1
-                except Exception:
-                    pass
-
-                # Solana trades (from solana_trades table)
-                try:
-                    solana_rows = await conn.fetch("SELECT pnl_sol FROM solana_trades")
-                    sol_price = await self._get_sol_usd_price()
-                    for r in solana_rows:
-                        pnl = float(r['pnl_sol'] or 0) * sol_price
-                        module_stats['Solana']['pnl'] += pnl
-                        module_stats['Solana']['total'] += 1
-                        if pnl > 0:
-                            module_stats['Solana']['wins'] += 1
-                except Exception:
-                    pass
-
-                # Sniper trades (from sniper_trades table)
-                try:
-                    sniper_rows = await conn.fetch("SELECT profit_loss FROM sniper_trades WHERE status='closed'")
-                    for r in sniper_rows:
-                        pnl = float(r['profit_loss'] or 0)
-                        module_stats['Sniper']['pnl'] += pnl
-                        module_stats['Sniper']['total'] += 1
-                        if pnl > 0:
-                            module_stats['Sniper']['wins'] += 1
-                except Exception:
-                    pass
-
-                # Arbitrage trades (from arbitrage_trades table)
-                try:
-                    arb_rows = await conn.fetch("SELECT profit_loss FROM arbitrage_trades WHERE status='closed'")
-                    for r in arb_rows:
-                        pnl = float(r['profit_loss'] or 0)
-                        module_stats['Arbitrage']['pnl'] += pnl
-                        module_stats['Arbitrage']['total'] += 1
-                        if pnl > 0:
-                            module_stats['Arbitrage']['wins'] += 1
-                except Exception:
-                    pass
-
-                # Copy Trading trades (from copytrading_trades table)
-                try:
-                    copy_rows = await conn.fetch("SELECT profit_loss FROM copytrading_trades WHERE status='closed'")
-                    for r in copy_rows:
-                        pnl = float(r['profit_loss'] or 0)
-                        module_stats['CopyTrade']['pnl'] += pnl
-                        module_stats['CopyTrade']['total'] += 1
-                        if pnl > 0:
-                            module_stats['CopyTrade']['wins'] += 1
-                except Exception:
-                    pass
-
-                # AI trades (from ai_trades table if exists)
-                try:
-                    ai_rows = await conn.fetch("SELECT profit_loss FROM ai_trades WHERE status='closed'")
-                    for r in ai_rows:
-                        pnl = float(r['profit_loss'] or 0)
-                        module_stats['AI']['pnl'] += pnl
-                        module_stats['AI']['total'] += 1
-                        if pnl > 0:
-                            module_stats['AI']['wins'] += 1
-                except Exception:
-                    pass
-
-                labels = list(module_stats.keys())
-                pnl_data = [module_stats[k]['pnl'] for k in labels]
-                win_rate_data = [
-                    (module_stats[k]['wins'] / module_stats[k]['total'] * 100) if module_stats[k]['total'] > 0 else 0
-                    for k in labels
-                ]
-                trades_data = [module_stats[k]['total'] for k in labels]
-
-                charts['chartModulePnl'] = {
-                    'labels': labels,
-                    'datasets': [{'label': 'PnL', 'data': pnl_data, 'backgroundColor': '#3b82f6'}]
-                }
-                charts['chartModuleWinRate'] = {
-                    'labels': labels,
-                    'datasets': [{'label': 'Win Rate %', 'data': win_rate_data, 'backgroundColor': '#10b981'}]
-                }
-                charts['chartModuleTrades'] = {
-                    'labels': labels,
-                    'datasets': [{'label': 'Trade Count', 'data': trades_data, 'backgroundColor': '#f59e0b'}]
-                }
-
-                # 3. Asset Allocation (Current Open Positions)
-                # Fetch open positions from DB or Engine
-                # We'll use DB open trades for simplicity in historical view, or better yet, current engine state if available
-                # Fallback to DB 'open' trades
-                open_trades = await conn.fetch("SELECT * FROM trades WHERE status='open'")
-                assets = {}
-                for t in open_trades:
-                    # Robustly extract symbol from metadata if column is missing/empty
-                    sym = t.get('token_symbol')
-                    if not sym or sym == 'UNKNOWN':
-                        meta = t.get('metadata')
-                        if meta:
-                            if isinstance(meta, str):
-                                try:
-                                    meta = json.loads(meta)
-                                except:
-                                    meta = {}
-                            if isinstance(meta, dict):
-                                sym = meta.get('token_symbol') or meta.get('symbol') or meta.get('token')
-
-                    if not sym:
-                        sym = 'Unknown'
-
-                    val = float(t.get('amount') or 0) * float(t.get('entry_price') or 0)
-                    assets[sym] = assets.get(sym, 0) + val
-
-                charts['chartAssetAlloc'] = {
-                    'labels': list(assets.keys()),
-                    'datasets': [{'data': list(assets.values()), 'backgroundColor': ['#3b82f6', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6']}]
-                }
-
-                # 4 + 7. Chain ROI + Chain Volume — derive from the unified
-                # trade set (was: trades-table-only, missed every module).
-                chain_agg = {}
-                for r in unified:
-                    ch = r['chain'] or 'UNKNOWN'
-                    e = chain_agg.setdefault(ch, {'pnl': 0.0, 'volume': 0.0})
-                    e['pnl'] += r['profit_loss']
-                    e['volume'] += r['amount'] * r['entry_price']
-                chain_labels = list(chain_agg.keys())
-                chain_roi = [(e['pnl'] / e['volume'] * 100) if e['volume'] > 0 else 0
-                             for e in chain_agg.values()]
-                chain_vols = [e['volume'] for e in chain_agg.values()]
-
-                charts['chartChainRoi'] = {
-                    'labels': chain_labels,
-                    'datasets': [{'label': 'ROI %', 'data': chain_roi, 'backgroundColor': '#8b5cf6'}]
-                }
-
-                # 5. Hourly Profitability — bucket unified trades by exit hour.
-                hourly_buckets = {h: [] for h in range(24)}
-                for r in unified:
-                    ts = r['exit_timestamp']
-                    if ts is not None and hasattr(ts, 'hour'):
-                        hourly_buckets[ts.hour].append(r['profit_loss'])
-                full_hours = list(range(24))
-                full_vals = [
-                    (sum(hourly_buckets[h]) / len(hourly_buckets[h])) if hourly_buckets[h] else 0
-                    for h in full_hours
-                ]
-
-                charts['chartHourlyHeatmap'] = {
-                    'labels': [f"{h}:00" for h in full_hours],
-                    'datasets': [{'label': 'Avg PnL', 'data': full_vals, 'backgroundColor': '#ec4899'}]
-                }
-
-                # 6. Equity Curve — cumulative PnL across all module tables.
-                equity_rows = sorted(
-                    [r for r in unified if r['exit_timestamp'] is not None],
-                    key=lambda r: r['exit_timestamp']
-                )
-                cum_pnl = 0.0
-                equity_data = []
-                equity_labels = []
-                initial_balance = 400  # Default
-
-                for r in equity_rows:
-                    cum_pnl += r['profit_loss']
-                    equity_data.append(initial_balance + cum_pnl)
-                    equity_labels.append(r['exit_timestamp'].strftime('%Y-%m-%d'))
-
-                # Wave-11 FIX 1: cap to 500 points (was: 1 point per trade,
-                # i.e. 100k+ points → 22 MB response + frozen browser).
-                equity_labels, equity_data = self._downsample_series(
-                    equity_labels, equity_data, max_points=500
-                )
-
-                charts['chartEquity'] = {
-                    'labels': equity_labels,
-                    'datasets': [{'label': 'Equity', 'data': equity_data, 'borderColor': '#3b82f6', 'fill': True}]
-                }
-
-                # 7. Chain Volume
-                charts['chartChainVol'] = {
-                    'labels': chain_labels,
-                    'datasets': [{'label': 'Volume', 'data': chain_vols, 'backgroundColor': '#22d3ee'}]
-                }
-
-                # 8. Average Trade Duration by Module — bucket unified trades.
-                _label_map = {
-                    'dex': 'DEX', 'futures': 'Futures', 'solana': 'Solana',
-                    'sniper': 'Sniper', 'arbitrage': 'Arbitrage',
-                    'copy': 'CopyTrade', 'ai': 'AI',
-                }
-                dur_buckets = {}
-                for r in unified:
-                    if not (r['exit_timestamp'] and r['entry_timestamp']):
-                        continue
-                    hrs = (r['exit_timestamp'] - r['entry_timestamp']).total_seconds() / 3600
-                    label = _label_map.get(r['strategy'], 'DEX')
-                    dur_buckets.setdefault(label, []).append(hrs)
-                duration_labels = list(dur_buckets.keys())
-                duration_vals = [round(sum(v) / len(v), 2) for v in dur_buckets.values()]
-
-                charts['chartDuration'] = {
-                    'labels': duration_labels if duration_labels else ['No Data'],
-                    'datasets': [{'label': 'Avg Hours', 'data': duration_vals if duration_vals else [0], 'backgroundColor': '#f59e0b'}]
-                }
-
-                # 9. Fee Analysis by Chain — pull from unified metadata.
-                def _meta_dict(m):
-                    if m is None: return {}
-                    if isinstance(m, dict): return m
-                    if isinstance(m, str):
-                        try: return json.loads(m) or {}
-                        except Exception: return {}
-                    return {}
-                fee_agg = {}
-                for r in unified:
-                    md = _meta_dict(r['metadata'])
-                    raw_fee = md.get('gas_cost') or md.get('fee') or md.get('fees') or 0
-                    try:
-                        fee = float(raw_fee)
-                    except Exception:
-                        fee = 0
-                    fee_agg[r['chain']] = fee_agg.get(r['chain'], 0) + fee
-                fee_labels = list(fee_agg.keys())
-                fee_vals = list(fee_agg.values())
-
-                charts['chartFees'] = {
-                    'labels': fee_labels if fee_labels else ['No Data'],
-                    'datasets': [{'label': 'Fees ($)', 'data': fee_vals if fee_vals else [0], 'backgroundColor': '#ef4444'}]
-                }
-
-                # 10. Drawdown Analysis — running max drawdown across unified equity curve.
-                drawdown_data = []
-                drawdown_labels = []
-                peak = initial_balance
-                running = initial_balance
-                for r in equity_rows:
-                    running += r['profit_loss']
-                    peak = max(peak, running)
-                    dd = ((peak - running) / peak * 100) if peak > 0 else 0
-                    drawdown_data.append(round(dd, 2))
-                    drawdown_labels.append(r['exit_timestamp'].strftime('%Y-%m-%d') if r['exit_timestamp'] else '')
-
-                # Wave-11 FIX 1: cap drawdown series to 500 points too.
-                drawdown_labels, drawdown_data = self._downsample_series(
-                    drawdown_labels, drawdown_data, max_points=500
-                )
-
-                charts['chartDrawdown'] = {
-                    'labels': drawdown_labels if drawdown_labels else ['No Data'],
-                    'datasets': [{
-                        'label': 'Drawdown %',
-                        'data': drawdown_data if drawdown_data else [0],
-                        'borderColor': '#ef4444',
-                        'backgroundColor': 'rgba(239, 68, 68, 0.2)',
-                        'fill': True
-                    }]
-                }
-
-                # 11. Risk/Reward Ratio by Module — unified strategy buckets.
-                rr_buckets = {}
-                for r in unified:
-                    label = _label_map.get(r['strategy'], 'DEX')
-                    b = rr_buckets.setdefault(label, {'wins': [], 'losses': []})
-                    if r['profit_loss'] > 0:
-                        b['wins'].append(r['profit_loss'])
-                    elif r['profit_loss'] < 0:
-                        b['losses'].append(abs(r['profit_loss']))
-                rr_labels = list(rr_buckets.keys())
-                rr_vals = []
-                for label in rr_labels:
-                    b = rr_buckets[label]
-                    avg_win = (sum(b['wins']) / len(b['wins'])) if b['wins'] else 0
-                    avg_loss = (sum(b['losses']) / len(b['losses'])) if b['losses'] else 0
-                    rr_vals.append(round(avg_win / avg_loss, 2) if avg_loss > 0 else 0)
-
-                charts['chartRR'] = {
-                    'labels': rr_labels if rr_labels else ['No Data'],
-                    'datasets': [{'label': 'R:R Ratio', 'data': rr_vals if rr_vals else [0], 'backgroundColor': '#8b5cf6'}]
-                }
-
-                # 12. Slippage Impact by Chain — unified metadata.
-                slip_agg = {}
-                for r in unified:
-                    md = _meta_dict(r['metadata'])
-                    raw_s = md.get('slippage') or md.get('price_impact') or 0
-                    try:
-                        s = float(raw_s)
-                    except Exception:
-                        s = 0
-                    b = slip_agg.setdefault(r['chain'], [])
-                    b.append(s)
-                slippage_labels = list(slip_agg.keys())
-                slippage_vals = [
-                    round(sum(v) / len(v), 3) if v else 0
-                    for v in slip_agg.values()
-                ]
-
-                charts['chartSlippage'] = {
-                    'labels': slippage_labels if slippage_labels else ['No Data'],
-                    'datasets': [{'label': 'Avg Slippage %', 'data': slippage_vals if slippage_vals else [0], 'backgroundColor': '#ec4899'}]
-                }
-
-                # 13. Win/Loss Streaks — across the unified ordered trade tape.
-                ordered = sorted(
-                    [r for r in unified if r['exit_timestamp'] is not None],
-                    key=lambda r: r['exit_timestamp']
-                )
-                max_win_streak = 0
-                max_loss_streak = 0
-                current_win = 0
-                current_loss = 0
-                for r in ordered:
-                    pnl = r['profit_loss']
-                    if pnl > 0:
-                        current_win += 1
-                        current_loss = 0
-                        max_win_streak = max(max_win_streak, current_win)
-                    elif pnl < 0:
-                        current_loss += 1
-                        current_win = 0
-                        max_loss_streak = max(max_loss_streak, current_loss)
-
-                charts['chartStreaks'] = {
-                    'labels': ['Win Streak', 'Loss Streak'],
-                    'datasets': [{
-                        'label': 'Max Consecutive',
-                        'data': [max_win_streak, max_loss_streak],
-                        'backgroundColor': ['#10b981', '#ef4444']
-                    }]
-                }
-
-            payload = {
-                'success': True,
-                'data': charts,
-                'meta': {
-                    'since_days': since_days,
-                    'per_table_limit': per_table_limit,
-                    'include_noisy': include_noisy,
-                    'unified_row_count': len(unified),
-                    'generated_at': now_ts.isoformat() + 'Z',
-                    'cache_ttl_s': self._charts_cache_ttl_s,
-                },
-            }
-
-            # Wave-11 FIX 1: response-size guard. Anything >5 MB indicates a
-            # series escaped downsampling; truncate every dataset.data[] to
-            # its last 500 elements and mark the response.
-            try:
-                serialized = json.dumps(payload, default=str)
-                size = len(serialized.encode('utf-8'))
-                if size > 2 * 1024 * 1024:
-                    logger.warning(
-                        f"api_get_full_dashboard_charts: payload {size/1e6:.1f} MB "
-                        f"exceeds 2 MB advisory cap (unified rows={len(unified)})"
-                    )
-                if size > 5 * 1024 * 1024:
-                    for ck, cv in charts.items():
-                        labels = cv.get('labels') if isinstance(cv, dict) else None
-                        if isinstance(labels, list) and len(labels) > 500:
-                            cv['labels'] = labels[-500:]
-                        for ds in (cv.get('datasets') or []) if isinstance(cv, dict) else []:
-                            data = ds.get('data')
-                            if isinstance(data, list) and len(data) > 500:
-                                ds['data'] = data[-500:]
-                    payload['meta']['_truncated'] = True
-                    logger.error(
-                        f"api_get_full_dashboard_charts: HARD truncation "
-                        f"applied — payload was {size/1e6:.1f} MB > 5 MB ceiling"
-                    )
-            except Exception as guard_err:
-                logger.debug(f"charts size-guard skipped: {guard_err}")
-
-            # Populate cache (45s TTL) so repeated polls don't re-query.
-            self._charts_cache[cache_key] = (payload, now_ts)
-            # Cap cache cardinality so query-string fuzzing can't blow RAM.
-            if len(self._charts_cache) > 32:
-                # Drop the oldest entry by cached_at.
-                oldest_key = min(self._charts_cache, key=lambda k: self._charts_cache[k][1])
-                self._charts_cache.pop(oldest_key, None)
-
-            return web.json_response(payload)
-        except Exception as e:
-            logger.error(f"Error getting full dashboard charts: {e}")
-            return web.json_response({'success': False, 'error': str(e)})
 
     async def start(self):
         """Start the dashboard server"""
@@ -18883,19 +15423,17 @@ class DashboardEndpoints:
         """Stop the dashboard server gracefully"""
         logger.info("Stopping dashboard server...")
         try:
-            # Signal the start() method to exit
-            if hasattr(self, '_shutdown_event'):
-                self._shutdown_event.set()
-
-            # Cleanup the site and runner
-            if hasattr(self, '_site') and self._site:
-                await self._site.stop()
-            if hasattr(self, '_runner') and self._runner:
+            if self._broadcast_task:
+                self._broadcast_task.cancel()
+                await asyncio.gather(self._broadcast_task, return_exceptions=True)
+            if getattr(self, '_runner', None):
                 await self._runner.cleanup()
-
             logger.info("Dashboard server stopped")
         except Exception as e:
             logger.warning(f"Error stopping dashboard: {e}")
+        finally:
+            if hasattr(self, '_shutdown_event'):
+                self._shutdown_event.set()
 
     # =========================================================================
     # Financial Advisor Module — page handlers
@@ -19706,38 +16244,17 @@ class DashboardEndpoints:
                     )
                     for row in rows:
                         val = row['value']
-                        if val.lower() in ('true', 'false'):
-                            val = val.lower() == 'true'
-                        elif val.replace('.', '', 1).lstrip('-').isdigit():
-                            val = float(val) if '.' in val else int(val)
-                        defaults[row['key']] = val
-            return web.json_response({'success': True, 'settings': defaults})
+                        defaults[row['key']] = _guess_value(val)
+            return web.json_response({'success': True, 'settings': {
+                key: _mask_setting(key, value) for key, value in defaults.items()}})
         except Exception as exc:
             logger.error(f'[advisor] api_get_advisor_settings error: {exc}')
             return web.json_response({'success': False, 'error': str(exc)}, status=500)
 
     async def api_save_advisor_settings(self, request):
         """Persist advisor_config keys to DB."""
-        try:
-            data = await request.json()
-            # Sensitive token fields must not be empty-string-overwritten
-            # — operator sets them via Secure Credentials, not this form.
-            sensitive = {'advisor_telegram_bot_token', 'advisor_telegram_chat_id'}
-            if self.db:
-                async with self.db.pool.acquire() as conn:
-                    for k, v in data.items():
-                        if k in sensitive and not str(v).strip():
-                            continue  # do not overwrite token with blank
-                        await conn.execute(
-                            """INSERT INTO config_settings (config_type, key, value, value_type)
-                               VALUES ('advisor_config', $1, $2, 'string')
-                               ON CONFLICT (config_type, key) DO UPDATE SET value=$2""",
-                            k, str(v),
-                        )
-            return web.json_response({'success': True, 'message': 'Advisor settings saved'})
-        except Exception as exc:
-            logger.error(f'[advisor] api_save_advisor_settings error: {exc}')
-            return web.json_response({'success': False, 'error': str(exc)}, status=500)
+        items = [('advisor_config', key, value) for key, value in (await request.json()).items()]
+        return await self._save_module_settings(request, items)
 
     async def _advisor_fonoloji_key_present(self, cfg: dict) -> bool:
         """True iff a Fonoloji API key is resolvable the way the advisor
@@ -19965,7 +16482,7 @@ class DashboardEndpoints:
             attempt = 0
             while True:
                 attempt += 1
-                async with aiohttp.ClientSession() as session:
+                async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                     async with session.get(
                         url,
                         headers={auth_header: api_key, 'Accept': 'image/*'},

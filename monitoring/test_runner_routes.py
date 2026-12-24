@@ -60,19 +60,8 @@ POST /api/test-runner/run
   error; stdout is a column-aligned table; stderr carries the SQL
   error message when present.
 
-GET  /api/test-runner/probe/{endpoint}
-  Path param `endpoint` is the URL-encoded api path (e.g. `bot/status`
-  for /api/bot/status).  Returns:
-    {
-      "success": true,
-      "status": 200,
-      "body": <parsed JSON or raw text>,
-      "elapsed_ms": 12
-    }
-  Used by the UI to fetch the same data the live pages render.
-
-Auth: every endpoint is wrapped in require_auth (no admin needed;
-the runner is read-only).
+Auth: admin only. The catalog runs scripts and SQL on the server, and
+their output includes operational detail.
 ═══════════════════════════════════════════════════════════════════════
 """
 
@@ -86,7 +75,7 @@ from typing import Any, Dict, List, Optional
 
 from aiohttp import web
 
-from auth.middleware import require_auth
+from auth.middleware import require_auth, require_admin
 
 # Hard cap on stdout/stderr captured per run — guards the dashboard
 # process from a runaway test dumping gigabytes. 2 MB each is plenty
@@ -3154,23 +3143,6 @@ TEST_CATALOG: List[Dict[str, Any]] = [
         ),
     },
     {
-        "id": "script_reconcile_csrf_header",
-        "title": "Script: COPY reconcile button CSRF header (W6 5a857e0)",
-        "category": "scripts",
-        "kind": "bash",
-        "cmd": ["bash", "scripts/copy_reconcile_csrf_check.sh"],
-        "cmd_preview": "bash scripts/copy_reconcile_csrf_check.sh",
-        "timeout_s": 10,
-        "tags": ["new"],
-        "description": (
-            "Grep test: dashboard_copytrading.html wraps the "
-            "/api/copytrading/reconcile POST through "
-            "window.withCsrfHeaders('POST') so the token is attached "
-            "automatically. Operator-reported '403 on Reconcile' "
-            "regression closed in 5a857e0."
-        ),
-    },
-    {
         "id": "script_dashboard_hot_wallets_filter_sort",
         "title": "Script: DASHBOARD hot-wallets active filter + sort (W6 5a857e0)",
         "category": "scripts",
@@ -3208,23 +3180,6 @@ TEST_CATALOG: List[Dict[str, Any]] = [
 
     # ── Wave-7 DASHBOARD fixes (issues 18/1/3/2/5+6/15) ───────────────
     {
-        "id": "api_full_dashboard_charts_no_500",
-        "title": "API: /api/dashboard/charts/full (issue 18 tz crash)",
-        "category": "api",
-        "kind": "probe",
-        "endpoint": "dashboard/charts/full",
-        "cmd_preview": "GET /api/dashboard/charts/full",
-        "timeout_s": 20,
-        "tags": ["new", "p0"],
-        "description": (
-            "Full-dashboard Performance Analytics chart data. Issue 18: this "
-            "endpoint raised 'can't compare offset-naive and offset-aware "
-            "datetimes' and returned success=false, blanking all 15 charts. "
-            "PASS = HTTP 200 with success:true (no 500, no tz error). "
-            "Normalized via _as_utc in _unified_closed_trades."
-        ),
-    },
-    {
         "id": "api_funding_accounts",
         "title": "API: /api/funding/accounts (issue 15 wallet panel)",
         "category": "api",
@@ -3250,9 +3205,8 @@ TEST_CATALOG: List[Dict[str, Any]] = [
         "timeout_s": 20,
         "tags": ["new"],
         "description": (
-            "Main-dashboard equity/PnL/strategy charts. Issue 3: this read "
-            "only the DEX `trades` table; now built from _unified_closed_trades "
-            "so strategy_performance spans all 7 modules. PASS = HTTP 200 "
+            "Main-dashboard equity/PnL/strategy charts. Built "
+            "from every module's closed trades, live or paper, never both. PASS = HTTP 200 "
             "success:true; inspect strategy_performance for non-DEX labels."
         ),
     },
@@ -3724,10 +3678,10 @@ class TestRunnerRoutes:
         optional so the calling pattern matches AnalyticsRoutes."""
         target = app or self.app
         target.router.add_get(
-            '/api/test-runner/tests', require_auth(self.list_tests)
+            '/api/test-runner/tests', require_auth(require_admin(self.list_tests))
         )
         target.router.add_post(
-            '/api/test-runner/run', require_auth(self.run_test)
+            '/api/test-runner/run', require_auth(require_admin(self.run_test))
         )
         self.logger.info(
             "Test-runner routes configured (%d tests in catalog)",
@@ -3779,10 +3733,10 @@ class TestRunnerRoutes:
                     {"success": False, "error": f"unsupported kind {kind!r}"},
                     status=400,
                 )
-        except Exception as exc:
+        except Exception:
             self.logger.exception("test_runner: executor crashed for %s", test_id)
             return web.json_response(
-                {"success": False, "error": str(exc), "test_id": test_id},
+                {"success": False, "error": "executor error, see the dashboard log", "test_id": test_id},
                 status=500,
             )
 
@@ -3926,40 +3880,27 @@ class TestRunnerRoutes:
 
     async def _run_probe(self, request: web.Request,
                          entry: Dict[str, Any]) -> Dict[str, Any]:
-        """Issue a same-origin GET against the dashboard's own API
-        carrying the caller's session+csrf cookies. This is how the UI
-        clones reach /api/sniper/stats, /api/modules, etc. without
-        re-implementing the auth dance.
-
-        Uses aiohttp.ClientSession with the request's Cookie header so
-        the proxy inherits the caller's identity. We never accept a raw
-        URL from the client — only the catalog's endpoint path."""
+        """GET one of the dashboard's own endpoints as the calling user."""
         import aiohttp
 
         endpoint: str = entry["endpoint"]
         timeout_s: int = int(entry.get("timeout_s", 15))
-        # Reconstruct same-origin URL. request.scheme + request.host
-        # reflects whatever proxy/binding the dashboard is reached
-        # through, so the proxy works behind nginx/cloudflare too.
-        # Catalog convention: endpoint values under /api/* are bare
-        # (e.g. "bot/status"); values rooted elsewhere prefix with
-        # "../" (e.g. "../health" → /health, "../__routes__" → /__routes__).
+        # Loopback, never the Host header: the client chooses that header, and
+        # this request carries the caller's session cookie. Sent as a
+        # raw header because a cookie jar withholds Secure cookies over http.
+        port = request.transport.get_extra_info('sockname')[1]
+        base = f"http://127.0.0.1:{port}"
+        # Catalog values are relative to /api/; "../health" means /health.
         if endpoint.startswith("../"):
-            url = f"{request.scheme}://{request.host}/{endpoint[3:].lstrip('/')}"
+            url = f"{base}/{endpoint[3:].lstrip('/')}"
         else:
-            url = f"{request.scheme}://{request.host}/api/{endpoint.lstrip('/')}"
+            url = f"{base}/api/{endpoint.lstrip('/')}"
         t0 = time.perf_counter()
 
-        # Forward auth + CSRF cookies so the proxied request looks
-        # identical to a direct browser GET from the same session.
-        cookies = {k: v for k, v in request.cookies.items()}
-        headers = {
-            "X-CSRF-Token": request.cookies.get("csrf_token", ""),
-            "Accept": "application/json",
-        }
+        headers = {"Accept": "application/json", "Cookie": request.headers.get("Cookie", "")}
 
         try:
-            async with aiohttp.ClientSession(cookies=cookies) as sess:
+            async with aiohttp.ClientSession() as sess:
                 async with sess.get(
                     url, headers=headers,
                     timeout=aiohttp.ClientTimeout(total=timeout_s),

@@ -1,16 +1,16 @@
 """
-Route-authorization self-test (Wave-F6 RBAC).
+Route-authorization self-test.
 
 Walks every registered route on an aiohttp app and reports mutating routes
 (POST/PUT/DELETE/PATCH) whose handler does NOT carry an explicit RBAC gate
 (the ``__rbac_gate__`` marker set by auth.middleware.require_admin /
-require_operator / require_role).
+require_operator).
 
 Routes without an explicit gate are still protected by two layers —
 session auth (auth_middleware_factory) and the VIEWER write-floor
 (default-deny on all mutating methods) — but they lack the finer
 admin-vs-operator distinction, so we surface them loudly at startup
-instead of letting the gap go unnoticed for another wave.
+instead of letting the gap go unnoticed.
 
 Usage (dashboard startup):
     from auth.route_authz import log_route_authz_report

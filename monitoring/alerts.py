@@ -5,7 +5,7 @@ Multi-channel notification system for critical events and performance updates
 
 import asyncio
 import logging
-from typing import Dict, List, Optional, Any, Callable, Set
+from typing import Dict, List, Optional, Any, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -887,7 +887,7 @@ class AlertsSystem:
                 'parse_mode': 'MarkdownV2'  # Changed to MarkdownV2
             }
             
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
                 async with session.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=10)) as response:
                     if response.status == 200:
                         return True
@@ -934,7 +934,7 @@ class AlertsSystem:
             
             payload = {"embeds": [embed]}
             
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
                 async with session.post(webhook_url, json=payload) as response:
                     return response.status == 204
                     
@@ -969,17 +969,18 @@ class AlertsSystem:
             }
             
             # Add signature if secret provided
-            headers = {}
+            body = json.dumps(payload, default=str).encode()
+            headers = {"Content-Type": "application/json"}
             if secret:
                 signature = hmac.new(
                     secret.encode(),
-                    json.dumps(payload).encode(),
+                    body,
                     hashlib.sha256
                 ).hexdigest()
                 headers["X-Signature"] = signature
             
-            async with aiohttp.ClientSession() as session:
-                async with session.post(url, json=payload, headers=headers) as response:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+                async with session.post(url, data=body, headers=headers) as response:
                     return response.status in [200, 201, 202, 204]
                     
         except Exception as e:
@@ -1053,7 +1054,7 @@ class AlertsSystem:
             
             # If it's a list (misconfigured), return empty
             if isinstance(channel_priorities, list):
-                logger.warning(f"channel_priorities is a list, expected dict. Returning empty channels.")
+                logger.warning("channel_priorities is a list, expected dict. Returning empty channels.")
                 return []
             
             # If it's not a dict, return empty
