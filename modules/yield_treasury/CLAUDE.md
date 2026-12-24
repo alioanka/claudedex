@@ -92,10 +92,6 @@ Env knobs: `YIELD_TREASURY_MODULE_ENABLED` (gate, default false),
   recommendation + reason, `shadow` flag, details.
 - Reads `treasury_snapshots` (mig 121) for idle balances — without a running
   treasury module (fresh rows < 2h) the tick is an idle no-op, fail-soft.
-  Wave-F5 note: the Jun 15–Jul 5 "no fresh idle data" idle streak was PURELY
-  upstream (treasury's missing `secrets.initialize` meant 0 snapshots ever,
-  fixed in treasury); this module needs no change and self-heals as soon as
-  treasury writes fresh snapshots.
 
 ## Isolation / safety
 RPC URLs ONLY via `config/pool_engine.PoolEngine.get_endpoint('<CHAIN>_RPC')`
@@ -105,13 +101,6 @@ deploy on stale yield. No paid LLM. Writes ONLY `yield_treasury_advice` and
 its own logs. Never imports an executor, never reads private keys, never
 calls `security/encryption` decrypt paths.
 
-## Orchestrator wiring still needed (NOT done here — file ownership)
-- `main.py`: launch `modules/yield_treasury/main_yield_treasury.py` when
-  `YIELD_TREASURY_MODULE_ENABLED=true`.
-- `.env.example`: `YIELD_TREASURY_MODULE_ENABLED=false`,
-  `YIELD_TREASURY_HEALTH_PORT=8098`, `YIELD_TREASURY_DRY_RUN=true`.
-- Root `CLAUDE.md` module table + health-port map (8098 = yield_treasury);
-  dashboard advice panel is an optional follow-up.
-
+## No data
 With no fresh treasury snapshot, or an unknown balance or APR, the advice is
 HOLD with the reason. Production has recorded no deploy candidate so far.

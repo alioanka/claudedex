@@ -3,8 +3,7 @@
 Plain aiohttp against https://www.deribit.com/api/v2/public/* with a
 client-side rate limiter. Every method is fail-soft: errors are logged,
 last_error is set, and None/[] is returned — a cycle never dies on a feed
-hiccup. LIVE order placement does NOT live here (see executor.py, which uses
-ccxt's deribit private API and is gated off by default).
+hiccup.
 """
 from __future__ import annotations
 

@@ -13,8 +13,7 @@ is never consulted. Once trained, and only if the validation AUC reaches
 `ml_models.ml_quality_auc_floor`, the ensemble may veto an entry with a rug
 probability above 0.5. It never adds entries.
 
-torch is imported only in `ml/models/neural.py` and tensorflow only inside
-`PumpPredictor` when an LSTM is trained or loaded. Both are optional.
+torch is imported only in `ml/models/neural.py` and is optional.
 Model files are pickles: load only files this bot wrote.
 
 ## The feature contract (critical — train must match inference)
@@ -52,8 +51,8 @@ trainer BOTH call the shared pure function
 
 ### Training source + labels
 
-Source = `trades` rows with `status='closed'` AND `metadata NOT NULL`, filtered
-by `created_at >= now - --days`. Labels derived per row:
+Source = `trades` rows with `status='closed'` AND `metadata NOT NULL`, without
+rows tagged `metadata.excluded`, filtered by `created_at >= now - --days`. Labels derived per row:
 
 - `rug_label = 1` if `profit_loss_percentage <= -50` OR
   `metadata.close_reason == 'stop_loss_rapid'`, else 0.
@@ -105,7 +104,7 @@ reindexing to canonical order.
 python scripts/train_ensemble.py --mock
 ```
 Generates ~400 synthetic metadata rows (production JSONB shape) and runs the
-FULL fit+save pipeline (skipping only the DB version write), so the pipeline is
+full fit+save pipeline into a temporary directory (never `models/`, no DB write), so the pipeline is
 validated end-to-end. Requires the bot image's heavy deps
 (xgboost/lightgbm/sklearn/torch/pandas); in a dep-less env it exits non-zero
 with a clear "deps live in the bot image" message and writes nothing partial.
@@ -118,3 +117,9 @@ mock validates plumbing, not predictive quality).
 `config_settings(ml_models, ensemble_version)` (JSON) on every successful save,
 alongside `models/features.json` (the schema fingerprint), so the dashboard can
 surface which ensemble version is live.
+
+## The dashboard's "train" button
+
+`ml/training/auto_trainer.py` fits three tree models on closed `trades` rows into
+`models/ai_strategy/`. Without enough real rows it trains nothing; it never invents
+data. No module reads those files yet: the ensemble above is the only live consumer.

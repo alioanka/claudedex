@@ -80,19 +80,10 @@ python -m modules.execution_gateway.core.nonce_manager
 python -m modules.execution_gateway.selftest
 ```
 
-## Per-module opt-in integration plan (FOLLOW-UP — nothing rewired yet)
-Adopt one module at a time behind a per-module DB flag
-(`<module>_config.use_execution_gateway`, default false), legacy send path kept
-until the flag has soaked. Order:
-1. **DEX** (`modules/dex_trading/`) — lowest latency sensitivity; entries+exits.
-2. **Arbitrage** (`modules/arbitrage/`) — replaces its bespoke public broadcast;
-   the existing FlashbotsExecutor bundle path stays for atomic bundles (the
-   gateway handles single-tx protect-RPC sends, not bundles).
-3. **Copy EVM leg** (`modules/copy_trading/`) — BUY mirror + exit mirroring.
-4. **Sniper EVM leg** (`modules/sniper/`) — EXITS ONLY first
-   (`prefer_private=False` on entries: latency IS the edge there).
-Acceptance per module: execution_quality/TCA before-vs-after comparison; revert
-is flipping the flag back.
+## Status
+No trading module uses the gateway yet. Connect one at a time behind a DB flag that
+defaults to false, starting with DEX, and keep its present send path until
+execution_quality shows no loss.
 
 ## DB tables
 - `execution_gateway_sends` (migration 127) — full send audit incl. simulated

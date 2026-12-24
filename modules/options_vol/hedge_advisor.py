@@ -242,7 +242,6 @@ def build_hedge_advisory(*, chain: List[Dict[str, Any]],
         "leg": "put", "side": "BUY", "instrument_name": put["instrument_name"],
         "option_type": "put", "strike": put["strike"], "expiry": put["expiry"],
         "contracts": round(contracts, 6), "iv": put["iv"], "delta": put["delta"],
-        "limit_price_coin": put["ask_coin"],
         "premium_usd": round(contracts * put["usd_ask"], 4),
     }]
     net_premium = contracts * put["usd_ask"]

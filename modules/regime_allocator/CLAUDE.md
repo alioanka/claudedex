@@ -99,7 +99,7 @@ prior, not as evidence. The still-open candle is dropped before classification.
    allocator annotates its proposals with the latest regime snapshot
    (fail-soft read) so the operator sees both lenses side-by-side.
 
-## Dashboard surface (owned by the dashboard agent — follow-up)
+## Dashboard
 Read-only + fail-soft: latest `regime_snapshots` row (regime + confidence +
 reason) and the pending `regime_allocation_proposals` batch with
 approve/reject buttons (approve = set `approved_at`/`approved_by`). Hide the

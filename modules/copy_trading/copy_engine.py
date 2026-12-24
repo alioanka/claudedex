@@ -594,12 +594,15 @@ class CopyTradingEngine(BaseModule):
         if simulated:
             meta['live_gate'] = await self._live_gate_verdict(trade)
         trade_id = await self.store.create_pending(trade, usd, simulated, meta)
+
+        async def on_send(tx_hash: str) -> None:
+            await self.store.save_entry_tx(trade_id, tx_hash)
         fill = await self.executor.buy(
             trade.chain, trade.token, usd, trade.decimals,
             self.settings.copy_solana_buy_slippage_bps if trade.chain == 'solana'
             else int(self.settings.copy_evm_slippage_pct * 100),
             max_price=leader_price * (1 + premium / 100) if leader_price and premium else None,
-            simulated=simulated)
+            simulated=simulated, on_send=on_send)
         if not simulated and self.executor.risk_manager is not None and (fill.success or fill.tx_hash):
             self.executor.risk_manager.update_trade_metrics({'success': fill.success or fill.pending})
 
@@ -613,9 +616,8 @@ class CopyTradingEngine(BaseModule):
                                         trade.tx_hash, fill, leader_price, trade.time)
         elif fill.pending:
             meta['entry_tx'] = fill.tx_hash
-            position = await self.store.by_id(trade_id)
-            position.meta = meta
-            await self.store.save_meta(position)
+            # Merged, not replaced: the leader's sell may have stored an exit meanwhile.
+            await self.store.merge_meta(trade_id, meta)
             self._last_copy[(trade.chain, trade.wallet.lower())] = time.monotonic()
             self._decide(trade.chain, trade.wallet, trade.tx_hash, 'pending', 'unconfirmed')
         else:
@@ -802,22 +804,27 @@ class CopyTradingEngine(BaseModule):
             flag.unlink(missing_ok=True)
 
     async def _protective_exits(self) -> None:
-        """Get out of positions the leader never closes."""
+        """Get out of positions the leader never closes, and publish the open
+        result of real ones, which the shared loss breaker counts."""
         stop, max_hours = self.settings.copy_stop_loss_pct, self.settings.copy_max_hold_hours
-        if not self.store or (stop <= 0 and max_hours <= 0) or not self._due('protect', 60):
+        if not self.store or not self._due('protect', 60):
             return
-        positions = [p for p in await self.store.open_positions() if not p.exit]
+        positions = [p for p in await self.store.open_positions() if not p.exit or not p.simulated]
         prices: Dict[str, Dict[str, float]] = {}
-        if stop > 0:
-            for chain in {p.chain for p in positions if p.tokens}:
-                prices[chain] = await self.executor.price_fetcher.token_prices(
-                    chain, [p.token for p in positions if p.chain == chain])
+        priced = [p for p in positions if p.tokens and (stop > 0 or not p.simulated)]
+        for chain in {p.chain for p in priced}:
+            prices[chain] = await self.executor.price_fetcher.token_prices(
+                chain, [p.token for p in priced if p.chain == chain])
         below = set()
         for p in positions:
             price = prices.get(p.chain, {}).get(p.token)
+            if price and p.tokens and not p.simulated:
+                await self.store.save_mark(p, p.tokens * price - p.entry_usd)
+            if p.exit:
+                continue
             if max_hours > 0 and p.age.total_seconds() > max_hours * 3600:
                 await self.store.request_exit(p, 'max_hold')
-            elif price and p.tokens and price <= p.entry_price * (1 - stop / 100):
+            elif stop > 0 and price and p.tokens and price <= p.entry_price * (1 - stop / 100):
                 # Two readings in a row, so one bad print cannot sell us out.
                 if p.trade_id in self._below_stop:
                     await self.store.request_exit(p, 'stop_loss')
@@ -872,12 +879,16 @@ class CopyTradingEngine(BaseModule):
                 return
         else:
             attempts = int(state['attempts'])
+
+            async def on_send(tx_hash: str) -> None:
+                state['tx'], state['sent_at'] = tx_hash, time.time()
+                await self.store.save_meta(position)
             slippage = (solana_slippage_ladder(self.settings.copy_solana_sell_slippage_bps, attempts)
                         if position.chain == 'solana' else
                         int(evm_slippage_ladder(self.settings.copy_evm_slippage_pct, attempts) * 100))
             fill = await self.executor.sell(
                 position.chain, position.token, position.tokens, position.decimals, slippage,
-                position.simulated)
+                position.simulated, on_send)
         await self._apply_exit(position, fill)
 
     async def _resolve_exit_tx(self, position: Position) -> Optional[Fill]:
@@ -919,6 +930,7 @@ class CopyTradingEngine(BaseModule):
 
         state['attempts'] = attempts = int(state['attempts']) + 1
         state['last_error'] = fill.error
+        state.pop('tx', None)
         state.pop('sent_at', None)
         if not fill.simulated:
             state['burnt_usd'] = (state.get('burnt_usd', 0.0)

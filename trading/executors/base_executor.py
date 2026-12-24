@@ -13,7 +13,7 @@ import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Awaitable, Callable, Dict, List, Optional
+from typing import Awaitable, Callable, Dict, List, Optional, Tuple
 
 from eth_account import Account
 from hexbytes import HexBytes
@@ -21,9 +21,12 @@ from web3 import Web3
 from web3.exceptions import TransactionNotFound
 
 from core.dry_run import should_skip_live
-from core.evm_compat import hex0x, raw_tx
+from core.evm_compat import hex0x, raw_tx, refused_by_node
 
 logger = logging.getLogger(__name__)
+
+# A buy quote this many times above the market price's token amount is refused.
+MAX_QUOTE_SURPLUS = 1.25
 
 
 def _get_private_key_from_secrets(config: dict) -> str:
@@ -201,8 +204,9 @@ class ExecutionResult:
     error: Optional[str] = None
     tx_hash: Optional[str] = None
     # Broadcast but not mined yet. The money may still move: call settle()
-    # with `tx_hash` and `deadline_ts` instead of sending again.
+    # with what the broadcast hook got instead of sending again.
     pending: bool = False
+    approval_pending: bool = False   # the same for an approval: settle_approval()
     deadline_ts: int = 0
     skipped: bool = False         # DRY_RUN / kill switch / pause: nothing sent
     token_amount: float = 0.0     # received (buy) or sold (sell)
@@ -210,13 +214,28 @@ class ExecutionResult:
     gas_native: float = 0.0       # swap plus approval, also when it reverted
 
 
-BroadcastHook = Callable[[str, int], Awaitable[None]]
+# (tx_hash, deadline_ts, record). The record is plain JSON and enough to follow
+# the transaction, and to replace it, after a restart.
+BroadcastHook = Callable[[str, int, Dict], Awaitable[None]]
+
+
+class ApprovalPending(RuntimeError):
+    pass
 
 
 class TradeExecutor(BaseExecutor):
-    """One wallet on one EVM chain."""
+    """One wallet on one EVM chain.
 
+    A transaction with too low a fee blocks every later nonce, so an unmined one
+    is sent again under the SAME nonce with a higher fee, and cancelled once it
+    is no longer wanted. All its hashes are kept; whichever is mined counts.
+    """
+
+    POLL_S = 2
     RECEIPT_TIMEOUT_S = 180
+    # Without a gwei cap (every chain but mainnet) a fee may grow to this
+    # multiple of the first one. Exits have their own configurable limit.
+    ENTRY_FEE_GROWTH = 2.0
     # A mined block timestamp may trail the wall clock a little.
     DEADLINE_GRACE_S = 120
 
@@ -232,6 +251,9 @@ class TradeExecutor(BaseExecutor):
 
         self.dry_run = config.get('DRY_RUN', True)
         self.max_gas_price = float(config.get('max_gas_price') or 50)  # gwei, buys on mainnet
+        self.max_exit_gas_price = float(config.get('max_exit_gas_price') or 300)
+        self.max_exit_fee_growth = max(1.125, float(config.get('max_exit_fee_growth') or 5))
+        self.replace_after_s = max(5.0, float(config.get('tx_replace_after_seconds') or 45))
         self.rpc_urls: List[str] = [u for u in config.get('rpc_urls') or [] if u]
 
         private_key = _get_private_key_from_secrets(config)
@@ -332,8 +354,9 @@ class TradeExecutor(BaseExecutor):
 
     async def execute(self, order: TradeOrder,
                       on_broadcast: Optional[BroadcastHook] = None) -> ExecutionResult:
-        """Send one swap and wait for it. `on_broadcast(tx_hash, deadline_ts)`
-        is awaited before the transaction leaves, so that a crash cannot lose it.
+        """Send one swap and wait for it. `on_broadcast` is awaited before each
+        transaction leaves, so that a crash cannot lose it: approvals (record
+        kind 'approval'), the swap, and every replacement.
         """
         if self._gated(order.side):
             return ExecutionResult(skipped=True, error='live execution is switched off')
@@ -365,6 +388,10 @@ class TradeExecutor(BaseExecutor):
         quoted = await self._quote(amount_in, path)
         if order.token_amount and quoted < order.token_amount * (1 - order.slippage) * scale:
             return ExecutionResult(error='router quote is worse than the market price')
+        # Far more tokens than the USD size buys: the native price behind
+        # amount_in is wrong, and the order would spend too much.
+        if order.token_amount and quoted > order.token_amount * MAX_QUOTE_SURPLUS * scale:
+            return ExecutionResult(error='router quote is implausibly better than the market price')
         deadline = int(time.time()) + order.deadline
         call = self.router.functions.swapExactETHForTokensSupportingFeeOnTransferTokens(
             int(quoted * (1 - order.slippage)), path, self.wallet_address, deadline)
@@ -382,14 +409,19 @@ class TradeExecutor(BaseExecutor):
         # rounding a few wei more: sell what is really there.
         if amount > held or held - amount < held // 1000:
             amount = held
-        approval_gas = await self._approve(token, amount, gas_price)
         path = [token, self.weth]
+        approval_gas = 0.0
         try:
+            approval_gas = await self._approve(order, token, amount, gas_price, hook)
+            if approval_gas:   # that took a while
+                gas_price = await self._gas_price(order)
             quoted = await self._quote(amount, path)
             deadline = int(time.time()) + order.deadline
             call = self.router.functions.swapExactTokensForETHSupportingFeeOnTransferTokens(
                 amount, int(quoted * (1 - order.slippage)), path, self.wallet_address, deadline)
             result = await self._send_swap(call, order, 0, gas_price, deadline, hook)
+        except ApprovalPending as e:
+            return ExecutionResult(error=str(e), approval_pending=True)
         except Exception as e:
             if not approval_gas:
                 raise
@@ -402,7 +434,8 @@ class TradeExecutor(BaseExecutor):
         return int(await asyncio.to_thread(lambda: self.w3.eth.gas_price)
                    * order.gas_price_multiplier)
 
-    async def _approve(self, token: str, amount: int, gas_price: int) -> float:
+    async def _approve(self, order: TradeOrder, token: str, amount: int, gas_price: int,
+                       hook) -> float:
         """Allow the router to take exactly `amount`. Returns the gas spent."""
         contract = self._token(token)
         allowance = await asyncio.to_thread(
@@ -412,14 +445,16 @@ class TradeExecutor(BaseExecutor):
         spent = 0.0
         # USDT-style tokens only accept a change from zero.
         for value in ([0, amount] if allowance else [amount]):
-            tx_hash = await self._broadcast(
-                contract.functions.approve(self.router_address, value), 0, gas_price, 'sell')
-            receipt = await self._wait(tx_hash, self.RECEIPT_TIMEOUT_S)
-            if receipt is None:
-                raise RuntimeError("approval not mined yet")
-            spent += self._gas_cost(receipt)
-            if receipt['status'] != 1:
-                raise RuntimeError("approval reverted")
+            record = await self._broadcast(
+                contract.functions.approve(self.router_address, value), order, 0, gas_price,
+                int(time.time()) + order.deadline, hook, kind='approval')
+            mined = await self._wait(record, hook)
+            if mined is None:
+                raise ApprovalPending("approval not mined yet")
+            tx_hash, receipt = mined
+            spent += self._gas_cost(receipt) if receipt else 0.0
+            if not receipt or tx_hash in record['cancels'] or receipt['status'] != 1:
+                raise RuntimeError("approval failed")
         return spent
 
     async def _build(self, call, value: int, gas_price: int) -> Dict:
@@ -433,46 +468,60 @@ class TradeExecutor(BaseExecutor):
             **base, 'gas': int(gas * 1.25), 'gasPrice': gas_price,
             'nonce': nonce, 'chainId': self.chain_id})
 
-    async def _broadcast(self, call, value: int, gas_price: int, side: str, hook=None,
-                         deadline: int = 0) -> str:
+    async def _broadcast(self, call, order: TradeOrder, value: int, gas_price: int,
+                         deadline: int, hook, kind: str = 'swap') -> Dict:
+        """Send a new transaction. Returns its record, see BroadcastHook."""
         async with self._send_lock:
-            tx = await self._build(call, value, gas_price)
-            return await self._sign_and_send(tx, side, hook, deadline)
+            built = await self._build(call, value, gas_price)
+            record = {
+                'kind': kind, 'side': order.side, 'value': value, 'deadline': deadline,
+                'first_gas_price': gas_price, 'multiplier': order.gas_price_multiplier,
+                'tx': {k: built[k] for k in ('to', 'data', 'value', 'gas', 'gasPrice',
+                                             'nonce', 'chainId')},
+                'sent_at': time.time(), 'hashes': [], 'cancels': []}
+            tx_hash = await self._sign_and_send(record['tx'], order.side, hook, deadline, record)
+        logger.info("%s %s %s sent: %s", self.chain, order.side, kind, tx_hash)
+        return record
 
-    async def _sign_and_send(self, tx: Dict, side: str, hook, deadline: int) -> str:
+    async def _sign_and_send(self, tx: Dict, side: str, hook, deadline: int,
+                             record: Optional[Dict] = None) -> str:
         signed = self.account.sign_transaction(tx)
         tx_hash = hex0x(signed.hash)
         if self._gated(side):
             raise RuntimeError("live execution was switched off")
+        if record is not None:
+            known = record['cancels' if tx['to'] == self.wallet_address else 'hashes']
+            if tx_hash not in known:
+                known.append(tx_hash)
         if hook is not None:
-            await hook(tx_hash, deadline)
+            await hook(tx_hash, deadline, record)
         try:
             await asyncio.to_thread(self.w3.eth.send_raw_transaction, raw_tx(signed))
         except Exception as e:
-            if self._refused(e):
+            if refused_by_node(e):
                 raise
             # Timeout, garbled answer, "already known": the node may have it.
             logger.warning("broadcast answer lost for %s (%s), waiting for it",
                            tx_hash, type(e).__name__)
         return tx_hash
 
-    @staticmethod
-    def _refused(error: Exception) -> bool:
-        """True only when the node answered that it rejects the transaction."""
-        # web3 7 raises Web3RPCError(rpc_response=...), web3 6 ValueError({...}).
-        answered = bool(getattr(error, 'rpc_response', None)) or (
-            type(error) is ValueError and bool(error.args) and isinstance(error.args[0], (dict, str)))
-        return answered and 'already known' not in str(error).lower()
-
     async def _send_swap(self, call, order: TradeOrder, value: int, gas_price: int,
                          deadline: int, hook) -> ExecutionResult:
-        tx_hash = await self._broadcast(call, value, gas_price, order.side, hook, deadline)
-        logger.info("%s %s sent: %s", self.chain, order.side, tx_hash)
-        receipt = await self._wait(tx_hash, self.RECEIPT_TIMEOUT_S)
+        record = await self._broadcast(call, order, value, gas_price, deadline, hook)
+        mined = await self._wait(record, hook)
+        if mined is None:
+            return ExecutionResult(pending=True, tx_hash=record['hashes'][-1],
+                                   deadline_ts=deadline, error='not mined yet')
+        return await self._finish(order, record, mined)
+
+    async def _finish(self, order: TradeOrder, record: Dict, mined: Tuple) -> ExecutionResult:
+        tx_hash, receipt = mined
         if receipt is None:
-            return ExecutionResult(pending=True, tx_hash=tx_hash, deadline_ts=deadline,
-                                   error='not mined yet')
-        return await self._decode(order, tx_hash, receipt, value)
+            return ExecutionResult(tx_hash=tx_hash, error='its nonce went to another transaction')
+        if tx_hash in record['cancels']:
+            return ExecutionResult(tx_hash=tx_hash, gas_native=self._gas_cost(receipt),
+                                   error='cancelled: it was not mined in time')
+        return await self._decode(order, tx_hash, receipt, record['value'])
 
     async def _receipt(self, tx_hash: str):
         try:
@@ -480,23 +529,117 @@ class TradeExecutor(BaseExecutor):
         except TransactionNotFound:
             return None
 
-    async def _wait(self, tx_hash: str, timeout: float):
-        end = time.monotonic() + timeout
+    async def _wait(self, record: Dict, hook) -> Optional[Tuple]:
+        end = time.monotonic() + self.RECEIPT_TIMEOUT_S
         while time.monotonic() < end:
             try:
-                receipt = await self._receipt(tx_hash)
-                if receipt is not None:
-                    return receipt
+                await self._ready()
+                mined = await self._outcome(record, hook)
+                if mined is not None:
+                    return mined
             except Exception as e:  # the transaction is out; keep looking
-                logger.debug("receipt poll failed: %s", e)
-            await asyncio.sleep(2)
+                logger.debug("receipt poll failed: %s", type(e).__name__)
+            await asyncio.sleep(self.POLL_S)
         return None
 
-    async def settle(self, side: str, token_address: str, tx_hash: str,
-                     deadline_ts: int) -> ExecutionResult:
-        """Outcome of an earlier broadcast. Still `pending` while undecided."""
+    async def _outcome(self, record: Dict, hook) -> Optional[Tuple]:
+        """(hash, receipt) of whichever version was mined; a receipt of None
+        means that the nonce went to a foreign transaction, so ours can never
+        land. None while undecided, after replacing it when that is due."""
+        for tx_hash in reversed(record['hashes'] + record['cancels']):
+            receipt = await self._receipt(tx_hash)
+            if receipt is not None:
+                return tx_hash, receipt
+        now, nonce = time.time(), record['tx']['nonce']
+        if now - record['sent_at'] < self.replace_after_s:
+            return None
+        used = await asyncio.to_thread(
+            self.w3.eth.get_transaction_count, self.wallet_address, 'latest')
+        if used > nonce:
+            # Mostly a node that is slow with its receipts. Writing off a buy
+            # that did land would lose the tokens, so it gets longer.
+            since = record.setdefault('nonce_used_at', now)
+            if record['side'] == 'buy':
+                since = max(since, record['deadline'])
+            return (record['hashes'][-1], None) if now > since + self.DEADLINE_GRACE_S else None
+        if self._gated('sell'):
+            return None
+        if used < nonce:
+            logger.warning("%s %s waits behind nonce %d of the same wallet", self.chain,
+                           record['hashes'][-1], used)
+            record['sent_at'] = now
+            return None
+        await self._replace(record, hook, now)
+        return None
+
+    def _fee_ceiling(self, record: Dict) -> int:
+        first, buy = record['first_gas_price'], record['side'] == 'buy'
+        if self.chain == 'ethereum':
+            gwei = self.max_gas_price if buy else self.max_exit_gas_price
+            return max(first, int(gwei * 1e9))
+        return int(first * (self.ENTRY_FEE_GROWTH if buy else self.max_exit_fee_growth))
+
+    async def _replace(self, record: Dict, hook, now: float) -> None:
+        """Same nonce, higher fee. Nodes want at least 12.5% more. A swap past
+        its deadline, or a buy that is paused or at its fee ceiling, is replaced
+        by an empty transfer to ourselves: the nonce has to be freed."""
+        old, side = record['tx'], record['side']
+        least = old['gasPrice'] * 9 // 8 + 1
+        market = int(await asyncio.to_thread(lambda: self.w3.eth.gas_price)
+                     * record['multiplier'])
+        ceiling = self._fee_ceiling(record)
+        cancelling = old['to'] == self.wallet_address
+        if cancelling and old['gasPrice'] >= market:
+            tx = old   # good enough; the node may have dropped it
+        elif cancelling:
+            tx = {**old, 'gasPrice': max(least, market)}
+        elif now >= record['deadline'] or (
+                side == 'buy' and (least > ceiling or self._gated('buy'))):
+            tx = {'to': self.wallet_address, 'data': '0x', 'value': 0, 'nonce': old['nonce'],
+                  'chainId': self.chain_id, 'gasPrice': max(least, market)}
+            tx['gas'] = int(1.25 * await asyncio.to_thread(self.w3.eth.estimate_gas, {
+                'from': self.wallet_address, 'to': self.wallet_address, 'value': 0}))
+        elif least > ceiling:
+            logger.critical("%s sale %s is stuck at the exit fee ceiling", self.chain,
+                            record['hashes'][-1])
+            record['sent_at'] = now
+            return
+        else:
+            tx = {**old, 'gasPrice': min(max(least, market), ceiling)}
+        record.update(tx=tx, sent_at=now)
+        cancelling = tx['to'] == self.wallet_address
+        try:
+            tx_hash = await self._sign_and_send(
+                tx, 'sell' if cancelling else side, hook, record['deadline'], record)
+            logger.warning("%s: %s unmined, %s at %.3f gwei as %s", self.chain,
+                           record['hashes'][0], 'cancelling' if cancelling else 'sent again',
+                           tx['gasPrice'] / 1e9, tx_hash)
+        except Exception as e:
+            if 'underpriced' not in str(e).lower():
+                record['tx'] = old   # not out: do not climb further on nothing
+            logger.warning("%s: replacing %s failed: %s", self.chain, record['hashes'][0], e)
+
+    async def settle_approval(self, record: Dict, hook=None) -> Optional[float]:
+        """Gas spent once an earlier approval is decided, None until then."""
+        await self._ready()
+        mined = await self._outcome(record, hook)
+        if mined is None:
+            return None
+        return self._gas_cost(mined[1]) if mined[1] else 0.0
+
+    async def settle(self, side: str, token_address: str, tx_hash: str, deadline_ts: int,
+                     record: Optional[Dict] = None, hook=None) -> ExecutionResult:
+        """Outcome of an earlier broadcast. Still `pending` while undecided.
+        Without a `record` (sent by an older version) it can only be watched."""
         try:
             await self._ready()
+            if record:
+                mined = await self._outcome(record, hook)
+                if mined is None:
+                    return ExecutionResult(pending=True, tx_hash=tx_hash, deadline_ts=deadline_ts,
+                                           error='not mined yet')
+                order = TradeOrder(token_address=token_address, side=side)
+                return await self._finish(order, record, mined)
             receipt = await self._receipt(tx_hash)
             if receipt is not None:
                 tx = await asyncio.to_thread(self.w3.eth.get_transaction, tx_hash)

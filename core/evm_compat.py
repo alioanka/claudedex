@@ -29,3 +29,15 @@ def hex0x(value: Any) -> str:
     """Return ``value`` as a hex string that always carries the 0x prefix."""
     text = value if isinstance(value, str) else bytes(value).hex()
     return text if text.startswith("0x") else "0x" + text
+
+
+def refused_by_node(error: Exception) -> bool:
+    """True only when a node answered a broadcast with a refusal. After a
+    timeout, a garbled answer or "already known" the transaction may be out."""
+    response = getattr(error, "response", None)
+    if response is not None and 400 <= getattr(response, "status_code", 0) < 500:
+        return True
+    # web3 7 raises Web3RPCError(rpc_response=...), web3 6 ValueError({...}).
+    answered = bool(getattr(error, "rpc_response", None)) or (
+        type(error) is ValueError and bool(error.args) and isinstance(error.args[0], (dict, str)))
+    return answered and "already known" not in str(error).lower()

@@ -11,17 +11,15 @@ flips the corresponding `config_settings.<module>_config.dry_run` row
 ## Entry point
 `modules/orchestrator_ai/main_orchestrator_ai.py`. Health server on port 8106
 (`ORCHESTRATOR_AI_HEALTH_PORT`). Engine: `core/orchestrator_engine.py`. Scoring:
-`core/performance_scorer.py`. Market state collector reuses the existing
-CoinGecko cache from `monitoring/enhanced_dashboard.py:_get_sol_usd_price`.
+`core/performance_scorer.py`. Market state: `core/market_state.py` (BTC and ETH
+24h change from CoinGecko, cached for 5 minutes).
 
-## Key config (DB-backed via `ConfigManager`)
-- `tick_interval_seconds` — scoring tick cadence (default 300 = 5 min)
-- `lookback_hours` — window for the displayed trade counts (default 24)
-- `min_trades_for_score` — closed-trade floor below which a module gets a
-  `not_ready` 'hold' recommendation (NOT silence). Env knob
-  `ORCHESTRATOR_MIN_TRADES_FOR_SCORE`, default 5. (Dashboard agent: surface
-  this on the orchestrator settings page.)
-- `recommendation_ttl_minutes` — pending recs older than this are auto-superseded (default 60)
+## Settings (environment, read at startup)
+- `ORCHESTRATOR_TICK_INTERVAL` — seconds between ticks (300)
+- `ORCHESTRATOR_LOOKBACK_HOURS` — window for the displayed trade counts (24)
+- `ORCHESTRATOR_MIN_TRADES_FOR_SCORE` — fewer closed trades than this gives a
+  `hold` with the reason, not silence (5)
+- `ORCHESTRATOR_REC_TTL_MINUTES` — older pending recommendations are superseded (60)
 
 ## One tick (`orchestrator_engine.run_tick`)
 1. Circuit breaker (below). It also runs while this module is paused or the kill switch is set.
@@ -48,14 +46,7 @@ An existing pause is never overwritten. After a trip the loss counter restarts,
 so a resumed module gets a fresh allowance. **The breaker only runs while
 `ORCHESTRATOR_AI_MODULE_ENABLED=true` (default false): enable it before going live.**
 
-## Positions / execution wallet (issues 6 + 15)
-This is a **meta-module**. It holds NO positions of its own and places NO
-trades — it only writes advisory rows. There is therefore:
-- **No close path / no `close_position` / no `get_positions`.** Dashboard
-  agent: do NOT render a close button for the orchestrator; there is
-  nothing to close.
-- **No execution wallet** (no EVM key, no Solana keypair). It signs
-  nothing. Funding is N/A.
+It holds no positions, places no trades and has no wallet: there is nothing to close.
 
 ## Kill switch
 - Global: `logs/.killswitch` (written by `scripts/emergency_stop.py` or

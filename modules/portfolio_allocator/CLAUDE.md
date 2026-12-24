@@ -46,5 +46,5 @@ operator sees the performance lens (this module) and the regime lens
 N/A — never trades. Proposals are advisory until approved.
 
 ## See also
-- `docs/PHASE4_BACKTEST_ALLOCATION_BREAKER.md`
+- `docs/archive/PHASE4_BACKTEST_ALLOCATION_BREAKER.md`
 - `migrations/020_portfolio_allocations.sql`

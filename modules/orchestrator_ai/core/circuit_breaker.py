@@ -95,11 +95,9 @@ def pause_module(module: str) -> bool:
 
 
 async def _check_module(conn, module: str) -> Dict:
-    stored = await _config_value(conn, module, "dry_run")
-    # Some modules start from the DB row and others from the environment, so a
-    # module counts as paper only when both say so.
-    is_dry = (resolve_module_dry_run(module, db_row_value=stored)
-              and resolve_module_dry_run(module))
+    # The DB row takes effect at the module's next restart, so a module that the
+    # environment allows to trade live is checked whatever its row says now.
+    is_dry = resolve_module_dry_run(module)
     result = {"module": module, "tripped": False, "is_dry": is_dry,
               "pnl_24h": 0.0, "pct_loss": 0.0}
     if is_dry:

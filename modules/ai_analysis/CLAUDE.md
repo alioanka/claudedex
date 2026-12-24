@@ -13,7 +13,7 @@ Every `analysis_interval` minutes: headlines from the last 24h (CoinDesk and Coi
 - Headlines are untrusted: cleaned, screened for injections, sent as a JSON array the prompt declares to be data, and the answer must fit a schema and range. The worst a headline can do is move a score inside [-1, 1].
 - Two budgets: `daily_budget_usd` per UTC day (in memory, so a restart resets it) and the bot-wide call limit in `core/llm_budget.py` (on disk).
 - Keys and provider error texts are never logged.
-- Exits always work. A live position is closed for real under a pause, the kill switch, or after a switch to paper.
+- Exits always work. A live position is closed for real under a pause, the kill switch, or after a switch to paper. An operator closes a position with the file `logs/.close_ai_<trade_id>`.
 - Live entries: recorded before the order, isolated margin, a stop held by the exchange, refused when the account already holds that symbol. Positions survive restarts.
 - `profit_loss` is net of fees, slippage and funding; `metadata` holds `gross_pnl_usd`, `fees_usd`, `funding_usd`. For open rows it is the marked value.
 

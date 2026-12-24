@@ -23,26 +23,24 @@ logger = logging.getLogger("OptionsVolModule.Exposure")
 _CAN_BE_SHORT = ("futures", "ai")
 
 
-async def _signed_usd(conn, module: str, live_only: bool) -> float:
+async def _signed_usd(conn, module: str) -> float:
     """Long minus short open notional of a module that can be short."""
-    table, usd, is_open, is_real = _DIRECTIONAL[module]
+    table, usd, is_open, _ = _DIRECTIONAL[module]
     return float(await conn.fetchval(
         f"SELECT COALESCE(SUM(CASE WHEN LOWER(side) IN ('short', 'sell') THEN -1 ELSE 1 END "
-        f"* {usd}), 0) FROM {table} WHERE {is_open}" + (f" AND {is_real}" if live_only else "")))
+        f"* {usd}), 0) FROM {table} WHERE {is_open}"))
 
 
-async def get_fleet_net_delta_usd(db_pool, fleet_beta: float = 1.0,
-                                  live_only: bool = False) -> Optional[Dict]:
-    """Net exposure of the open positions, or None when any of them cannot be
-    read: a partial sum would size the hedge wrongly. Real money may only hedge
-    real positions, hence `live_only`."""
+async def get_fleet_net_delta_usd(db_pool, fleet_beta: float = 1.0) -> Optional[Dict]:
+    """Net exposure of the open positions, paper ones included, or None when any
+    of them cannot be read: a partial sum would size the hedge wrongly."""
     if not db_pool:
         return None
     try:
         async with db_pool.acquire() as conn:
             per_module = {
-                m: (await _signed_usd(conn, m, live_only) if m in _CAN_BE_SHORT
-                    else await _committed(conn, source, live_only))
+                m: (await _signed_usd(conn, m) if m in _CAN_BE_SHORT
+                    else await _committed(conn, source, False))
                 for m, source in _DIRECTIONAL.items()}
     except Exception as exc:
         logger.warning("fleet exposure unknown, no hedge advice this cycle: %s", exc)

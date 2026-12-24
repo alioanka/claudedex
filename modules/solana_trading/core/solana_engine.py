@@ -575,6 +575,8 @@ class SolanaTradingEngine:
                 if outcome is None and status == "confirmed":
                     self._warn(f"pending:{mint}", "Transaction %s landed but cannot be read yet", pending["signature"])
                     return
+            if pending["side"] == "buy" and status == "confirmed" and self.sol_price_usd <= 0:
+                return   # an entry price of 0 would switch off every price-based exit
             position.metadata.pop("pending")
             fee = outcome.fee_lamports if outcome else 0
             logger.info("Pending %s of %s resolved: %s", pending["side"], position.token_symbol, status)

@@ -17,8 +17,7 @@ This module ADVISES both legs as one structure; it places **no orders**.
 
 ## Entry point
 `modules/basis_desk/main_basis_desk.py` — launched as a subprocess by
-`main.py` when `BASIS_DESK_MODULE_ENABLED=true` (default **false**; wiring is
-owned by the orchestrator agent). Health server on port **8103**
+`main.py` when `BASIS_DESK_MODULE_ENABLED=true` (default **false**). Health server on port **8103**
 (env override: `BASIS_DESK_HEALTH_PORT`); `GET /health` == `GET /status`.
 
 ## Carry / breakeven math (pure, self-tested)
@@ -54,7 +53,8 @@ AND <live order placement>                 -- NOT IMPLEMENTED BY DESIGN:
                                            -- records status='live_blocked',
                                            -- skip_reason='live_path_not_implemented'
 ```
-Every recorded row is `is_simulated=true`. Wiring real two-leg execution
+Record-only: every row is `is_simulated=true`. The RiskManager check always
+refuses, because this module gives it no balance to check against. Wiring real two-leg execution
 (perp via the futures module, spot via Bybit V5 spot) is a separate,
 explicitly-reviewed change.
 

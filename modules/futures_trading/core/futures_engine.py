@@ -22,10 +22,16 @@ from datetime import date, datetime, timedelta, timezone
 from enum import Enum
 from typing import Any, Dict, List, Optional
 
+from core.allocation_guard import AllocationGuard
 from core.dry_run import resolve_dry_run_env, should_skip_live
 from core.live_gate import entries_allowed
 from modules.futures_trading.core.trend_carry import Signal, score_universe
-from modules.futures_trading.exchanges.perp_client import DAY_MS, PerpClient
+from modules.futures_trading.exchanges.perp_client import (
+    DAY_MS,
+    OrderRejected,
+    PerpClient,
+    surely_not_sent,
+)
 
 logger = logging.getLogger("FuturesTradingEngine")
 
@@ -217,6 +223,8 @@ class FuturesTradingEngine:
         self._unsaved: List[Trade] = []
         self._missing: Dict[str, int] = defaultdict(int)
         self._untracked: set = set()
+        self._stranded: set = set()  # recorded on another exchange or network
+        self.allocation_guard = AllocationGuard(db_pool, dry_run=False, module='futures')
         self._last_config_load = 0.0
         self._last_funding_poll = 0.0
         self._last_stop_audit = 0.0
@@ -561,7 +569,13 @@ class FuturesTradingEngine:
                                for p in self.active_positions.values()],
             available_capital=self.capital_allocation - sum(
                 p.notional_value / p.leverage for p in self.active_positions.values()))
-        return None if verdict.get('allowed') else verdict.get('reason', 'risk manager refused')
+        if not verdict.get('allowed'):
+            return verdict.get('reason', 'risk manager refused')
+        if not self.dry_run:
+            allowed, why = await self.allocation_guard.check('futures', notional)
+            if not allowed:
+                return why
+        return None
 
     async def _open_position(self, symbol: str, side: TradeSide, sig: Signal) -> bool:
         try:
@@ -629,7 +643,7 @@ class FuturesTradingEngine:
         order: Optional[Dict] = None
         error: Optional[Exception] = None
         if should_skip_live(self.dry_run, module='futures', account=self.exchange):
-            error = RuntimeError("live orders are blocked")
+            error = OrderRejected("live orders are blocked")
         else:
             try:
                 if side is TradeSide.LONG:
@@ -642,9 +656,9 @@ class FuturesTradingEngine:
         fill, readable = await self._read_position(symbol, expect=error is None)
         if fill is None and error is not None:
             logger.error(f"{symbol}: entry order failed: {error}")
-            if readable:
+            if readable and surely_not_sent(error):
                 await self._drop_position(pos)
-            # Unreadable: the intent row stays, and reconcile settles it.
+            # Otherwise the intent row stays, and reconcile settles it.
             return False
         if fill:
             pos.entry_price, pos.size = fill['entry_price'] or pos.entry_price, fill['size']
@@ -739,7 +753,7 @@ class FuturesTradingEngine:
     async def _close_live(self, pos: Position, reason: str) -> bool:
         symbol, is_long = pos.symbol, pos.side is TradeSide.LONG
         if should_skip_live(self.dry_run, module='futures', account=self.exchange) \
-                and not self.reduce_only_close_when_paused:
+                and not self.reduce_only_close_when_paused and reason != 'manual_close':
             self._log_throttled(
                 f'close:{symbol}', logging.ERROR,
                 f"{symbol}: {reason} close is blocked by pause/kill switch and "
@@ -860,7 +874,7 @@ class FuturesTradingEngine:
         for pos in recovered:
             await self._protect(pos)
 
-        untracked = set(on_exchange) - set(self.active_positions)
+        untracked = (set(on_exchange) - set(self.active_positions)) | self._stranded
         if untracked - self._untracked:
             logger.error(f"Account holds positions this module did not open: {sorted(untracked)}. "
                          "They are not managed here and block new entries in those symbols.")
@@ -950,6 +964,15 @@ class FuturesTradingEngine:
                         f"{r['symbol']}: a LIVE position is on record but the module is in DRY_RUN. "
                         "It is not managed; only its exchange stop protects it.")
                     self._untracked.add(r['symbol'])
+                continue
+            if not r['is_simulated'] and (r['exchange'], r['network']) != (self.exchange, self.network):
+                # Matching it with this account would book it as closed.
+                logger.error(
+                    f"{r['symbol']}: a LIVE position is on record at {r['exchange']} {r['network']}, "
+                    f"but the module now trades {self.exchange} {self.network}. It is not managed; "
+                    "only its exchange stop protects it.")
+                self._stranded.add(r['symbol'])
+                self._untracked.add(r['symbol'])
                 continue
             meta = json.loads(r['metadata']) if isinstance(r['metadata'], str) else dict(r['metadata'] or {})
             if self.dry_run and meta.get('state') != 'open':

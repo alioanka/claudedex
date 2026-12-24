@@ -142,13 +142,13 @@ async def main():
 
     config = await load_config(db_pool)
     logger.info(f"   Loaded {len(config)} clmm_lp settings from database")
-    # DB dry_run row (if present) takes precedence over env resolution.
+    # The DB row can force paper; LIVE needs the environment to agree.
     if 'dry_run' in config:
         try:
             from core.dry_run import resolve_module_dry_run
             module_dry_run = resolve_module_dry_run(
                 'clmm_lp', db_row_value=str(config['dry_run']), default=True)
-            logger.info(f"   DRY_RUN (DB override): {module_dry_run}")
+            logger.info(f"   DRY_RUN (environment and DB): {module_dry_run}")
         except Exception:
             pass
 

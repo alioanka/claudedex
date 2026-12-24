@@ -85,8 +85,3 @@ config → observe-safe code defaults. No paid LLM. Writes ONLY
 `PRIVATE_KEY`/`SOLANA_PRIVATE_KEY`/`SOLANA_MODULE_PRIVATE_KEY` via
 `security/secrets_manager` ONLY to DERIVE the public address (`eth_account` /
 solders pubkey) — it never signs, never transfers, and never persists the key.
-
-## Orchestrator wiring (DONE)
-- `main.py`: registered — launches `modules/treasury/main_treasury.py` when `TREASURY_MODULE_ENABLED=true` (module_key `treasury`, in `needs_database`).
-- `.env.example`: `TREASURY_MODULE_ENABLED=false`, `TREASURY_HEALTH_PORT=8093`.
-- Root `CLAUDE.md` module table + health-port map (8093 = treasury) updated.

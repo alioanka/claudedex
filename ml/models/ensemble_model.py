@@ -127,7 +127,7 @@ class EnsemblePredictor:
         self.lstm_rolling_buffer_enabled = bool(
             config.get('lstm_rolling_buffer_enabled', False)
         )
-        # 20 matches the LSTM training seq_len in pump_predictor.py.
+        # The sequence length the LSTM is trained with.
         self.lstm_sequence_length = int(
             config.get('lstm_sequence_length', 20)
         )
@@ -343,7 +343,7 @@ class EnsemblePredictor:
         never seen, otherwise calibration is fit on in-sample data and
         the reported improvement will be optimistic. Use a forward-time
         slice from `ai_feature_store` (rows newer than the training
-        window) — see `scripts/retrain_models.py` for the canonical
+        window) — see `scripts/train_ensemble.py` for the canonical
         feature-store walk-forward split.
 
         Persists each wrapper as `calibrated_<name>.pkl` (the deliverable

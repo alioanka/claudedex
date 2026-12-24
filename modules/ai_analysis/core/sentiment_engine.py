@@ -19,6 +19,7 @@ import uuid
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from core.dry_run import is_global_kill_switch, is_module_paused, resolve_dry_run_env, should_skip_live
@@ -27,7 +28,7 @@ from modules.ai_analysis.core.ai_provider import AnalysisError, SentimentAnalyst
 from modules.ai_analysis.core.confirmation_signal import ConfirmationParams, evaluate_confirmation
 from modules.ai_analysis.core.news import fetch_headlines
 from modules.ai_analysis.core.prompt_bandit import PromptBandit
-from modules.futures_trading.exchanges.perp_client import DAY_MS, PerpClient
+from modules.futures_trading.exchanges.perp_client import DAY_MS, PerpClient, surely_not_sent
 
 logger = logging.getLogger("SentimentEngine")
 
@@ -680,9 +681,9 @@ class SentimentEngine:
         held, readable = await self._read_position(pos.pair, expect=error is None)
         if held is None and error is not None:
             logger.error(f"{pos.symbol}: entry order failed: {error}")
-            if readable:
+            if readable and surely_not_sent(error):
                 await self._cancel(pos)
-            return False  # unreadable: reconcile settles the recorded intent
+            return False  # otherwise reconcile settles the recorded intent
         if held:
             pos.entry_price, pos.amount = held['entry_price'] or pos.entry_price, held['size']
         elif order.get('average'):
@@ -741,8 +742,13 @@ class SentimentEngine:
         if not self.active_positions or not await self._ensure_exchange():
             return
         if self.exchange.live and time.monotonic() - self._last_reconcile >= RECONCILE_SECONDS:
-            await self._reconcile()
-            self._last_reconcile = time.monotonic()
+            try:
+                await self._reconcile()
+                self._last_reconcile = time.monotonic()
+            except Exception as e:  # e.g. the database is down: exits still have to run
+                self._log_throttled('reconcile', logging.ERROR,
+                                    f"Reconcile failed: {type(e).__name__}: {str(e)[:160]}", 600)
+        await self._process_close_flags()
         positions = [p for p in self.active_positions.values() if p.is_open]
         prices = await self.exchange.get_prices(sorted({p.pair for p in positions}))
         for pos in positions:
@@ -758,9 +764,30 @@ class SentimentEngine:
                 await self._settle_funding(pos)
             reason = self._exit_reason(pos, price)
             if reason:
-                await self._close_position(pos, reason)
+                try:
+                    await self._close_position(pos, reason)
+                except Exception as e:  # must not keep the other positions from closing
+                    self._log_throttled(f'exit:{pos.trade_id}', logging.ERROR,
+                                        f"{pos.symbol}: {reason} close not booked, will retry: "
+                                        f"{type(e).__name__}: {str(e)[:160]}", 600)
             else:
                 await self._save_trade(pos)
+
+    async def _process_close_flags(self) -> None:
+        """The operator closes a position with logs/.close_ai_<trade_id>."""
+        for flag in Path('logs').glob('.close_ai_*'):
+            pos = self.active_positions.get(flag.name[len('.close_ai_'):])
+            if pos is None:
+                logger.warning(f"{flag.name}: no such open position")
+            else:
+                try:
+                    closed = await self._close_position(pos, 'MANUAL_CLOSE')
+                except Exception as e:
+                    logger.error(f"{pos.symbol}: manual close not booked: {type(e).__name__}")
+                    closed = False
+                if not closed:
+                    continue  # the flag stays, so the close is tried again
+            flag.unlink(missing_ok=True)
 
     def _exit_reason(self, pos: Position, price: float) -> Optional[str]:
         move = pos.move_pct(price)
@@ -856,8 +883,8 @@ class SentimentEngine:
         net = pos.net_pnl(price, exit_fee)
         net_pct = net / pos.entry_usd * 100
         fees = pos.metadata.get('entry_fee', 0.0) + exit_fee
-        pos.metadata.update(state='closed', fees_usd=round(fees, 6),
-                            gross_pnl_usd=round(net + fees - pos.metadata['funding_usd'], 6))
+        meta = {**pos.metadata, 'state': 'closed', 'fees_usd': round(fees, 6),
+                'gross_pnl_usd': round(net + fees - pos.metadata['funding_usd'], 6)}
         # If this fails the row stays open in memory too, and the close is retried.
         async with self.db_pool.acquire() as conn:
             async with conn.transaction():
@@ -870,13 +897,14 @@ class SentimentEngine:
                         metadata = COALESCE(metadata, '{}'::jsonb) || $11::jsonb
                     WHERE trade_id = $1
                     """, pos.trade_id, price, price * pos.amount, net, net_pct, reason[:50],
-                    utcnow(), pos.entry_price, pos.amount, pos.entry_usd, json.dumps(pos.metadata))
+                    utcnow(), pos.entry_price, pos.amount, pos.entry_usd, json.dumps(meta))
                 await conn.execute(
                     """
                     UPDATE ai_confidence_calibration
                     SET realized_pnl_pct = $2, realized_won = $3, closed_at = NOW()
                     WHERE trade_id = $1
                     """, pos.trade_id, net_pct, net > 0)
+        pos.metadata = meta
         self.active_positions.pop(pos.trade_id, None)
         self._missing.pop(pos.trade_id, None)
         self.bandit.record(pos.metadata.get('template_id'), net_pct)

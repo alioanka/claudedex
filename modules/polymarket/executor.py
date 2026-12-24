@@ -8,7 +8,10 @@ this order:
   2. live_execution_enabled (DB config) must be True   (default False)
   3. core.dry_run.should_skip_live()    must be False  (dry-run, kill switch, pause)
   4. Polymarket risk gate: per-market cap, total cap, max open markets
-  5. py-clob-client-v2 importable + POLYMARKET_PRIVATE_KEY resolvable
+  5. core.live_gate and core.allocation_guard
+  6. py-clob-client-v2 importable + POLYMARKET_PRIVATE_KEY resolvable
+  7. the intent stored as a 'live_pending' row, removed once the outcome is
+     recorded; one left behind by a crash keeps counting as exposure
 
 Any gate failure records a simulated row with its skip_reason.
 
@@ -24,6 +27,7 @@ import os
 import time
 from typing import Any, Dict, List, Optional
 
+from core.allocation_guard import AllocationGuard
 from core.live_gate import entries_allowed
 
 logger = logging.getLogger("PolymarketModule.Executor")
@@ -55,6 +59,7 @@ class PolymarketExecutor:
         # LIVE exposure only (USD cost per market), rebuilt at startup.
         self.live_exposure: Dict[str, float] = {}
         self.open_orders_at_start: Optional[int] = None
+        self.allocation_guard = AllocationGuard(db_pool, dry_run=False, module="polymarket")
 
     # ------------------------------------------------------------------
     # Gate chain
@@ -272,11 +277,20 @@ class PolymarketExecutor:
                 if not allowed:
                     logger.warning("live pair on %s refused: %s", market_id, why)
                     skip_reason = "live_gate"
+            if skip_reason is None:
+                allowed, why = await self.allocation_guard.check("polymarket", cost)
+                if not allowed:
+                    skip_reason = "allocation_guard"
         client = None
         if skip_reason is None:
             client = await self._get_clob_client()
             if client is None:
                 skip_reason = "clob_client_unavailable"
+        intent: Optional[int] = None
+        if skip_reason is None:
+            intent = await record("live_pending", simulated=False)
+            if intent is None:
+                skip_reason = "intent_not_recorded"
         if skip_reason is not None:
             # The same mispricing seen again next poll is the same trade.
             if await self._has_open_simulation(market_id, sig["signal_type"]):
@@ -306,6 +320,7 @@ class PolymarketExecutor:
                          market_id, leg1["status"], leg1["error"])
             await record("live_failed", simulated=True, reason=reason,
                          order_id=leg1["order_id"], notional=0.0, leg1=leg1)
+            await self._drop_intent(intent)
             return {"status": "live_failed", "is_simulated": True,
                     "skip_reason": reason, "order_id": leg1["order_id"]}
         self._add_exposure(market_id, leg_cost(yes))
@@ -320,19 +335,29 @@ class PolymarketExecutor:
             order_id = f"{leg1['order_id']}|{leg2['order_id']}"
             logger.warning("LIVE arb pair filled on %s: %.2f shares, cost $%.2f, edge %s bps",
                            market_id, shares, cost, sig["edge_bps"])
-            await record("live_filled", simulated=False, order_id=order_id, leg1=leg1, leg2=leg2)
+            if await record("live_filled", simulated=False, order_id=order_id,
+                            leg1=leg1, leg2=leg2) is not None:
+                await self._drop_intent(intent)
             return {"status": "live_filled", "is_simulated": False,
                     "skip_reason": None, "order_id": order_id}
 
         # Unhedged: record it first (a crash must not lose it), then get flat.
         reason = f"leg2_{leg2['status']}"[:64]
         logger.critical("ARB LEG-2 (NO) FAILED on %s — UNHEDGED YES %.2f shares ($%.2f). "
-                        "status=%s err=%s. Selling leg-1 back.",
+                        "status=%s err=%s.",
                         market_id, shares, leg_cost(yes), leg2["status"], leg2["error"])
         row_id = await record("live_leg2_failed", simulated=False, outcome="YES",
                               price=yes["price"], notional=leg_cost(yes),
                               order_id=leg1["order_id"], reason=reason,
                               legs=[yes], leg1=leg1, leg2=leg2)
+        if row_id is not None:
+            await self._drop_intent(intent)
+        if leg2["status"] == "unknown":
+            # NO may have filled. Selling YES would then break a complete pair.
+            logger.critical("LEG-2 OUTCOME UNKNOWN on %s: keeping YES. OPERATOR ACTION REQUIRED: "
+                            "check the wallet for NO shares; without them sell YES.", market_id)
+            return {"status": "live_leg2_failed", "is_simulated": False,
+                    "skip_reason": reason, "order_id": leg1["order_id"]}
         best_bid = float(details.get("best_bid") or yes["price"])
         unwind = await self._place_and_confirm(
             client, token_id=yes["token_id"], price=best_bid * _UNWIND_FLOOR,
@@ -388,8 +413,14 @@ class PolymarketExecutor:
                 WHERE is_simulated = FALSE AND status LIKE 'live_%' AND settled_at IS NULL
                 GROUP BY market_id
                 """)
+            interrupted = await conn.fetch(
+                "SELECT id, market_id, size_usd FROM polymarket_trades WHERE status = 'live_pending'")
         self.live_exposure = {str(r["market_id"]): float(r["net_usd"])
                               for r in rows if (r["net_usd"] or 0.0) > 0.01}
+        for r in interrupted:
+            logger.critical("Trade %s on %s ($%.2f) was interrupted while its orders were out. "
+                            "OPERATOR ACTION REQUIRED: check the wallet for YES or NO shares, "
+                            "then delete the row.", r["id"], r["market_id"], r["size_usd"] or 0.0)
         if self.live_exposure:
             logger.warning("reconcile: live exposure from ledger: %s",
                            {k: round(v, 2) for k, v in self.live_exposure.items()})
@@ -436,6 +467,16 @@ class PolymarketExecutor:
         if row["is_simulated"]:
             self.simulated_records += 1
         return row_id
+
+    async def _drop_intent(self, row_id: Optional[int]) -> None:
+        if row_id is None or not self.db_pool:
+            return
+        try:
+            async with self.db_pool.acquire() as conn:
+                await conn.execute("DELETE FROM polymarket_trades WHERE id = $1 "
+                                   "AND status = 'live_pending'", row_id)
+        except Exception as e:  # must not stop a sell-back
+            logger.error("intent row %s not removed: %s", row_id, e)
 
     async def _settle_row(self, row_id: Optional[int], pnl_usd: float) -> None:
         if row_id is None or not self.db_pool:

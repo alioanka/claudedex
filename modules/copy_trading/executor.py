@@ -13,14 +13,14 @@ import os
 import time
 import uuid
 from dataclasses import dataclass
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, Optional, Tuple
 
 import aiohttp
 
 from config.jupiter_rate_limiter import SharedJupiterRateLimiter
 from config.rpc_provider import RPCProvider
 from core.dry_run import is_global_kill_switch, should_skip_live
-from core.evm_compat import hex0x, raw_tx
+from core.evm_compat import hex0x, raw_tx, refused_by_node
 from modules.copy_trading.chains import EVM_DEX_ROUTING, WSOL_MINT, native_decimals
 from modules.copy_trading.leader_tx import parse_solana_trades
 from modules.copy_trading.pricing import PriceFetcher
@@ -56,6 +56,7 @@ ERC20_ABI = json.loads("""[
  {"name":"balanceOf","type":"function","stateMutability":"view","outputs":[{"name":"","type":"uint256"}],
   "inputs":[{"name":"o","type":"address"}]},
  {"name":"decimals","type":"function","stateMutability":"view","outputs":[{"name":"","type":"uint8"}],"inputs":[]}]""")
+SendHook = Callable[[str], Awaitable[None]]
 TRANSFER_TOPIC = 'ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef'
 WITHDRAWAL_TOPIC = '7fcf532c15f0a6db0bd6d0e038bea71d30d808c7d98cb3bf7268a95bf5081b65'
 
@@ -222,12 +223,14 @@ class CopyTradeExecutor:
 
     async def buy(self, chain: str, token: str, usd: float, decimals: Optional[int],
                   slippage_bps: int, max_price: Optional[float] = None,
-                  simulated: Optional[bool] = None) -> Fill:
+                  simulated: Optional[bool] = None, on_send: Optional[SendHook] = None) -> Fill:
         """Spend ``usd`` worth of native coin on ``token``, refusing a quote
         above ``max_price`` USD per token.
 
         ``simulated`` is what the caller already recorded. A live order that got
         blocked since then is refused, never turned into a paper fill.
+        ``on_send`` gets the hash of the swap just before it is broadcast; if it
+        fails, the buy is not sent.
         """
         if simulated is None:
             simulated = self.is_simulated(chain)
@@ -256,16 +259,18 @@ class CopyTradeExecutor:
         async with self._live_lock:
             if chain == 'solana':
                 return await self._live_solana(
-                    WSOL_MINT, token, raw_in, slippage_bps, native_price, min_tokens)
+                    WSOL_MINT, token, raw_in, slippage_bps, native_price, min_tokens, on_send)
             return await self._live_evm(
-                chain, token, raw_in, True, slippage_bps / 100.0, native_price, min_tokens)
+                chain, token, raw_in, True, slippage_bps / 100.0, native_price, min_tokens, on_send)
 
     async def sell(self, chain: str, token: str, tokens: float, decimals: Optional[int],
-                   slippage_bps: int, simulated: bool) -> Fill:
+                   slippage_bps: int, simulated: bool,
+                   on_send: Optional[SendHook] = None) -> Fill:
         """Sell ``tokens`` back to the native coin. Never gated by risk checks.
 
         ``simulated`` is the nature of the position, not of the engine: a paper
         position must not sell real coins, nor a real one be closed on paper.
+        A failing ``on_send`` does not stop the sale.
         """
         if not simulated and self._blocked(chain, False):
             return Fill(False, False, error='live orders are blocked (dry run or kill switch)')
@@ -288,9 +293,10 @@ class CopyTradeExecutor:
                 raw_in = held if held <= raw_in * 1.01 else raw_in
                 if chain == 'solana':
                     return await self._live_solana(
-                        token, WSOL_MINT, raw_in, slippage_bps, native_price)
+                        token, WSOL_MINT, raw_in, slippage_bps, native_price, on_send=on_send)
                 return await self._live_evm(
-                    chain, token, raw_in, False, slippage_bps / 100.0, native_price)
+                    chain, token, raw_in, False, slippage_bps / 100.0, native_price,
+                    on_send=on_send)
         except Exception as e:
             logger.error("Sell of %s on %s failed: %s", token[:12], chain, _describe(e))
             return Fill(False, simulated, error=_describe(e))
@@ -393,7 +399,7 @@ class CopyTradeExecutor:
 
     async def _live_solana(self, input_mint: str, output_mint: str, amount: int,
                            slippage_bps: int, native_price: float,
-                           min_expected: int = 0) -> Fill:
+                           min_expected: int = 0, on_send: Optional[SendHook] = None) -> Fill:
         is_buy = input_mint == WSOL_MINT
         token = output_mint if is_buy else input_mint
         try:
@@ -419,6 +425,8 @@ class CopyTradeExecutor:
             return Fill(False, False, error=_describe(e))
         if self._blocked('solana', is_buy):
             return Fill(False, False, error='live orders were blocked before broadcast')
+        if not await self._announce(on_send, signature, is_buy):
+            return Fill(False, False, error='not sent: the order could not be recorded')
 
         state = await self._broadcast_solana(wire, signature)
         if state == 'rejected':
@@ -431,6 +439,18 @@ class CopyTradeExecutor:
         if state == 'unknown':
             return Fill(False, False, signature, pending=True, error='confirmation timed out')
         return await self.measure('solana', signature, token, is_buy, native_price)
+
+    @staticmethod
+    async def _announce(on_send: Optional[SendHook], tx_hash: str, is_buy: bool) -> bool:
+        """Have the hash stored before the broadcast. False: do not send."""
+        if on_send is None:
+            return True
+        try:
+            await asyncio.wait_for(on_send(tx_hash), 15)
+        except Exception as e:
+            logger.error("Hash of %s not stored before sending: %s", tx_hash[:16], _describe(e))
+            return not is_buy  # an exit does not wait for the database
+        return True
 
     def sign_solana(self, encoded: str) -> Tuple[str, str]:
         """(base64 wire transaction, signature) for an unsigned base64 one."""
@@ -532,7 +552,7 @@ class CopyTradeExecutor:
 
     async def _live_evm(self, chain: str, token: str, raw_in: int, is_buy: bool,
                         slippage_pct: float, native_price: float,
-                        min_expected: int = 0) -> Fill:
+                        min_expected: int = 0, on_send: Optional[SendHook] = None) -> Fill:
         try:
             expected = await self._evm_quote(chain, token, raw_in, is_buy)
         except NoRoute as e:
@@ -553,6 +573,14 @@ class CopyTradeExecutor:
                 return Fill(False, False, error=refusal)
 
         sent: Dict[str, str] = {}
+        loop = asyncio.get_running_loop()
+
+        def about_to_send(tx_hash: str) -> None:
+            announced = asyncio.run_coroutine_threadsafe(
+                self._announce(on_send, tx_hash, is_buy), loop)
+            if not announced.result(timeout=30):
+                raise RuntimeError('not sent: the order could not be recorded')
+            sent['hash'] = tx_hash
 
         def trade(w3):
             wallet = w3.to_checksum_address(self.evm_wallet)
@@ -582,7 +610,12 @@ class CopyTradeExecutor:
             # Estimating runs the swap on the node: a revert costs nothing here.
             gas = int(call.estimate_gas(options) * 1.25)
             transaction = call.build_transaction({**options, 'gas': gas})
-            sent['hash'] = hex0x(self._send_evm(w3, chain, transaction, is_buy))
+            try:
+                self._send_evm(w3, chain, transaction, is_buy, about_to_send)
+            except Exception as e:
+                if refused_by_node(e):
+                    sent.clear()
+                raise
             w3.eth.wait_for_transaction_receipt(sent['hash'], timeout=EVM_CONFIRM_S)
 
         try:
@@ -593,10 +626,12 @@ class CopyTradeExecutor:
             return Fill(False, False, sent['hash'], pending=True, error='confirmation timed out')
         return await self.measure(chain, sent['hash'], token, is_buy, native_price)
 
-    def _send_evm(self, w3, chain: str, transaction: dict, is_buy: bool):
+    def _send_evm(self, w3, chain: str, transaction: dict, is_buy: bool, before_send=None):
         if self._blocked(chain, is_buy):
             raise RuntimeError('live orders were blocked before broadcast')
         signed = w3.eth.account.sign_transaction(transaction, self._evm_private_key)
+        if before_send is not None:
+            before_send(hex0x(signed.hash))
         return w3.eth.send_raw_transaction(raw_tx(signed))
 
     async def _thin_pool(self, chain: str, token: str, raw_in: int, raw_out: int,

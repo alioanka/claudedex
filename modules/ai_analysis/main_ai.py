@@ -116,6 +116,9 @@ class AIApplication:
                                                      command_timeout=60)
         db_pool = self.db_pool
         _secrets.initialize(db_pool)
+        from core.dry_run import load_module_dry_run
+        dry_run = await load_module_dry_run(db_pool, 'ai')
+        logger.info(f"Trading mode: {'DRY_RUN' if dry_run else 'LIVE'}")
 
         async def secret(name):
             return await _secrets.get_async(name, log_access=False) or os.getenv(name)
@@ -236,9 +239,6 @@ class AIApplication:
 
 def main() -> None:
     setup_logging()
-    from core.dry_run import resolve_module_dry_run
-    dry = resolve_module_dry_run('ai', default=True)
-    os.environ['DRY_RUN'] = 'true' if dry else 'false'
     asyncio.run(AIApplication().run())
 
 

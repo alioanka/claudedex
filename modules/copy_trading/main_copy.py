@@ -109,11 +109,7 @@ async def report_keys() -> None:
 
 async def main() -> int:
     setup_logging()
-    from core.dry_run import resolve_module_dry_run
-    # The engine and executor read DRY_RUN; COPY_TRADING_DRY_RUN overrides it.
-    dry_run = resolve_module_dry_run('copy_trading', default=True)
-    os.environ['DRY_RUN'] = 'true' if dry_run else 'false'
-    logger.info("Copy trading module starting (DRY_RUN=%s)", dry_run)
+    logger.info("Copy trading module starting")
 
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -123,6 +119,9 @@ async def main() -> int:
     db_pool = await connect_database(stop)
     if db_pool is None:
         return 0
+    from core.dry_run import load_module_dry_run
+    dry_run = await load_module_dry_run(db_pool, 'copy_trading')
+    logger.info("Trading mode: %s", 'DRY_RUN' if dry_run else 'LIVE')
     from security.secrets_manager import secrets
     secrets.initialize(db_pool)
     from config.pool_engine import PoolEngine

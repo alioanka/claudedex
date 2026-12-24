@@ -798,6 +798,8 @@ class SniperEngine:
                 if outcome is None and status == "confirmed":
                     self._warn(f"pending:{mint}", "Transaction %s landed but cannot be read yet", pending["signature"])
                     return
+            if pending["side"] == "buy" and status == "confirmed" and self.sol_price <= 0:
+                return   # an entry price of 0 would switch off every price-based exit
             snipe.meta.pop("pending")
             fee = outcome.fee_lamports if outcome else 0
             landed = status == "confirmed"

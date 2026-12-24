@@ -7,12 +7,12 @@ Trend + funding-carry on USDT perpetuals (Binance or Bybit, isolated margin). Pa
 Once a day, on closed daily candles: `score = 0.5 * mean(sign of return over 7, 14, 30, 90 days) + carry`. Carry is +1 for the quarter of the universe with the lowest funding over the last 7 days, -1 for the highest. Enter when `|score| >= entry_score`, exit when the sign turns. The stop is 3 x daily ATR. Size risks `atr_risk_pct` of capital at the stop, whatever the leverage. There is no take-profit and no time limit: the edge, if it is real, is in a few long moves.
 
 ## Evidence and limits
-Engine code replayed on 20 symbols of 1h Binance data, taker fee 5 bp, slippage 2 bp (stops 10 bp), actual funding, $10k fixed capital, max 5 positions.
+Engine code replayed on 20 symbols of 1h Binance data, taker fee 5 bp, slippage 2 bp (stops 10 bp), actual funding, $10k fixed capital, max 5 positions. Reproduce with `python -m research.futures_replay` (after `python -m research.data`). An independent rewrite of the rules gave 153 trades, PF 2.39 in sample and 145 trades, PF 1.70 out of sample.
 
 | | trades | net | PF | Sharpe | max DD |
 |---|---|---|---|---|---|
-| 2022-04 to 2024-12 (in sample) | 154 | +$8,331 | 2.86 | 1.56 | 6.5% |
-| 2025-01 to 2026-11 (out of sample) | 142 | +$3,496 | 1.77 | 1.53 | 8.6% |
+| 2022-04 to 2024-12 (in sample) | 156 | +$8,006 | 2.73 | 1.50 | 6.8% |
+| 2025-01 to 2026-11 (out of sample) | 144 | +$3,537 | 1.78 | 1.54 | 8.6% |
 
 The former momentum signal on the same data: gross +0.004% per trade against 0.14% costs, PF 0.80 out of sample. It was removed.
 
@@ -25,12 +25,13 @@ Read the table with care:
 - With $300 capital a position is about $17-20. That is below the exchange minimum for BTC and possibly ETH, which are then skipped.
 
 ## Going live
-All of these: `DRY_RUN=false`, `futures_config.dry_run=false`, `futures_config.entries_suppressed=false`, API keys. Withdrawals are never needed on the key.
+All of these: `DRY_RUN=false`, `futures_config.dry_run=false`, `futures_config.entries_suppressed=false`, API keys, and an open live gate. Each entry also has to fit the allocation guard, which counts notional value, not margin. Withdrawals are never needed on the key.
 
 ## Rules the code keeps
 - A live entry is recorded in `futures_positions` before the order, and gets a reduce-only stop held by the exchange. If the stop cannot be placed, the position is closed.
+- An order that timed out keeps its row until two reconciles have not seen it, because it may still fill.
 - Exits are always possible: pause, kill switch and suppressed entries block entries only.
-- `dry_run` is read at startup. After a restart in paper, a live position on record is not managed: only its exchange stop protects it, and its symbol is not traded. Close it first.
+- `dry_run` is read at startup. After a restart in paper, a live position on record is not managed: only its exchange stop protects it, and its symbol is not traded. The same holds after a change of `exchange` or `testnet`. Close it first.
 - A live position is booked as closed only after the exchange confirms it is flat, at the real fill.
 - Positions survive restarts; every 2 minutes they are reconciled with the account.
 - `net_pnl = pnl (gross, after slippage) - fees + metadata.funding_usd`. Report `net_pnl`.

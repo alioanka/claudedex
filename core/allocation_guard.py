@@ -44,7 +44,10 @@ _DIRECTIONAL = {
     "dex": ("trades", "usd_value", _OPEN, "metadata->>'is_dry_run' = 'false'"),
     "sniper": ("sniper_trades", "entry_usd", _OPEN, _REAL),
     "ai": ("ai_trades", "entry_usd", _OPEN, _REAL),
-    "copy_trading": ("copytrading_trades", "entry_usd", _OPEN, _REAL),
+    # A pending row counts once its transaction is out; before that it is the
+    # request being checked.
+    "copy_trading": ("copytrading_trades", "entry_usd",
+                     "(status = 'open' OR (status = 'pending' AND metadata->>'entry_tx' IS NOT NULL))", _REAL),
     "futures": ("futures_positions", "notional_value", "TRUE", _REAL),
     "solana": ("solana_positions", "COALESCE(entry_usd, entry_price * amount)", "TRUE", _REAL),
 }
@@ -52,7 +55,8 @@ _DIRECTIONAL = {
 _NEUTRAL = {
     "stat_arb": ("stat_arb_trades", "2 * notional_per_leg_usd", _OPEN, _REAL),
     "polymarket": ("polymarket_trades", "size_usd",
-                   "settled_at IS NULL AND status IN ('live_filled', 'live_leg2_failed')", _REAL),
+                   "settled_at IS NULL AND status IN ('live_pending', 'live_filled', 'live_leg2_failed')",
+                   _REAL),
 }
 
 

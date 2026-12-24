@@ -68,7 +68,7 @@ proposal-only for now by design.)
 - `meta_decisions` (migration 112) — one row per module per tick; dashboard reads the latest per module.
 - `meta_calibration` (migration 113) — self-improvement hit-rate history.
 
-## Dashboard surface (owned by the dashboard agent)
+## Dashboard
 Read-only + fail-soft: latest `meta_decisions` per module (decision + health +
 confidence + reason) and the `meta_calibration` hit-rate trend. Hide the panel
 when the tables are absent.

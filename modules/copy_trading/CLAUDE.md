@@ -2,7 +2,8 @@
 
 Mirrors swaps of approved leader wallets on Solana and EVM. Entry point
 `main_copy.py`; `/health` (503 when the loop stalls) and `/status` on
-`COPYTRADING_HEALTH_PORT` (8088). Paper unless `DRY_RUN` / `COPY_TRADING_DRY_RUN` is false.
+`COPYTRADING_HEALTH_PORT` (8088). Real orders need `DRY_RUN` (or `COPY_TRADING_DRY_RUN`)
+= false AND `copytrading_config.dry_run` = false; both are read at start.
 
 No evidence of edge yet: production copied nothing for months (dead leaders, one
 exhausted Helius account, and defects that stopped every live copy). Shadow
@@ -41,6 +42,11 @@ sell: the position then stays open and waits, it is never closed on paper.
 - Only the quantity bought is sold; the wallet may hold more of the same token.
 - A transaction unseen for 3 minutes (Solana) or 30 minutes (EVM) is dead and the exit is
   sent again. A full leader sell also closes a buy that is still `pending`.
+- Every minute an open real position stores `unrealized_usd` and `marked_at` in its metadata;
+  capital_guard needs them.
+- The hash of every order is stored before the broadcast. A buy whose hash cannot be stored is
+  not sent; a sale is sent anyway. An order whose answer was lost is looked up, not repeated.
+- Positions are read from the database, so no exit runs while it is down.
 - Gas of reverted attempts is charged to the position. Partial sells split the row.
 
 ## Rows

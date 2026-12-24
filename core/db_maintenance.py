@@ -13,7 +13,7 @@ import asyncpg
 
 logger = logging.getLogger("Orchestrator.Maintenance")
 
-# table -> (timestamp column, days kept)
+# table -> (timestamp column, days kept). A row whose column is NULL is kept.
 RETENTION: Dict[str, Tuple[str, int]] = {
     'rpc_api_usage_history': ('created_at', 14),
     'execution_gateway_sends': ('created_at', 180),
@@ -29,6 +29,12 @@ RETENTION: Dict[str, Tuple[str, int]] = {
     'credential_access_log': ('accessed_at', 180),
     'ai_analysis_logs': ('created_at', 180),
     'audit_logs': ('timestamp', 730),
+    'copy_slippage_observations': ('recorded_at', 90),
+    'meta_decisions': ('created_at', 180),
+    'meta_calibration': ('created_at', 180),
+    'tca_scorecards': ('created_at', 180),
+    'basis_carry_suggestions': ('created_at', 180),
+    'sentinel_anomalies': ('resolved_at', 180),  # an open anomaly has none
 }
 BATCH_ROWS = 20_000
 MAX_BATCHES_PER_TABLE = 200

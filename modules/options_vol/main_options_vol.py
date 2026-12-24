@@ -9,10 +9,7 @@ Data source: Deribit PUBLIC REST API (free, no key). Each cycle it:
      RV — sized against fleet net delta with a hard premium cap, recorded
      SIMULATED to options_vol_suggestions (is_simulated=true).
 
-LIVE execution is OFF by default and gated (see executor.py):
-shadow_mode=false AND live_execution_enabled=true AND not should_skip_live
-AND RiskManager.validate_trade AND monthly premium budget AND Deribit creds.
-Only BUY legs can ever go live; SELL legs are record-only.
+Advice only: there is no order code, whatever the settings say.
 
 Launched by main.py when OPTIONS_VOL_MODULE_ENABLED=true (default false).
 Health server: http://0.0.0.0:8097 (env override: OPTIONS_VOL_HEALTH_PORT).
@@ -95,15 +92,14 @@ async def load_config(db_pool) -> dict:
 class OptionsVolEngine:
     """Poll Deribit -> surface + IV/RV -> hedge advisory -> record (simulated)."""
 
-    def __init__(self, db_pool, config: dict, risk_manager, module_dry_run: bool):
+    def __init__(self, db_pool, config: dict):
         self.db_pool = db_pool
         self.config = config
-        self.module_dry_run = module_dry_run
         self.deribit = DeribitPublicClient(
             str(config.get('deribit_base_url', DEFAULT_BASE_URL)),
             max_requests_per_minute=int(config.get('max_requests_per_minute', 20)),
         )
-        self.executor = OptionsVolExecutor(db_pool, config, risk_manager)
+        self.executor = OptionsVolExecutor(db_pool)
         self.running = False
         self._last_advisory_ts: dict = {}     # currency -> monotonic ts
         self._last_snapshot_ts: dict = {}     # currency -> monotonic ts
@@ -150,17 +146,11 @@ class OptionsVolEngine:
             return
 
         self.config.update(await load_config(self.db_pool))
-        self.executor.config = self.config
 
         # 1. Fleet exposure (the reason this module exists)
-        live = (not self.config.get('shadow_mode', True)
-                and bool(self.config.get('live_execution_enabled', False))
-                and not self.module_dry_run)
         exposure = await get_fleet_net_delta_usd(
-            self.db_pool, fleet_beta=float(self.config.get('fleet_beta', 1.0)), live_only=live)
+            self.db_pool, fleet_beta=float(self.config.get('fleet_beta', 1.0)))
         net_delta = exposure['net_delta_usd'] if exposure else None
-        if live and net_delta is not None:
-            net_delta -= await self.executor.live_hedged_delta_usd()
         self.stats['last_net_delta_usd'] = net_delta
 
         now = datetime.now(timezone.utc)
@@ -224,24 +214,20 @@ class OptionsVolEngine:
             for leg in advisory['legs']:
                 suggestion_type = (advisory['structure'] if len(advisory['legs']) == 1
                                    else f"collar_{leg['leg']}_leg")
-                result = await self.executor.execute_leg(
+                skip_reason = await self.executor.record_leg(
                     structure_id=structure_id, suggestion_type=suggestion_type,
-                    currency=currency, leg=leg, signal=advisory,
-                    module_dry_run=self.module_dry_run)
+                    currency=currency, leg=leg, signal=advisory)
                 logger.info(
                     f"[hedge:{advisory['structure']}] {leg['side']} "
                     f"{leg['instrument_name']} x{leg['contracts']} "
                     f"(~${abs(leg['premium_usd']):.2f}) hedges "
                     f"${advisory['hedged_delta_usd']:.0f} of "
                     f"${advisory['fleet_net_delta_usd']:.0f} net delta "
-                    f"-> {result['status']}"
-                    f"{' (' + str(result['skip_reason']) + ')' if result['skip_reason'] else ''}")
+                    f"-> recorded ({skip_reason})")
 
     async def run(self) -> None:
         self.running = True
-        logger.info("options_vol engine loop starting "
-                    f"(shadow_mode={self.config.get('shadow_mode', True)}, "
-                    f"live_execution_enabled={self.config.get('live_execution_enabled', False)})")
+        logger.info("options_vol engine loop starting (advice only)")
         while self.running:
             try:
                 await self._cycle()
@@ -257,7 +243,6 @@ class OptionsVolEngine:
 
     async def stop(self) -> None:
         self.running = False
-        await self.executor.close()
 
 
 class OptionsVolHealthServer:
@@ -287,11 +272,8 @@ class OptionsVolHealthServer:
         body = {
             "status": "running" if self.engine.running else "stopped",
             "module": "options_vol",
-            "shadow_mode": bool(self.engine.config.get('shadow_mode', True)),
-            "live_execution_enabled": bool(self.engine.config.get('live_execution_enabled', False)),
-            "dry_run": self.engine.module_dry_run,
+            "live_path": "removed",
             "deribit_last_error": self.engine.deribit.last_error,
-            "live_orders": self.engine.executor.live_orders,
             "simulated_records": self.engine.executor.simulated_records,
             **self.engine.stats,
             "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -300,20 +282,13 @@ class OptionsVolHealthServer:
 
 
 async def main():
-    logger.info("=== options_vol Module Starting (hedging-first, shadow-first) ===")
+    logger.info("=== options_vol Module Starting (advice only) ===")
     logger.info(f"   Working dir: {Path.cwd()}")
 
-    # Per-module DRY_RUN (OPTIONS_VOL_DRY_RUN beats DRY_RUN; safe default True).
-    module_dry_run = True
-    try:
-        from core.dry_run import resolve_module_dry_run, start_killswitch_poller
-        module_dry_run = resolve_module_dry_run('options_vol', default=True)
-        logger.info(f"   DRY_RUN (resolved per-module): {module_dry_run}")
-        start_killswitch_poller()
-        from core.heartbeat import start_heartbeat
-        start_heartbeat()
-    except Exception as e:
-        logger.warning(f"   Could not resolve DRY_RUN / start killswitch poller: {e}")
+    from core.dry_run import start_killswitch_poller
+    from core.heartbeat import start_heartbeat
+    start_killswitch_poller()
+    start_heartbeat()
 
     # DB connection
     try:
@@ -332,33 +307,8 @@ async def main():
         logger.error(f"   Database connection failed: {e}. Exiting.")
         return
 
-    # Secrets manager (only needed if the operator later enables LIVE).
-    try:
-        from security.secrets_manager import secrets
-        secrets.initialize(db_pool)
-    except Exception as e:
-        logger.warning(f"   Secrets manager init failed (live path degraded): {e}")
-
     config = await load_config(db_pool)
-    # DB dry_run row (if present) takes precedence over env resolution.
-    if 'dry_run' in config:
-        try:
-            from core.dry_run import resolve_module_dry_run
-            module_dry_run = resolve_module_dry_run(
-                'options_vol', db_row_value=str(config['dry_run']), default=True)
-            logger.info(f"   DRY_RUN (DB override): {module_dry_run}")
-        except Exception:
-            pass
-
-    risk_manager = None
-    try:
-        from core.risk_manager import RiskManager
-        risk_manager = RiskManager(config={}, portfolio_manager=None, config_manager=None)
-        logger.info("   core.risk_manager wired (validate_trade gates any live order)")
-    except Exception as e:
-        logger.warning(f"   RiskManager unavailable ({e}) — live path will refuse to fire")
-
-    engine = OptionsVolEngine(db_pool, config, risk_manager, module_dry_run)
+    engine = OptionsVolEngine(db_pool, config)
     health_port = int(os.getenv('OPTIONS_VOL_HEALTH_PORT', '8097'))
     health = OptionsVolHealthServer(engine, port=health_port)
     try:

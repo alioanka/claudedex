@@ -24,7 +24,7 @@ from dotenv import load_dotenv
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
 from config.config_manager import ConfigManager, ConfigType
-from core.dry_run import resolve_module_dry_run, start_killswitch_poller
+from core.dry_run import load_module_dry_run, resolve_module_dry_run, start_killswitch_poller
 from core.engine import BotState, TradingBotEngine
 from core.heartbeat import start_heartbeat
 from data.storage.database import DatabaseManager
@@ -152,6 +152,8 @@ class DexApplication:
             self.db = db
         secrets.initialize(self.db.pool)
         await self.config_manager.set_db_pool(self.db.pool)
+        self.dry_run = await load_module_dry_run(self.db.pool, 'dex', forced=self.dry_run)
+        logger.info("DEX module runs in %s mode", 'DRY_RUN' if self.dry_run else 'LIVE')
 
         config = {t.value: self._section(t) for t in ConfigType}
         config['dry_run'] = self.dry_run
@@ -287,7 +289,6 @@ class DexApplication:
         """Only when no dashboard module is running."""
         if os.getenv('DASHBOARD_MODULE_ENABLED', 'false').lower() in ('true', '1', 'yes'):
             return None
-        from core.analytics_engine import AnalyticsEngine
         from monitoring.enhanced_dashboard import DashboardEndpoints
         return DashboardEndpoints(
             host='0.0.0.0', port=8080, config=self.engine.config, trading_engine=self.engine,
@@ -295,8 +296,7 @@ class DexApplication:
             risk_manager=self.engine.risk_manager,
             alerts_system=self.engine.alert_manager.alerts_system
             if hasattr(self.engine.alert_manager, 'alerts_system') else None,
-            config_manager=self.config_manager, db_manager=self.db,
-            analytics_engine=AnalyticsEngine(db_manager=self.db))
+            config_manager=self.config_manager, db_manager=self.db)
 
     # ---- running --------------------------------------------------------
 
@@ -392,7 +392,6 @@ def main() -> int:
         logging.getLogger().setLevel(logging.DEBUG)
     dry_run = args.dry_run or resolve_module_dry_run('dex', default=True)
     os.environ['DRY_RUN'] = 'true' if dry_run else 'false'
-    logger.info("DEX module starting in %s mode", 'DRY_RUN' if dry_run else 'LIVE')
     return asyncio.run(DexApplication(dry_run, args.mode).run())
 
 

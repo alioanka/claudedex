@@ -26,6 +26,9 @@ LAMPORTS_PER_SOL = 1_000_000_000
 BASE_FEE_LAMPORTS = 5_000
 # Rent locked in a new token account; it is not returned unless the account is closed.
 TOKEN_ACCOUNT_RENT_LAMPORTS = 2_039_280
+# Blocks to wait past a blockhash's end: height and signature status may come from
+# different nodes, and one that lags has not seen a transaction that just landed.
+EXPIRY_MARGIN = 30
 
 _EXECUTION_METHODS = frozenset({
     "sendTransaction", "getSignatureStatuses", "getBlockHeight", "getTransaction",
@@ -313,7 +316,7 @@ class SolanaRPC:
                 return "confirmed", ""
             if status == "failed":
                 return "failed", "failed on-chain"
-            if status == "pending" and height is not None and height > last_valid_block_height:
+            if status == "pending" and height is not None and height > last_valid_block_height + EXPIRY_MARGIN:
                 await asyncio.sleep(poll_s)
                 status = await self.signature_status(signature)
                 if status == "confirmed":

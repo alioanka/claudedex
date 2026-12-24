@@ -117,40 +117,54 @@ def resolve_module_dry_run(
     db_row_value: Optional[str] = None,
     default: bool = True,
 ) -> bool:
-    """Per-module DRY_RUN resolver. Honors (in order):
+    """True iff the module must paper trade.
 
-      1. config_settings.<module>_config.dry_run         (DB row; passed
-         in by the caller because reading DB is async — the caller is
-         the right place to do that)
-      2. <MODULE>_DRY_RUN env (e.g. SNIPER_DRY_RUN)      (per-module env)
-      3. DRY_RUN env (process-wide)                      (global default)
-      4. `default` argument                              (safe-by-default)
+    LIVE needs both sides to agree: the environment (<MODULE>_DRY_RUN, else
+    DRY_RUN, else `default`) and, when there is one, the database row
+    <module>_config.dry_run. Either can force paper; neither can turn on real
+    trading alone. An unparseable row counts as paper.
 
-    Returns True iff the module should DRY-RUN. Note: this does NOT
-    consult the kill-switch or pause flag — those are evaluated in
-    should_skip_live() so the per-call gate stays the single
-    authoritative check. resolve_module_dry_run() is for engine
-    bootstrap ("am I starting in dry or live mode?").
-
-    Pass db_row_value=None if you haven't queried the DB yet — the
-    function will fall through to env. This lets sync callers use
-    the helper without forcing an async DB hit on every call.
+    The caller passes the row because reading it is async; see
+    load_module_dry_run(). The kill switch and pause are not consulted here,
+    that is should_skip_live().
     """
-    # 1. DB-backed override (highest precedence).
-    if db_row_value is not None:
-        return _parse_bool_value(db_row_value, default=default)
-    # 2. Per-module env override.
-    module_key = (module or "").upper().replace("-", "_")
-    if module_key:
-        per_module = os.environ.get(f"{module_key}_DRY_RUN")
-        if per_module is not None:
-            return _parse_bool_value(per_module, default=default)
-    # 3. Process-wide DRY_RUN.
-    global_env = os.environ.get("DRY_RUN")
-    if global_env is not None:
-        return _parse_bool_value(global_env, default=default)
-    # 4. Safe-by-default.
-    return default
+    name = f"{(module or '').upper().replace('-', '_')}_DRY_RUN"
+    raw = os.environ.get(name) if module else None
+    if raw is None:
+        raw = os.environ.get("DRY_RUN")
+    if _parse_bool_value(raw, default=default):
+        return True
+    return db_row_value is not None and _parse_bool_value(db_row_value, default=True)
+
+
+# Modules whose settings are not stored under '<module>_config'.
+_CONFIG_TYPES = {"copy_trading": "copytrading_config"}
+
+
+async def load_module_dry_run(db_pool, module: str, *, forced: bool = False) -> bool:
+    """resolve_module_dry_run() with the module's database row, for start-up.
+
+    `forced` (a --dry-run flag) and an unreadable database both mean paper.
+    The answer is mirrored into DRY_RUN, which the engines read.
+    """
+    dry_run = forced or resolve_module_dry_run(module)
+    if not dry_run:
+        config_type = _CONFIG_TYPES.get(module, f"{module}_config")
+        try:
+            row = await db_pool.fetchrow(
+                "SELECT value FROM config_settings WHERE config_type = $1 AND key = 'dry_run'",
+                config_type)
+            dry_run = row is not None and resolve_module_dry_run(
+                module, db_row_value=str(row["value"]))
+            if dry_run:
+                _logger.warning("%s: .env asks for LIVE but the %s.dry_run setting does not: "
+                                "paper trading", module, config_type)
+        except Exception as e:
+            dry_run = True
+            _logger.critical("%s: %s.dry_run is unreadable (%s): paper trading until a restart",
+                             module, config_type, type(e).__name__)
+    os.environ["DRY_RUN"] = "true" if dry_run else "false"
+    return dry_run
 
 
 def should_skip_live(

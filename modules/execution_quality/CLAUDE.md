@@ -95,7 +95,7 @@ Env fallbacks (pre-migration boot): `EXECUTION_QUALITY_TICK_INTERVAL`,
 - `tca_scorecards` — one row per module per tick; `breaches` JSON lists
   threshold violations (empty = clean).
 
-## Dashboard surface (owned by the dashboard agent)
+## Dashboard
 Read-only + fail-soft: latest `tca_scorecards` per module (avg_total_cost_bps,
 quote_coverage_pct, mev_suspect_count, breaches) and a per-trade drill-down
 from `tca_trade_costs`. Hide the panel when the tables are absent.

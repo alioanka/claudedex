@@ -25,7 +25,7 @@ An unknown module name raises `ValueError`.
 Per module:
 - `counterfactual_pnl_usd` — what would have happened with the strategy
 - `actual_pnl_usd` — what actually happened (DRY_RUN sim or live, whichever)
-- `n_recs_triggered` — how many recommendations the orchestrator emitted
+- `n_recs_seen` — how many recommendations the orchestrator emitted
 - `n_recs_approved` — how many the strategy would have approved
 - `max_drawdown_usd` / `max_drawdown_pct` — worst peak-to-trough fall
 - `sharpe` — per-trade Sharpe over the window
@@ -44,4 +44,4 @@ Inline via the dashboard logger. No separate log dir.
 N/A — never trades.
 
 ## See also
-- `docs/PHASE4_BACKTEST_ALLOCATION_BREAKER.md`
+- `docs/archive/PHASE4_BACKTEST_ALLOCATION_BREAKER.md`

@@ -257,7 +257,8 @@ class HealthServer:
 
 
 class FuturesTradingApplication:
-    def __init__(self):
+    def __init__(self, dry_run: bool = False):
+        self.force_dry_run = dry_run
         self.engine = None
         self.db_pool = None
         self.telegram = None
@@ -284,6 +285,9 @@ class FuturesTradingApplication:
 
         if self.db_pool is None:
             await self._connect_database()
+        from core.dry_run import load_module_dry_run
+        dry_run = await load_module_dry_run(self.db_pool, 'futures', forced=self.force_dry_run)
+        logger.info(f"Trading mode: {'DRY_RUN' if dry_run else 'LIVE'}")
         secrets.initialize(self.db_pool)
         config = FuturesConfigManager(db_pool=self.db_pool)
         await config.initialize()
@@ -403,11 +407,7 @@ def main() -> None:
     if args.debug:
         logging.getLogger().setLevel(logging.DEBUG)
 
-    # FUTURES_DRY_RUN beats DRY_RUN; the engine reads the resolved value.
-    from core.dry_run import resolve_module_dry_run
-    dry = args.dry_run or resolve_module_dry_run('futures', default=True)
-    os.environ['DRY_RUN'] = 'true' if dry else 'false'
-    asyncio.run(FuturesTradingApplication().run())
+    asyncio.run(FuturesTradingApplication(dry_run=args.dry_run).run())
 
 
 if __name__ == "__main__":

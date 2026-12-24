@@ -117,9 +117,9 @@ class SolanaArbitrageEngine:
                     trade_id, token_address, chain, buy_dex, sell_dex, side, entry_price,
                     exit_price, amount, amount_eth, entry_usd, exit_usd, profit_loss,
                     profit_loss_pct, spread_pct, status, is_simulated, tx_hash,
-                    eth_price_at_trade, metadata
+                    eth_price_at_trade, metadata, exit_timestamp
                 ) VALUES ($1, $2, 'solana', 'jupiter', 'jupiter', 'buy', $3, $4, $5, $5, $6, $7,
-                          $8, $9, $10, 'closed', true, 'DRY_RUN', $3, $11::jsonb)
+                          $8, $9, $10, 'closed', true, 'DRY_RUN', $3, $11::jsonb, NOW())
                 """, f"arb_{uuid.uuid4().hex[:12]}", TOKENS[symbol], self.sol_usd,
                 self.sol_usd * (1 + net / self.amount), amount, entry, entry + pnl, pnl,
                 net / self.amount * 100, gross / self.amount * 100,

@@ -24,7 +24,7 @@ from modules.arbitrage.flash_loan import FlashLoanExecutor, PreparedTx, Refused
 from modules.arbitrage.settings import ArbSettings, as_bool
 from modules.arbitrage.v2_quotes import Pool, PoolBook, Route, best_route, eth_price_usd
 
-PERSIST_INTERVAL_S = 60        # the dashboard calls the module down after 120 s
+PERSIST_INTERVAL_S = 60        # the dashboard calls the module down after 180 s
 REPORT_INTERVAL_S = 3600
 PAIR_REFRESH_S = 24 * 3600
 GAS_PRICE_TTL_S = 30

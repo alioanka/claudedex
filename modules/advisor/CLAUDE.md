@@ -31,7 +31,7 @@ A failed cycle is retried after 5 minutes. Advice older than
   hypothetical for a retail account.
 - Rows from before migration 163 have no FX or cost in their PnL.
 
-## BIST source chain (Wave-F5)
+## BIST source chain
 Order inside `BISTAnalyzer._analyze_internal`, preference decided by
 `core/data/activation.py`:
 1. **Fonoloji** (`prefer_fonoloji_bist`) — tried FIRST when a key is present and
@@ -50,7 +50,7 @@ endpoints, the Fonoloji preference is auto-restored with no operator action. All
 NON-price Fonoloji uses (stocks/list universe, screener/movers discovery, fund NAV,
 gold, market live, recommendations) are untouched and keep working.
 
-## KAP re-queue semantics (Wave-F5)
+## KAP re-queue semantics
 Budget-starved disclosures are stamped `classifier_stage='unclassified'` and used to be
 permanently "done" (the dedupe join treated any stamp as classified). Now
 `kap_store.get_unclassified(..., reclassify_after_hours=...)` also returns stamps older
@@ -129,17 +129,17 @@ ADVICE-ONLY: no orders are placed. Self-check: `python -m modules.advisor.core.a
 | `run_interval_minutes` | int | 60 | Advice cycle cadence |
 | `min_confidence` | float | 0.35 | Minimum confidence to publish advice |
 | `advisor_sim_cap_per_channel` | int | 15 | Open-sim cap PER CHANNEL (migration 077; replaces per-market cap) |
-| `max_sim_positions` | int | 20 | LEGACY/FALLBACK for the per-channel cap (alias) |
+| `max_sim_positions` | int | 10 | LEGACY/FALLBACK for the per-channel cap (alias) |
 | `advisor_kap_sim_enabled` | bool | true | Open KAP strong-polarity BIST sims in the 'kap' channel |
-| `advisor_kap_reclassify_after_hours` | float | 24 | Wave-F5: re-queue stamped-UNCLASSIFIED KAP rows after N hours (0 disables) |
-| `sim_horizon_days_long` | int | 90 | Max hold days for LONG sims (Wave-F5 mig 138: 365→90 conditional reseed) |
-| `advisor_bist_universe` | string | bist50 | Wave-F5 default: curated BIST-50 snapshot (was `auto` = garbage-prone live list) |
+| `advisor_kap_reclassify_after_hours` | float | 24 | Re-queue stamped-UNCLASSIFIED KAP rows after N hours (0 disables) |
+| `sim_horizon_days_long` | int | 90 | Max hold days for LONG sims (mig 138) |
+| `advisor_bist_universe` | string | bist50 | Curated BIST-50 list; `auto` = live list, unreliable |
 | `sim_default_enabled` | bool | false | Auto-open sim position per advice |
 | `sim_default_amount_usd` | float | 1000.0 | Default sim notional |
 | `watchlist_crypto` | string | BTC/USDT,ETH/USDT,SOL/USDT | Crypto pairs (ccxt format) |
 | `watchlist_us_equities` | string | AAPL,MSFT,NVDA,TSLA,AMZN | US tickers (yfinance format) |
 | `watchlist_bist` | string | (empty) | BIST tickers — requires `advisor_bist_data_source` |
-| `watchlist_fx` | string | EURUSD=X,XAUUSD=X | FX pairs + metals (yfinance format) |
+| `watchlist_fx` | string | EURUSD=X,GBPUSD=X,XAUUSD=X,XAGUSD=X | FX pairs + metals (yfinance format) |
 | `watchlist_midas_funds` | string | (empty) | Tefas FONKODU codes |
 | `advisor_crypto_exchange` | string | binance | ccxt exchange for crypto OHLCV |
 | `advisor_bist_data_source` | string | (empty) | `yfinance` (degraded) or `matriks` (paid) |
@@ -160,10 +160,7 @@ ADVICE-ONLY: no orders are placed. Self-check: `python -m modules.advisor.core.a
 
 ## Logs
 `logs/advisor/` — `advisor.log` (all), `advisor_errors.log` (WARNING+).
-Wave-24: the orchestrator's subprocess stdout/stderr capture is now ALSO pinned
-to `logs/advisor/` (`main.py` previously derived it from the module display name
-"Financial Advisor" → a separate `logs/financial_advisor/` folder). One folder
-now. Telegram: `core/telegram_notifier.py` runs a `getMe` self-test at startup
+Telegram: `core/telegram_notifier.py` runs a `getMe` self-test at startup
 and logs send failures (401/403/404 + body) to `advisor_errors.log`; the most
 common silent-bot cause is the 403 "bot can't initiate conversation" — the
 operator must press **Start** on the advisor bot DM once.
@@ -174,8 +171,8 @@ operator must press **Start** on the advisor bot DM once.
 |---|---|---|---|
 | CRYPTO | ccxt (public REST) | YES (no key) | None |
 | US EQUITIES | yfinance (Yahoo Finance) | YES (no key) | None |
-| BIST (preferred) | Fonoloji API — price paths auto-suspended while HTTP 451 persists (Wave-F5) | Quota'd plan | `ADVISOR_FONOLOJI_API_KEY` |
-| BIST (fallback 1) | borsapy (TradingView, ~15 min delayed; in the image since Wave-F5) | YES | None |
+| BIST (preferred) | Fonoloji API — price paths auto-suspended while HTTP 451 persists | Quota'd plan | `ADVISOR_FONOLOJI_API_KEY` |
+| BIST (fallback 1) | borsapy (TradingView, ~15 min delayed; in the image) | YES | None |
 | BIST (fallback 2 / degraded) | yfinance `.IS` suffix | YES | None (partial coverage) |
 | BIST (full) | Matriks API | NO (paid) | `ADVISOR_BIST_API_KEY` in Secure Credentials |
 | FX / Metals | yfinance (default) | YES | None |

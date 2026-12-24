@@ -135,7 +135,7 @@ tuner that can widen stops is a martingale generator with extra steps.
 | `improvement_margin` | 0.05 | Mean-reward gain required to propose (anti-churn) |
 | `max_open_proposals_per_key` | 1 | In-flight cap per tunable (counts `pending` + `challenge`) |
 | `auto_apply_cooldown_hours` | 24 | Min hours between auto-applies of the same key |
-| `tunable_registry` | 3 seeded knobs | JSON whitelist: module, config_type, key, min, max, steps, value_type |
+| `tunable_registry` | 4 seeded knobs | JSON whitelist: module, config_type, key, min, max, steps, value_type |
 
 Variant-challenge keys (migration 145, `config_type='param_tuner'`):
 
@@ -150,10 +150,8 @@ Variant-challenge keys (migration 145, `config_type='param_tuner'`):
 
 Seeded registry (all documented non-risk entry-side knobs): DEX
 `trading/min_vol_liq_ratio` [0.01, 0.50], AI `ai_config/confidence_threshold`
-[0.20, 0.60], SNIPER `sniper_config/max_hold_minutes` [15, 240].
-
-Mig 143 added SOLANA `solana_jupiter/jupiter_auto_exit` [0, 14400] (time-based
-exit in seconds, 0 = off). Mig 164 removed FUTURES `futures_risk/atr_tp_rr_ratio`
+[0.20, 0.60], SNIPER `sniper_config/max_hold_minutes` [15, 240], SOLANA
+`solana_jupiter/jupiter_auto_exit` [0, 14400] (seconds, 0 = off). Mig 164 removed FUTURES `futures_risk/atr_tp_rr_ratio`
 (the engine no longer reads it) and seeds `ai_config/confidence_threshold` at the
 code default, since a tunable without a stored value is skipped.
 
@@ -178,7 +176,7 @@ code default, since a tunable without a stored value is skipped.
   (incremental exit-time cursor), `started_at`/`window_hours`, `resolved_at`,
   `verdict` (`passed` | `challenge_failed` | `abandoned`).
 
-## Dashboard surface (owned by the dashboard agent — NOT built here)
+## Dashboard
 Read-only + fail-soft: pending `param_proposals` (kind, reason, bounds,
 evidence) with approve/dismiss actions that write `status` and, on approve,
 route through the existing settings-update path; bandit arm means per tunable.

@@ -145,6 +145,8 @@ class FuturesFundingConfig(BaseModel):
 def _coerce(value: str, value_type: Optional[str]) -> Any:
     if value_type == 'json':
         return json.loads(value)
+    if value == '' and value_type != 'string':
+        return None  # an optional number cleared on the settings page
     return value  # pydantic converts numbers and booleans from their text form
 
 

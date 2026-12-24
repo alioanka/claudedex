@@ -25,6 +25,15 @@ class OrderRejected(RuntimeError):
     """The exchange refused the order, or a precondition for sending it failed."""
 
 
+def surely_not_sent(exc: Exception) -> bool:
+    """The order did not reach the book. After anything else (timeout, dropped
+    connection, 5xx) it may still fill a moment later."""
+    if isinstance(exc, OrderRejected):
+        return True
+    import ccxt
+    return isinstance(exc, ccxt.ExchangeError)
+
+
 def canonical_symbol(symbol: str) -> str:
     """'btcusdt', 'BTC/USDT', 'BTC/USDT:USDT' -> 'BTC/USDT'."""
     s = str(symbol or '').strip().upper().split(':')[0]

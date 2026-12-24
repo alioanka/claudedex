@@ -169,7 +169,6 @@ class StandaloneDashboard:
                 alerts_system=None,
                 config_manager=self.config_manager,
                 db_manager=self.db_manager,
-                analytics_engine=None,
                 pool_engine=self.pool_engine
             )
 

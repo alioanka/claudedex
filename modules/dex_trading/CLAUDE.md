@@ -5,7 +5,6 @@ Spot trading of young tokens on EVM DEXes. Paper trading on every enabled chain;
 - `modules/dex_trading/main_dex.py` — process entry point, loopback control API, heartbeat row, shutdown.
 - `core/engine.py:TradingBotEngine` — discovery, gates, entries, monitoring, exits, restart restore.
 - `data/collectors/dexscreener.py` — discovery and prices. `analysis/token_safety.py` — GoPlus and honeypot.is. `core/risk_manager.py` — breakers, sizing, live validation. `trading/costs.py` — fee, impact, tax and gas model. `trading/executors/base_executor.py:TradeExecutor` — live swaps.
-- `trading/orders`, `trading/strategies`, `trading/executors/{direct_dex,mev_protection}.py` are NOT used by the engine.
 
 ## Flow
 1. **Discover**, per chain (`chain.discovery_interval_seconds`): GeckoTerminal trending/new/top pools and DexScreener boosts/profiles for that chain, priced in batches of 30. Chains with `trading.chain_weights` 0 are not scanned.
@@ -28,6 +27,9 @@ Exits run while the module is paused, the breaker is tripped or the daily budget
 | `max_price_outage_minutes` | 30 | then the position counts as unpriceable |
 | `block_unverified_contracts` | true | |
 | `watchdog_fast_poll_seconds` | 5 | poll interval near the stop |
+| `tx_replace_after_seconds` | 45 | then an unmined transaction is replaced |
+| `max_exit_gas_price` | 300 | gwei ceiling when a sale is replaced |
+| `max_exit_fee_growth` | 5 | same ceiling, as a multiple of the first fee |
 
 `dex_module.db_exit_watchdog_enabled` and `watchdog_max_hold_grace_pct` have no reader any more: the engine restores open rows at start, so no second exit loop is needed.
 
@@ -39,9 +41,11 @@ Exits run while the module is paused, the breaker is tripped or the daily budget
 - A real position is never closed on paper. If a live sell keeps failing, a CRITICAL alert is sent and it is retried with more slippage.
 
 ## Live safety
+- Real orders need `DRY_RUN` (or `DEX_DRY_RUN`) = false AND `dex_config.dry_run` = false, both read at start.
 - Requires `PRIVATE_KEY`. The wallet is derived from it; a different stored `WALLET_ADDRESS` is reported on `/health` and never used.
 - Fails closed when no safety source answers, the contract is unverified, LP is not locked or burned, tax is above 10%, or the owner can mint, pause or blacklist.
 - Fills, amounts and gas come from receipts. An unconfirmed transaction is stored in the row's metadata before the wait and settled after a restart; it is never sent twice.
+- A transaction that is not mined in time is replaced under the same nonce with fees at least 12.5% higher, so it cannot block later ones. Buys stay under the normal gas cap; sales may go up to the exit ceiling. Every hash is stored and whichever is mined counts. An expired swap, or a buy after a pause, is replaced by an empty transfer to ourselves.
 
 ## Control API
 `DEX_HEALTH_HOST` (default 127.0.0.1), `DEX_HEALTH_PORT` (8085): `/health`, `/ready`, `/stats`, `/positions`, `/block-status`, `/trading/status`, `POST /trading/unblock`. There is no authentication: keep it on loopback. `dex_runtime_stats` (row 1) is updated every 60s.

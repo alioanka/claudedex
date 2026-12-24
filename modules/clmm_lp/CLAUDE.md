@@ -54,9 +54,10 @@ AND live_execution_enabled == true
 AND not core.dry_run.should_skip_live(module_dry_run, module='clmm_lp')
 AND RiskManager.validate_trade(pool_address, size_usd) passes
 ```
-Even all-green, v1 records simulated with
-`skip_reason='live_path_not_implemented'` — there is **no mint/rebalance/burn
-transaction code** by design until the shadow track earns it.
+Record-only: there is **no mint/rebalance/burn transaction code**. The last
+check always refuses, because this module gives RiskManager no balance to check
+against; were it to pass, the row would still be simulated with
+`skip_reason='live_path_not_implemented'`.
 
 ## Key config (DB-backed, config_type='clmm_lp'; migration 128)
 | Key | Default | What it does |

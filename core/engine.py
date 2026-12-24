@@ -141,6 +141,12 @@ class TradingBotEngine:
         'block_unverified_contracts': True,
         'min_vol_liq_ratio': 0.05,
         'watchdog_fast_poll_seconds': 5,
+        # An unmined transaction is sent again with a higher fee after this
+        # long. Sales may climb to max_exit_gas_price gwei on mainnet and to
+        # max_exit_fee_growth times their first fee elsewhere.
+        'tx_replace_after_seconds': 45,
+        'max_exit_gas_price': 300,
+        'max_exit_fee_growth': 5,
     }
     MAX_VETTED_PER_CHAIN = 12     # token-safety sources allow ~30 calls a minute
     MAX_5M_MOVE_PCT = 50.0
@@ -415,10 +421,14 @@ class TradingBotEngine:
 
     async def save_state(self) -> None:
         for position in list(self.active_positions.values()):
-            try:
-                await self._persist_mark(position)
-            except Exception as e:
-                logger.warning("final state of %s not saved: %s", position['trade_id'], e)
+            await self._try_persist_mark(position)
+
+    async def _try_persist_mark(self, position: Dict) -> None:
+        """A database outage must not keep a position from being sold."""
+        try:
+            await self._persist_mark(position)
+        except Exception as e:
+            logger.warning("state of %s not saved: %s", position['trade_id'], e)
 
     async def _persist_mark(self, position: Dict) -> None:
         """Mark-to-market for the dashboard and for restarts."""
@@ -897,7 +907,9 @@ class TradingBotEngine:
                 'chain': chain, 'DRY_RUN': self.dry_run,
                 'rpc_urls': self.chain_rpc_urls.get(chain) or [],
                 'private_key': (self.config.get('security') or {}).get('private_key'),
-                'max_gas_price': self._cfg('gas_price', 'max_gas_price', 50)})
+                'max_gas_price': self._cfg('gas_price', 'max_gas_price', 50),
+                **{k: self.knobs[k] for k in ('tx_replace_after_seconds', 'max_exit_gas_price',
+                                              'max_exit_fee_growth')}})
             await executor.initialize()
             self._executors[chain] = executor
         return self._executors[chain]
@@ -920,9 +932,12 @@ class TradingBotEngine:
         position['metadata']['native_usd'] = native_usd
         position['closing'] = True   # nothing to sell until the buy is mined
 
-        async def on_broadcast(tx_hash: str, deadline_ts: int) -> None:
+        async def on_broadcast(tx_hash: str, deadline_ts: int, record: Dict) -> None:
+            if position['metadata'].get('entry_tx'):
+                return await self._track_replacement(position, 'entry_tx')(
+                    tx_hash, deadline_ts, record)
             position['metadata']['entry_tx'] = {'tx_hash': tx_hash, 'deadline_ts': deadline_ts,
-                                                'pending': True}
+                                                'pending': True, 'record': record}
             await self._save_entry(position, opportunity.risk_score)
             self.active_positions[position['key']] = position
 
@@ -932,6 +947,17 @@ class TradingBotEngine:
             slippage=min(max(self._cfg('trading', 'live_entry_slippage_pct', 0.05), 0.001), 0.5),
         ), on_broadcast)
         return await self._book_live_entry(position, result)
+
+    def _track_replacement(self, position: Dict, slot: str):
+        """Broadcast hook for the later versions of a transaction."""
+        async def on_broadcast(tx_hash: str, deadline_ts: int, record: Dict) -> None:
+            position['metadata'][slot].update(tx_hash=tx_hash, record=record)
+            saved = await self._store(position, {})
+            # Losing track of a mined buy would lose the tokens. A sale must
+            # not wait for the database.
+            if not saved and slot == 'entry_tx':
+                raise RuntimeError('the replacement could not be recorded')
+        return on_broadcast
 
     async def _book_live_entry(self, position: Dict, result) -> Optional[str]:
         """Apply the outcome of a buy, fresh or picked up after a restart."""
@@ -1044,7 +1070,7 @@ class TradingBotEngine:
                 continue
             if position.get('unsaved') is not None:
                 await self._store(position, {})
-            if position['entry_pending'] or position['metadata'].get('exit_tx'):
+            if self._in_flight(position):
                 if time.monotonic() < position.get('retry_exit_at', 0):
                     continue
                 position['closing'] = True
@@ -1070,7 +1096,7 @@ class TradingBotEngine:
             return False
         self._mark(position)
         if time.monotonic() - position['persisted_at'] >= self.PERSIST_EVERY_S:
-            await self._persist_mark(position)
+            await self._try_persist_mark(position)
         if position['metadata'].get('needs_attention'):
             return False
         should_exit, reason = self._check_exit_conditions(position)
@@ -1158,7 +1184,7 @@ class TradingBotEngine:
             metadata['price_stale'] = True
             metadata['price_stale_reason'] = f'no price for {silent_min:.0f} minutes'
             logger.warning("%s: %s", position['token_symbol'], metadata['price_stale_reason'])
-            await self._persist_mark(position)
+            await self._try_persist_mark(position)
         if silent_min < limit:
             return
         if not self.dex_collector.price_feed_up():
@@ -1281,8 +1307,18 @@ class TradingBotEngine:
         failures = position['exit_failures'] = position.get('exit_failures', 0) + 1
         position['retry_exit_at'] = time.monotonic() + min(5 * 2 ** failures, 300)
 
+    @staticmethod
+    def _in_flight(position: Dict) -> bool:
+        """A transaction of this position may still land; _settle follows it."""
+        return bool(position['entry_pending'] or position['metadata'].get('exit_tx')
+                    or position['metadata'].get('approval_tx'))
+
     async def _close_live(self, position: Dict, reason: str) -> bool:
         from trading.executors.base_executor import TradeOrder
+        if self._in_flight(position):
+            logger.warning("%s: not sold again (%s), its last transaction is not mined yet",
+                           position['token_symbol'], reason)
+            return False
         if self.dry_run or is_global_kill_switch():
             self._delay_exit(position)
             if not position.get('halted_alerted'):
@@ -1305,13 +1341,17 @@ class TradingBotEngine:
             slippage=max(base, min(base * (1 + failures) + position['sell_tax'],
                                    self.MAX_EXIT_SLIPPAGE)))
 
-        async def on_broadcast(tx_hash: str, deadline_ts: int) -> None:
-            position['metadata']['exit_tx'] = {
+        async def on_broadcast(tx_hash: str, deadline_ts: int, record: Dict) -> None:
+            slot = 'approval_tx' if record and record['kind'] == 'approval' else 'exit_tx'
+            position['metadata'][slot] = {
                 'tx_hash': tx_hash, 'deadline_ts': deadline_ts, 'reason': reason,
-                'native_usd': native_usd}
+                'native_usd': native_usd, 'record': record}
             await self._store(position, {})
 
         result = await (await self._executor(chain)).execute(order, on_broadcast)
+        if result.approval_pending:
+            return False   # metadata.approval_tx makes the monitor settle it
+        position['metadata'].pop('approval_tx', None)
         return await self._book_live_exit(position, reason, native_usd, result)
 
     async def _book_live_exit(self, position: Dict, reason: str, native_usd: float,
@@ -1349,12 +1389,23 @@ class TradingBotEngine:
             if position['entry_pending']:
                 tx = metadata['entry_tx']
                 result = await executor.settle(
-                    'buy', position['token_address'], tx['tx_hash'], tx['deadline_ts'])
+                    'buy', position['token_address'], tx['tx_hash'], tx['deadline_ts'],
+                    tx.get('record'), self._track_replacement(position, 'entry_tx'))
                 await self._book_live_entry(position, result)
+            elif metadata.get('approval_tx'):
+                tx = metadata['approval_tx']
+                gas = await executor.settle_approval(
+                    tx['record'], self._track_replacement(position, 'approval_tx'))
+                if gas is not None:   # decided, so go on with the sale
+                    metadata.pop('approval_tx')
+                    position['entry_gas'] += gas * tx['native_usd']
+                    await self._store(position, {'gas_fee': position['entry_gas']})
+                    await self._close_live(position, tx['reason'])
             else:
                 tx = metadata['exit_tx']
                 result = await executor.settle(
-                    'sell', position['token_address'], tx['tx_hash'], tx['deadline_ts'])
+                    'sell', position['token_address'], tx['tx_hash'], tx['deadline_ts'],
+                    tx.get('record'), self._track_replacement(position, 'exit_tx'))
                 await self._book_live_exit(position, tx['reason'], tx['native_usd'], result)
         except Exception as e:
             logger.warning("cannot settle %s yet: %s", position['trade_id'], e)
@@ -1387,6 +1438,8 @@ class TradingBotEngine:
                                  if rows and p['trade_id'] == rows[0]['trade_id']), None)
                 if position is None:
                     logger.warning("close request %s: no such open position", wanted)
+                elif position['entry_pending']:
+                    return   # keep the flag until the buy is decided
                 else:
                     position['retry_exit_at'] = 0
                     self._spawn(self._close_position(position, 'manual_dashboard'),

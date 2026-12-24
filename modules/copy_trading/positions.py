@@ -155,10 +155,27 @@ class PositionStore:
             "metadata = COALESCE(metadata, '{}'::jsonb) || $5::jsonb WHERE trade_id = $1",
             trade_id, fill.tx_hash, -fee, utc_now(), json.dumps({'error': fill.error}))
 
+    async def merge_meta(self, trade_id: str, meta: Dict[str, Any]) -> None:
+        await self.pool.execute(
+            "UPDATE copytrading_trades SET metadata = COALESCE(metadata, '{}'::jsonb) || $2::jsonb "
+            "WHERE trade_id = $1", trade_id, json.dumps(meta))
+
+    async def save_entry_tx(self, trade_id: str, tx_hash: str) -> None:
+        await self.merge_meta(trade_id, {'entry_tx': tx_hash})
+
     async def save_meta(self, position: Position) -> None:
         await self.pool.execute(
             "UPDATE copytrading_trades SET metadata = $2 WHERE trade_id = $1",
             position.trade_id, json.dumps(position.meta))
+
+    async def save_mark(self, position: Position, unrealized_usd: float) -> None:
+        """Result if sold now, before exit costs; capital_guard reads it."""
+        mark = {'unrealized_usd': round(unrealized_usd, 4),
+                'marked_at': round(datetime.now(timezone.utc).timestamp(), 1)}
+        position.meta.update(mark)
+        await self.pool.execute(
+            "UPDATE copytrading_trades SET metadata = metadata || $2::jsonb WHERE trade_id = $1",
+            position.trade_id, json.dumps(mark))
 
     async def request_exit(self, position: Position, reason: str,
                            source_tx: Optional[str] = None,

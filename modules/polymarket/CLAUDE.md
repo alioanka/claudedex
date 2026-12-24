@@ -31,7 +31,7 @@ fee-charging market without a schedule is charged the highest published rate.
 when `POLYMARKET_MODULE_ENABLED=true` (default **false**). Health server on port
 8089 (env override: `POLYMARKET_HEALTH_PORT`).
 
-## Dashboard (wave-F5 dedicated page set)
+## Dashboard
 `/polymarket/dashboard` (gate-chain card + tiles + signals/hour + sim-PnL),
 `/polymarket/markets` (snapshot catalog + per-market YES/NO history chart),
 `/polymarket/signals` (stream + outcome columns + edge-over-time),
@@ -41,16 +41,18 @@ plus the existing `/config/polymarket_config` editor. JSON under
 `/api/polymarket/*` in `monitoring/enhanced_dashboard.py` — all read-only and
 fail-soft. Operator guide: `docs/POLYMARKET_GUIDE.md`.
 
-## LIVE-execution gate (all four required before any real CLOB order)
+## LIVE-execution gate (all required before any real CLOB order)
+`module_dry_run` is false only when both the environment (`POLYMARKET_DRY_RUN` or
+`DRY_RUN`) and `polymarket_config.dry_run`, if that row exists, say so.
 ```
 shadow_mode == false
 AND live_execution_enabled == true
 AND not core.dry_run.should_skip_live(module_dry_run, module='polymarket')
 AND the built-in Polymarket risk gate passes
+AND core.live_gate and core.allocation_guard allow it
+AND the intent could be stored as a `live_pending` row
 ```
-The risk gate is polymarket-appropriate (wave-F5 BUG-3 replaced the old
-`core.risk_manager.validate_trade` call, which ran EVM honeypot analysis on
-CLOB token ids): per-market notional cap (`max_market_exposure_usd`), total
+The risk gate: per-market notional cap (`max_market_exposure_usd`), total
 exposure cap (`max_total_exposure_usd`), max open markets
 (`max_open_markets`) — all fail-closed. Any gate failing → the trade is
 recorded simulated with a `skip_reason`; no order is placed.
@@ -58,6 +60,9 @@ recorded simulated with a `skip_reason`; no order is placed.
 ## Live path (executor.py)
 - YES then NO, FOK, equal shares, limit = worst ask the sizing used, rounded to
   the market tick. A POST that times out counts as possibly filled.
+- The pair is stored as `live_pending` before the first order and that row is removed once the
+  outcome is recorded. One left by a crash counts as exposure and is reported at every start:
+  check the wallet, then delete it.
 - Second leg fails: record `live_leg2_failed`, sell leg 1 back (FAK, down to 90%
   of the best bid): `live_unwound` or `live_unwind_failed` (operator action).
 - Client: `py-clob-client-v2` (the V1 client cannot trade since the 2026-04 CLOB
@@ -113,8 +118,7 @@ fallback, fail-closed when missing. Never required in shadow mode.
 
 ## Logs
 `logs/polymarket/` — `polymarket.log` (all), `polymarket_errors.log` (ERROR+).
-Sub-loggers propagate to the parent handlers (no duplicate lines — wave-F5
-BUG-6 removed the double-attach).
+Sub-loggers propagate to the parent handlers.
 
 ## DB tables (migrations 101 + 137)
 - `polymarket_trades` — simulated (and, when enabled, live) trade ledger; `is_simulated` default TRUE.
@@ -129,9 +133,8 @@ BUG-6 removed the double-attach).
 | Live orders (gated off) | CLOB API via py-clob-client-v2 | order fees | `POLYMARKET_PRIVATE_KEY` |
 
 ## Dependencies
-`py-clob-client-v2` must be in the Docker image pip list (the image installs a
-hardcoded list, NOT requirements.txt). Read-only Gamma needs only `aiohttp`
-(already present). Self-tests (offline, fixture-backed):
+Live orders need `py-clob-client-v2` (in `requirements.txt`); reading markets
+needs only `aiohttp`. Self-tests (offline, fixture-backed):
 `python -m modules.polymarket.strategies` and
 `python -m modules.polymarket.gamma_client`.
 

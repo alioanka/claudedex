@@ -13,7 +13,7 @@ from dotenv import load_dotenv
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 load_dotenv()
 
-from core.dry_run import resolve_module_dry_run, start_killswitch_poller
+from core.dry_run import load_module_dry_run, start_killswitch_poller
 from core.heartbeat import start_heartbeat
 
 try:
@@ -75,16 +75,6 @@ async def init_shared_services(db_pool) -> None:
         logger.warning("Pool engine unavailable, using the .env RPC endpoints: %s", type(exc).__name__)
 
 
-async def resolve_dry_run(db_pool) -> bool:
-    """LIVE needs both the environment and the database setting to say so."""
-    stored = await db_pool.fetchval(
-        "SELECT value FROM config_settings WHERE config_type = 'sniper_config' AND key = 'dry_run'")
-    dry_run = (resolve_module_dry_run('sniper', default=True)
-               or resolve_module_dry_run('sniper', db_row_value=stored or 'true'))
-    os.environ['DRY_RUN'] = 'true' if dry_run else 'false'
-    return dry_run
-
-
 def build_risk_manager(db_pool, dry_run: bool):
     from core.allocation_guard import AllocationGuard
     from core.risk_manager import RiskManager
@@ -131,7 +121,7 @@ async def main() -> None:
     tasks = []
     try:
         await init_shared_services(db_pool)
-        dry_run = await resolve_dry_run(db_pool)
+        dry_run = await load_module_dry_run(db_pool, 'sniper')
         from modules.sniper.core.sniper_engine import SniperEngine
         engine = SniperEngine(db_pool)
         try:

@@ -8,7 +8,7 @@ Solana spot trading through Jupiter: 15-minute momentum on listed tokens (`jupit
 - `modules/solana_strategies/` - shared RPC client, Jupiter client, paper fills, RugCheck.
 
 ## Rules
-- LIVE entries need `DRY_RUN=false` AND `<strategy>_live_enabled=true` (both default false), a known wallet balance, `core.live_gate.entries_allowed` (capital_guard running, no freeze, no negative edge verdict) and `RiskManager.validate_trade` (USD). Any error rejects.
+- LIVE entries need `DRY_RUN`/`SOLANA_DRY_RUN` = false AND `solana_config.dry_run` = false (both read at start) AND `<strategy>_live_enabled=true` (default false), a known wallet balance, `core.live_gate.entries_allowed` (capital_guard running, no freeze, no negative edge verdict) and `RiskManager.validate_trade` (USD). Any error rejects.
 - Every entry needs a buy quote and a sell-back quote: rejected above `<strategy>_max_round_trip_pct` or half the take profit, or when the fill is over 15 % from the market price.
 - pump.fun tokens with a freeze authority, transfer fee or hook, or permanent delegate, or with RugCheck danger flags, are refused.
 - Positions are checked every `solana_monitor_interval_s` (5 s) with one batched price request, in a loop separate from scanning.

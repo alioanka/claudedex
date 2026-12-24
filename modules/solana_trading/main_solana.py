@@ -246,8 +246,9 @@ class HealthServer:
 
 
 class SolanaTradingApplication:
-    def __init__(self, mode: str = "production"):
+    def __init__(self, mode: str = "production", dry_run: bool = False):
         self.mode = mode
+        self.force_dry_run = dry_run
         self.engine = None
         self.health_server = None
         self.telegram_controller = None
@@ -259,6 +260,9 @@ class SolanaTradingApplication:
     async def initialize(self):
         logger.info("Solana module starting (%s)", self.mode)
         await self._init_database()
+        from core.dry_run import load_module_dry_run
+        dry_run = await load_module_dry_run(self.db_pool, 'solana', forced=self.force_dry_run)
+        logger.info("Trading mode: %s", 'DRY_RUN' if dry_run else 'LIVE')
         from modules.solana_trading.config.solana_config_manager import SolanaConfigManager
         from modules.solana_trading.core.solana_engine import SolanaTradingEngine
         self.config_manager = SolanaConfigManager(self.db_pool)
@@ -430,16 +434,6 @@ async def main():
     """Main entry point"""
     args = parse_arguments()
 
-    # Per-module DRY_RUN override (Phase 3 A6).
-    # SOLANA_DRY_RUN env beats DRY_RUN; --dry-run CLI beats both.
-    from core.dry_run import resolve_module_dry_run
-    is_dry_run = resolve_module_dry_run('solana', default=True)
-    if args.dry_run:
-        is_dry_run = True
-    # Mirror into DRY_RUN so downstream `os.getenv('DRY_RUN')` in the
-    # engine picks up the resolved value.
-    os.environ['DRY_RUN'] = 'true' if is_dry_run else 'false'
-
     # Without these gates LIVE could not be stopped, so a failure is fatal.
     from core.dry_run import start_killswitch_poller
     from core.heartbeat import start_heartbeat
@@ -450,7 +444,7 @@ async def main():
         for name in ('SolanaTrading', 'SolanaTradingEngine'):
             logging.getLogger(name).setLevel(logging.DEBUG)
 
-    app = SolanaTradingApplication(mode=args.mode)
+    app = SolanaTradingApplication(mode=args.mode, dry_run=args.dry_run)
 
     try:
         await app.run()

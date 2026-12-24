@@ -270,7 +270,7 @@ class PolymarketEngine:
     async def _cycle(self) -> None:
         self.config.update(await load_config(self.db_pool))
         self.executor.config = self.config
-        if 'dry_run' in self.config:  # the DB row wins over the environment
+        if 'dry_run' in self.config:  # may force paper; LIVE needs the environment too
             from core.dry_run import resolve_module_dry_run
             self.module_dry_run = resolve_module_dry_run(
                 'polymarket', db_row_value=str(self.config['dry_run']), default=True)
