@@ -1,12 +1,14 @@
-# RPC / API Multi-Key Setup Guide (Wave-F5)
+# RPC and API keys: several accounts per provider
 
 Free-tier rate limits are the #1 operational bleed: runtime evidence showed
 ~67k Helius rate-limit events per endpoint, an Ankr ETH monthly-quota
 exhaustion that blinded arbitrage for 11 days, and copy-trading discovery
 starved by 429s. The fix is cheap: **several free accounts per provider**,
 registered as numbered keys. `config/pool_engine.py` rotates every request
-across them and cools any key that returns HTTP 429, so quota burn is spread
-N ways and a single limited account no longer stalls a module.
+across them and cools any key that returns HTTP 429.
+
+**Each key must come from a different account.** Two keys of one account share one quota; endpoints with the same key
+count once, and the start-up log says `N distinct key(s)`.
 
 ## 1. Which accounts to create
 
@@ -67,17 +69,9 @@ constraint.
 
 ## 4. Verifying it works
 
-- **Startup logs** (`logs/pool_engine/pool_engine.log`):
-  `Loaded N endpoints from .env` / `Registered N API-key endpoint(s) from
-  secrets manager` — N should reflect every numbered key.
-  `logs/copy_trading/copy_trading.log`: `HELIUS_API_KEY: SET (3 key(s),
-  pool-rotated)`.
-- **Rotation**: `logs/pool_engine/pool_engine_full.log` shows
-  `KEY SELECTED: HELIUS_API -> HELIUS_API_KEY_2 (id=...)` lines cycling
-  through siblings.
-- **Cooldown**: `logs/pool_engine/pool_engine_rate_limits.log` shows
-  `Rate limited: HELIUS_API - HELIUS_API_KEY (until ..., count=...)`
-  followed by selections of the other keys, then
+- **Start-up**: every module logs to `logs/pool_engine/<module directory>/pool_engine.log`: `Registered N API-key
+  endpoint(s) from secrets manager` and `HELIUS_API: N distinct key(s)`.
+- **Rate limits**: `rate_limits.log` in the same directory shows `Rate limited: ...` and
   `Recovered from rate limit: ...`.
 - **Dashboard**: `/settings/rpc-api` pool page lists per-endpoint status,
   health score, success/failure counts and rate-limit state per key.
@@ -86,26 +80,21 @@ constraint.
 
 ## 5. Quota math (why these account counts)
 
-- **COPY leader monitor**: 33 wallets / 15s cycle ≈ 190k Helius calls/day
-  — exceeds one free tier (~100k credits/day). 2 keys ≈ 95k/day each
-  (borderline); 3-4 keys ≈ 48-63k/day each (comfortable). Alternative
-  levers: raise `copy_poll_interval_s` to 30s (halves the burn) or trim the
-  watchlist.
+- **Copy trading monitor**: one call per watched wallet and cycle. 33 wallets every 30 s
+  (`copy_poll_interval_s`) are about 95,000 calls a day. Check your plan's quota; a longer interval or
+  fewer wallets cost less.
 - **COPY discovery**: budget-capped at `helius_daily_call_budget` (500) per
   key per UTC day — a good tenant next to the monitor.
 - **Arbitrage/DEX EVM reads**: monthly quotas (Ankr-class incident) are the
   risk, not req/s — two Alchemy + one Infura URL per chain keeps one
   account's exhaustion from blinding the module; pool_engine keep-alive
   pings prevent idle-disable on the fallbacks.
-- **Etherscan free tier**: 5 req/s, 100k/day per key. The COPY EVM monitor
-  polls 5 txs/wallet/15s; two keys halve per-account burn and survive one
-  key's daily cap.
 - **Birdeye free tier**: low rps, Solana-only — one key suffices; a second
   only if discovery sweeps 429 in the logs.
 
 ## 6. Failure semantics (fail-soft guarantees)
 
-- 0 numbered keys → identical to pre-Wave-F5 single-key behaviour.
+- 0 numbered keys → single-key behaviour.
 - Secrets manager unavailable / DB down → env keys still load; reporting
   degrades to in-memory state.
 - All keys rate-limited → least-penalized key is still returned (starvation
@@ -183,7 +172,7 @@ verified — it is reported but never imported.
   secrets slots (`HELIUS_API_KEY`, `_2` …): keys already sitting in a
   slot keep it, new keys fill empty slots, and only slots holding a key
   that verified hard-failed are ever overwritten (loudly). Their pool
-  endpoints are seeded exactly like the Wave-F5 bootstrap.
+  endpoints are seeded like those from `.env`.
 - Rows that failed `AUTH_FAIL` / `DEAD` / `WRONG_NETWORK` are set
   `is_enabled=false` — **never deleted**. `RATE_LIMITED` /
   `QUOTA_EXHAUSTED` rows stay enabled (transient; pool_engine cools them
@@ -204,28 +193,20 @@ at-rest encryption of pool URLs is a candidate future hardening.
 ### Etherscan July-2026 free-tier note
 
 Etherscan capped free-tier list endpoints (txlist etc.) at 1000 rows per
-page in July 2026. Our only consumer (the COPY EVM monitor) requests
-`offset=5`, so we are unaffected; a defensive
-`ETHERSCAN_TXLIST_PAGE_SIZE` clamp (≤1000) was added in
-`modules/copy_trading/copy_engine.py` so future edits cannot silently
-break free-tier accounts.
+page in July 2026. Copy trading asks for at most 100 rows per call, so it is
+unaffected.
 
-## 8. The RPC governor (Wave-F7) — per-module smart rate management
+## 8. The RPC governor: a rate limit per module
 
-Even with all keys configured you saw ALL Helius endpoints RATE_LIMITED:
-the old design had ONE shared token bucket per provider, so one spamming
-module (sniper tx-enrich ~10/s, copy polling) drained the bucket for
-everyone. Wave-F7 replaces that with a self-regulating governor
-(`config/rpc_governor.py`, routed through every existing pool_engine
-seam — `acquire_rate_limit`, `get_endpoint`, `get_api_key`,
-`report_rate_limit`, `report_success` — so no module code changed).
+A module that asks too much must not use up the quota of the others. `config/rpc_governor.py` gives every module its own
+rate per provider. All calls through `pool_engine` pass it.
 
 ### How it self-regulates
 
 - **Attribution**: every call is attributed to its module automatically
   (each module is its own subprocess; the process name is the module).
-  No call-site edits needed; `governed_call(module=..., priority=...)`
-  from `config.rpc_provider` allows explicit overrides.
+  `governed_call(module=..., priority=...)` from
+  `config/rpc_governor.py` overrides it.
 - **AIMD per (module, provider)**: each pair has its OWN rate. A 429
   attributed to the pair HALVES that module's rate (floor
   `governor_min_rps` 0.2); a sustained clean window (20s, no 429)
@@ -242,9 +223,6 @@ seam — `acquire_rate_limit`, `get_endpoint`, `get_api_key`,
   provider ceiling with a 2s max delay — a scan can never rate-limit a
   live send. Background waits are capped at 15s (fail-soft: after the
   cap the call proceeds; the governor paces, it never starves).
-- **Coalescing**: `RPCProvider.coalesce(key, factory)` shares one
-  in-flight result among identical concurrent idempotent reads
-  (getTransaction/getLogs hammering). Opt-in per call site.
 
 ### Reading it on the dashboard
 

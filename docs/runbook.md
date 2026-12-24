@@ -1,201 +1,104 @@
-# ClaudeDex Operator Runbook
+# Runbook
 
-Incident response and routine operational procedures for the
-ClaudeDex bot. Use alongside `docs/engines.md` (engine API) and
-each `modules/<name>/CLAUDE.md`.
+What to do when something is wrong. How to stop: `docs/OPERATIONS_GUIDE.md` section 5. Commands run on the
+host in the repository root.
 
-## 1. Emergency stop
+## 1. Real money is at risk right now
 
-### Quick path (halt new entries; existing positions stay open)
+1. Press **Kill switch** on any page and type STOP. If the dashboard does not answer:
+   ```bash
+   docker compose exec trading-bot python scripts/emergency_stop.py --close
+   ```
+   Without the container: `python scripts/emergency_stop.py` on the host.
+2. Read the answer. It lists real positions that are still open, and modules it could not check.
+3. Close those by hand on the exchange or in the wallet. The kill switch stops the bot from selling them
+   (futures and AI excepted).
+4. Exit code 3 means the flag could not be written: `docker compose stop trading-bot`.
+
+To start again: find the cause, delete `logs/.killswitch` and the `logs/.pause_*` files you no longer want,
+then `docker compose restart trading-bot`.
+
+## 2. A stolen or leaked key
+
+1. Kill switch, as above.
+2. Move the funds to a wallet made on another machine. `scripts/withdraw_funds.py --to <address> --amount all`
+   shows the plan for native coins on one EVM chain; it sends only with `--confirm`.
+3. Revoke exchange and API keys at the provider.
+4. Store new keys: `docs/security/CREDENTIAL_MANAGEMENT_GUIDE.md`.
+5. If `.encryption_key` or an old image containing it may have leaked, treat every stored credential as leaked.
+
+## 3. Locked out of the dashboard
+
 ```bash
-python scripts/emergency_stop.py
-```
-Writes `logs/.killswitch` (a flag file every BaseModule subprocess
-polls every ~1s) AND POSTs `/api/bot/emergency-exit`. Either
-channel alone is sufficient.
-
-### Web UI
-Click the red "EMERGENCY STOP" button at the top-right of any
-dashboard page. Confirms via modal, then POSTs
-`/api/bot/emergency-exit`, which writes the flag file AND walks
-every registered module calling `close_position()` on each open
-position.
-
-### What it does
-- Sets the process-local global kill switch
-  (`core.dry_run.set_global_kill_switch(True)`).
-- Writes `logs/.killswitch` with a JSON payload (reason, ts, pid).
-- BaseModule subprocesses' poller (auto-started via
-  `__init_subclass__`) detects the file and flips THEIR local
-  kill switch.
-- Every `should_skip_live(...)` call thereafter returns `True`;
-  live-broadcast paths divert to simulated equivalents.
-- Existing positions stay open. To also flatten:
-  `python scripts/close_all_positions.py` (same endpoint, which
-  flattens).
-
-### To resume
-Delete `logs/.killswitch` AND restart the orchestrator (or
-specific modules). The kill switch is intentionally
-sticky-by-restart.
-
-## 2. Per-module pause / resume
-
-Cosmetic-pause was the entire MB-30 bug. The fix uses the same
-flag-file pattern.
-
-### Pause one module without halting others
-- Dashboard: per-module pause toggle on the module's tile
-  (admin-gated).
-- CLI:
-  ```bash
-  echo '{"reason":"manual","ts":"'$(date -u +%Y-%m-%dT%H:%M:%SZ)'"}' \
-    > logs/.pause_<module>
-  ```
-  Where `<module>` is one of: `dex_trading`, `arbitrage`,
-  `solana_trading`, `sniper`, `futures_trading`, `ai_analysis`,
-  `copy_trading`.
-
-### Resume
-Delete `logs/.pause_<module>` (the dashboard `/resume` route
-does this).
-
-### Effect
-`is_module_paused(module)` returns `True`; `should_skip_live(...)`
-returns `True` for that module only; its live-write gates simulate.
-
-## 3. Secrets rotation
-
-### One-time initial setup
-```bash
-python scripts/init_auth.py
-```
-Creates the admin user with a `secrets.token_urlsafe(24)` random
-password printed ONCE to stdout (NOT to logs). Record it
-immediately. If the admin user already exists with the
-known-leaked `admin123` hash, `init_auth.py` detects and
-force-rotates.
-
-### Routine rotation (admin password)
-```bash
-python scripts/unlock_admin.py                  # random + printed once
-python scripts/unlock_admin.py --password X     # explicit override
+docker compose exec trading-bot python scripts/unlock_admin.py                 # new password, printed once
+docker compose exec trading-bot python scripts/unlock_admin.py --disable-2fa   # authenticator lost
 ```
 
-### Per-secret rotation (API keys, wallet keys, RPC keys)
-All sensitive credentials live in the `config_sensitive` table
-(encrypted via `security/encryption.py`). To rotate:
-1. Insert/update via the dashboard `/settings/credentials` UI
-   (admin-gated, CSRF-protected).
-2. Or `python scripts/migrate_credentials_to_db.py --key <KEY> --value <VAL>`.
-3. Subprocesses pick up new values on next restart. For
-   zero-downtime rotation, restart each affected module.
+`--username NAME` picks another user. All sessions of that user end.
 
-## 4. RPC pool health investigation
+The page does not open at all: it listens on 127.0.0.1 only. Use the SSH tunnel
+(`docs/DEPLOYMENT_GUIDE.md` section 2). A wrong password five times blocks your address for 15 minutes.
+"CSRF token missing" after an update: reload the page.
 
-`config/pool_engine.py` tracks endpoint health (success / failure
-counts, rate-limit windows, rolling latency) and rotates
-automatically.
+## 4. A module is down or silent
 
-### Check status
-- Dashboard: `/settings/rpc_api` shows per-endpoint health.
-- CLI: query the `rpc_api_pool` table directly. Relevant columns:
-  `status` (`active` / `rate_limited` / `unhealthy` / `disabled`),
-  `priority`, `weight`, `health_score`, `consecutive_failures`,
-  `success_count`, `failure_count`, `rate_limit_until`,
-  `rate_limit_count`, `last_rate_limit_at`, `last_success_at`,
-  `last_failure_at`, `avg_latency_ms`.
+1. `docker compose ps`, then `/modules`.
+2. `logs/<module>/` has the reason, its start-up output included. `logs/orchestrator.log` shows restarts.
+3. The bot retries after 5, 15, 60, 300 and 900 seconds and never gives up. To retry now:
+   `touch logs/.restart_<key>`, where key is the `module_key` in `main.py` (AI is `ai_analysis`).
+4. "Hung" in `orchestrator.log` means the event loop did not run for 15 minutes.
+5. The whole container died: `docker inspect trading-bot --format '{{.State.OOMKilled}}'`. If true, run fewer
+   modules or raise `BOT_MEM_LIMIT`.
 
-### Investigate a misbehaving provider
-1. Tail `logs/pool_engine/*.log` for the affected `provider_type`.
-2. Inspect the latest failure rows in `rpc_api_usage_history`
-   (`error_type`, `error_message`, `latency_ms`) joined on
-   `rpc_api_pool.id`. The pool table does NOT store a `last_error`
-   column; failures live in usage history.
-3. Manually demote: update `priority` in the DB (higher = lower).
-4. Health checks run automatically on a 1h interval; or trigger
-   via `await pool.run_health_checks()` from a Python REPL.
+## 5. LIVE entries are refused
 
-## 5. Common failure modes per module
+The refusal reason is in the module's log. In this order:
 
-### DEX (`modules/dex_trading/`)
-- **Symptom:** all swaps revert. First check token decimals; MB-01
-  (`trading/executors/direct_dex.py:560`) routes through
-  `core/units.to_raw_evm`. If a new token's decimals fetch fails,
-  swap reverts. Second: Flashbots auth; MB-02 fixed
-  (`mev_protection.py:388`) the EIP-191 signature path. If
-  MEV-protected sends fall back to public mempool unexpectedly,
-  check Flashbots relay rejection in logs.
+| Reason | Do |
+|---|---|
+| kill switch, pause | sections 1 and 4 |
+| `.entries_frozen` | Read the file: it says which limit. It clears at the next UTC day. Delete it only if you know why it fired |
+| capital_guard is not watching losses | Start or restart `capital_guard`; look at `logs/capital_guard/` |
+| evidence says the module loses money | Correct behaviour. It cannot be overridden |
+| edge evidence is missing or inconclusive | More paper trades, or accept the risk with `live_gate_config.allow_unproven_<module>` |
+| balance unavailable | RPC, wallet key or exchange permission problem |
+| allocation or budget | `/config/allocation_guard_config` |
 
-### ARBITRAGE (`modules/arbitrage/`)
-- **Symptom:** spatial arb skips opportunities silently. Check
-  `RiskManager.validate_trade` rejections (P1-06, commit
-  `47998c1`): circuit-breaker tripped, daily-loss cap, hourly
-  gas burn.
-- **Symptom:** triangular shows zero trades. By design (MB-05):
-  entry-guarded pending atomic-receiver contract.
+## 6. The module says DRY RUN but you wanted LIVE
 
-### SOLANA (`modules/solana_trading/`)
-- **Symptom:** positions wiped on restart. MB-09 reconciliation
-  reads `solana_positions` on startup. If rows are missing, check
-  `_save_position_to_db` errors in `logs/solana_trading/`.
-- **Symptom:** Drift perps unprotected. MB-15 deferred; Drift
-  helper has no DRY_RUN gate yet. Disable Drift strategies until
-  follow-up lands.
+Both must say false: `<MODULE>_DRY_RUN` (or `DRY_RUN`) in `.env`, and the module's `dry_run` setting. Then
+restart. An unreadable database at start also means paper until the next restart.
 
-### SNIPER (`modules/sniper/`)
-- **Symptom:** Solana snipes never stop-out. MB-14 swapped the
-  price feed (`api.jup.ag/price/v2`); check endpoint reachability.
-- **Symptom:** detection latency feels unchanged. P1-12 follow-up;
-  no WebSocket / Geyser subscription yet, polling is still 15s+.
+## 7. RPC and API errors
 
-### FUTURES (`modules/futures_trading/`)
-- **Symptom:** bot fails to start. MB-16
-  (`futures_engine.py:240`); ensure `DRY_RUN` env var is set.
-- **Symptom:** Bybit live trade fails. MB-17b shipped V5 helpers
-  but `get_balance`, `get_position`, `close_position`,
-  `get_all_positions` are still placeholder stubs.
+- `/settings/rpc-api` shows health, rate limits and the module that causes them.
+- HTTP 429: the account's quota is used up. Two keys of one account share it. `docs/RPC_API_KEYS_GUIDE.md`.
+- HTTP 401 or 403: key wrong, expired or plan too small.
+- Test all: `docker compose exec trading-bot python scripts/test_rpc_pool.py`. Database tables: `rpc_api_pool`,
+  `rpc_api_usage_history`.
 
-### AI (`modules/ai_analysis/`)
-- **Symptom:** no signals. MB-19; strategy refuses to predict
-  until a fitted scaler exists at `models/ai_strategy_scaler.pkl`.
-  Run a (forthcoming) `scripts/train_ai_strategy_scaler.py`.
-- **Symptom:** adversarial sentiment swings. MB-21 sanitization
-  is in `_analyze_with_llm` and `_analyze_with_claude`; verify the
-  headlines passing them. Suspicious patterns log at `WARNING`.
+## 8. A transaction hangs or a position does not match
 
-### COPY_TRADING (`modules/copy_trading/`)
-- **Symptom:** detected wrong-chain copies. MB-24 added per-chain
-  routing for ethereum / bsc / polygon / base. Arbitrum, Optimism,
-  Avalanche return a clean "unsupported" error.
-- **Symptom:** Solana SELL not closing. MB-22; verify the executor
-  reaches `_get_solana_token_balance` and the Jupiter call. If
-  balance is 0, "no position to close" is logged and the DB row
-  is left open.
+- Pause the module, then look the wallet up in a block explorer.
+- DEX: a transaction that is not mined within 45 seconds is replaced with a higher fee by itself. If the log says that
+  failed, replace or cancel it in a wallet: it blocks all later ones of this wallet, also of other modules.
+- Do not delete the row of a real position to "fix" it. The bot would then neither protect nor sell it.
+- Futures: compare with the exchange's position list. The engine places stop orders at the exchange, so these
+  work without the bot.
+- Polymarket `live_unwind_failed`: one leg could not be sold back. Sell or hold it by hand
+  (`docs/POLYMARKET_GUIDE.md`).
+- Arbitrage: `python scripts/arb_engine_health.py` in the container sums up its state.
 
-### DASHBOARD (`modules/dashboard/`)
-- **Symptom:** PANIC SELL button does nothing. Verify the
-  endpoint reaches `module_routes.py:bot_emergency_exit` (MB-31
-  fixed the dash / underscore URL mismatch).
-- **Symptom:** WebSocket disconnects. MB-26 requires an
-  authenticated session cookie; re-login if `connect` rejects.
+## 9. Database
 
-## 6. Log paths
+- Disk full: old telemetry is deleted daily; `docker system df` shows images and build cache.
+- Migration error at start: the container stops on purpose. The log names the file. Restore the backup or fix
+  the data; do not edit an applied migration.
+- "duplicate key" on an id column after a restore: `python scripts/reset_db_sequences.py` in the container.
+- Clear a module's trades: `python scripts/clear_trade_records.py --list`, then `--module NAME --dry-run`, then
+  without `--dry-run`. Back up first. It also deletes the evidence the edge verdict rests on.
 
-Per-module logs all live under `logs/`:
-- `logs/<module>/<module>_trading.log` (main, 10MB rotating, 5
-  backups)
-- `logs/<module>/<module>_errors.log` (errors only, 5MB rotating)
-- `logs/<module>/<module>_trades.log` (trade events, 10MB
-  rotating; separate logger with `propagate=False`)
+## 10. After an incident
 
-Cross-cutting:
-- `logs/pool_engine/` — RPC pool health, rate limits
-- `logs/dashboard/` — auth events, request access logs
-
-## 7. See also
-- `docs/engines.md` — engine public API
-- `docs/agents/MASTER_BACKLOG.md` — outstanding follow-ups
-- Per-module `modules/<name>/CLAUDE.md`
-</content>
-</invoke>
+Write down: when, what was lost, what you saw first, the cause, and the change that prevents it. A change of
+code gets a test.

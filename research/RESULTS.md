@@ -119,6 +119,18 @@ Twelve random halves of the universe: in-sample Sharpe median 0.58 (-0.14 to 1.1
 
 Daily correlation of `blend of the three` with BTC: -0.26. Worst day -10.5%, best day 6.1%, positive months 57.1%.
 
+### Futures engine replay (`research/futures_replay.py`)
+
+The futures module's own code, hour by hour, on $10k fixed capital. Taker fee 5 bp, slippage as in the engine, actual funding.
+
+| Period | Max positions | Trades | Net | PF | Sharpe | Max DD | Best five trades' share |
+|---|---|---|---|---|---|---|---|
+| 2022-04 to 2024-12 (in sample) | 5 | 156 | +$8,006 | 2.73 | 1.50 | 6.8% | 70% |
+| 2025-01 to 2026-11 (out of sample) | 5 | 144 | +$3,537 | 1.78 | 1.54 | 8.6% | 68% |
+| 2025-01 to 2026-11 (out of sample) | 10 | 364 | +$2,948 | 1.29 | 1.02 | 15.4% | 95% |
+
+Few trades carry the result, the symbols are today's survivors and the later period was viewed more than once. Promising, not proven.
+
 ## Reading the tables
 - **stat_arb.** Mean-reverting exits win often and small; hard stops take it all back. Repairing the exits moves losses between rows without creating an edge. No threshold was tuned to look for one.
 - **Cash and carry is real but no longer pays.** Almost no risk in the test, yet 0.9% a year out of sample on locked capital is less than cash earns. Its very high Sharpe ignores that, and ignores exchange failure, which is the actual risk. Worth watching (`modules/basis_desk`) for years like 2023 and 2024; not worth running now.

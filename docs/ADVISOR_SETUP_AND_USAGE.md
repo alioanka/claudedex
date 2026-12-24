@@ -19,16 +19,14 @@ engine, and DB tables, fully isolated from the trading modules. Default **OFF** 
 ## 0. TL;DR — minimum to get advice in 3 steps
 ```bash
 # 1. deploy (on the VPS)
-cd ~/claudedex && git pull origin claude/friendly-ramanujan-nMWNv
-docker compose down && docker compose up --build -d
-docker exec trading-bot python scripts/migrate_database.py    # applies advisor migrations 058,060,061,062,063
+git pull && docker compose up -d --build     # migrations run at start
 
 # 2. .env -> enable the module, then restart
 #    ADVISOR_MODULE_ENABLED=true
-docker compose down && docker compose up -d
+docker compose restart trading-bot
 
 # 3. Secure Credentials -> add ADVISOR_ANTHROPIC_API_KEY  (reuse your working Anthropic key)
-#    then open  http://<host>:8080/advisor/dashboard
+#    then open  http://localhost:8080/advisor/dashboard  (through the SSH tunnel, docs/DEPLOYMENT_GUIDE.md)
 ```
 US equities + Crypto + FX produce advice immediately on free data. Everything else (OpenAI 2nd
 opinion, BIST/funds real data, Kronos, ML, KAP, Telegram) is optional and covered below.
@@ -310,4 +308,3 @@ pip deps (yfinance/anthropic/openai/borsapy/tefas-crawler/lightgbm). You just fl
 - KAP impact statistics need months to become meaningful; Phase 1 = alerts + classification only.
 - Deferred (documented in `docs/agents/wave22/advisor_enhancement_plan.md`): Qlib, Chronos-2,
   Moirai-2, FinGPT, borsa-mcp. Skipped: FinRL, Lumibot, TradingView scraping, Alpaca/Polygon.
-</content>

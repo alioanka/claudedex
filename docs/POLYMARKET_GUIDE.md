@@ -1,62 +1,44 @@
-# Polymarket Module — Operator Guide
+# Polymarket guide
 
-Shadow-first prediction-market engine (Polygon PoS, USDC.e). This guide covers
-day-to-day shadow operation, every tunable knob, the evidence bar a signal
-stream must clear before any live flag is touched, the going-live checklist,
-and the incident playbook.
+How to run the module on paper, how to judge it, and what live trading would take. Code and all settings:
+`modules/polymarket/CLAUDE.md`.
 
-Module docs: `modules/polymarket/CLAUDE.md`. Analysis that drove the wave-F5
-fixes: `docs/agents/wave-f5/05_polymarket.md`.
+## 1. What it does
 
----
+Every minute it reads the busiest markets from the public Gamma API and
 
-## 1. What this module is
+- compares the **real order books** of YES and NO. If both sides can be bought for less than $1 after taker fees,
+  that is a pair arbitrage;
+- looks at events where at most one outcome can win, and prices a **basket** of NO or YES shares. Recorded only,
+  never traded;
+- reports **momentum** and **new markets** as advice. Never traded.
 
-- Polls the free read-only **Gamma API** every `poll_interval_s` (60 s) for the
-  top-volume active binary markets.
-- Runs two strategies:
-  - **risk_free_arb** — YES+NO priced below $1 by more than the fee buffer,
-    behind book-honesty gates (liquidity, volume, live uncrossed bid/ask,
-    stale-book cap). Recording is throttled per (signal, market).
-  - **momentum / new_market** — directional ADVICE on liquid markets with a
-    large short-window YES move; never traded automatically.
-- Records everything simulated: `polymarket_signals` + `polymarket_trades`
-  (`is_simulated=true`), plus per-cycle `polymarket_price_snapshots` and LATE
-  forward-outcome marks in `polymarket_signal_outcomes` (1h/6h/24h).
-- **LIVE CLOB execution is OFF by default** behind the full gate chain:
-  `shadow_mode=false` AND `live_execution_enabled=true` AND
-  `should_skip_live` clear (no DRY_RUN, no killswitch, no pause) AND the
-  built-in exposure risk gate.
+Everything is recorded with `is_simulated=true` unless all live gates are open. `skip_reason` says which gate was
+closed.
 
-"Simulated" means: the executor resolved the gate chain, at least one gate
-blocked, and an honest ledger row was written with the blocking `skip_reason`
-(`shadow_mode`, `live_execution_disabled`, `risk:market_exposure_cap`,
-`clob_client_unavailable`, …). Nothing was sent anywhere.
+No edge is proven. Production recorded 1,708 momentum signals and no arbitrage. The outcome marks of that time
+compared mid prices without spread or fees, and late marks were biased, so they are no evidence for the signals.
 
-## 2. Running in shadow
+## 2. On paper
 
-1. `.env`: `POLYMARKET_MODULE_ENABLED=true` (default false), then
-   `python main.py` — or enable from the dashboard `/modules` page.
-2. Apply migrations 101 + 137 (both idempotent).
-3. Health: `curl http://localhost:8089/status` (port override
-   `POLYMARKET_HEALTH_PORT`). Includes gate state, cycle stats,
-   `live_exposure_usd`, `outcomes_marked`.
-4. Logs: `logs/polymarket/polymarket.log` (rotating),
-   `polymarket_errors.log` (ERROR+).
-5. Pause: `logs/.pause_polymarket` (dashboard pause button writes it).
-   Global stop: `logs/.killswitch`.
-6. Watch it on the dedicated pages: `/polymarket/dashboard` (gate chain +
-   tiles + charts), `/polymarket/markets`, `/polymarket/signals`,
-   `/polymarket/positions`, `/polymarket/performance`, and Settings →
+1. `.env`: `POLYMARKET_MODULE_ENABLED=true`, then `docker compose restart trading-bot`.
+2. Check: `docker compose exec trading-bot curl -s http://127.0.0.1:8089/status`.
+3. The log line `arb scan: N books, best pair edge X bps, best basket edge Y bps, need Z` shows that it works, also
+   when there is nothing to trade.
+4. Pages: `/polymarket/dashboard`, `markets`, `signals`, `positions`, `performance`. Settings:
    `/config/polymarket_config`.
 
-## 3. Knobs (config_type `polymarket_config`, editable in Settings)
+Resolved markets are settled hourly from Gamma into `realized_pnl_usd`. That is bookkeeping: redeeming real shares
+on-chain is still done by hand.
+
+## 3. Settings (`/config/polymarket_config`)
 
 ### Signal quality
 | Key | Default | Effect |
 |---|---|---|
 | `min_arb_edge_bps` | 100 | Net arb floor after the fee buffer |
-| `fee_gas_buffer_bps` | 100 | Haircut applied to every gross arb edge |
+| `fee_gas_buffer_bps` | 100 | Safety margin on top of the exact taker fees |
+| `neg_risk_scan_events` | 50 | Multi-outcome events scanned per cycle, 0 = off |
 | `arb_min_liquidity_usd` | 1000 | Markets below this liquidity never arb-signal |
 | `arb_max_edge_bps` | 500 | Gross edge above this = stale/dead book, rejected |
 | `momentum_min_liquidity_usd` | 10000 | Momentum liquidity floor |
@@ -70,11 +52,8 @@ blocked, and an honest ledger row was written with the blocking `skip_reason`
 | `max_markets_per_poll` | 200 | Universe size per cycle |
 | `shadow_record_interval_s` | 300 | Per (signal, market) row throttle |
 
-**Recommended shadow posture:** set `momentum_exclude_categories=Sports`
-(in-play games dominate the top-volume window and flip direction within
-minutes), or raise `momentum_min_move_frac` to 0.08–0.10 if the stream is
-still noisy. Leave the arb gates at defaults — an arb signal should be rare;
-~1/day that survives the gates is more informative than 990 momentum rows.
+Running games dominate the busiest markets and change direction within minutes. `momentum_exclude_categories=Sports`
+removes them.
 
 ### Outcome tracking / dashboard data
 | Key | Default | Effect |
@@ -94,106 +73,67 @@ still noisy. Leave the arb gates at defaults — an arb signal should be rare;
 | `funder_address` | (empty) | Proxy (funder) address for signature_type 1/2 |
 | `clob_base_url`, `chain_id` | clob.polymarket.com, 137 | Live endpoints |
 
-Locale note: enter decimals with a dot (`0.05`), never a comma — a comma
-value fails float parsing and stops signal cycles until corrected.
+## 4. Judging it
 
-## 4. Proving edge before live (acceptance criteria)
+Read the outcome scorecard on `/polymarket/performance` (table `polymarket_signal_outcomes`). Use `net_return_*`:
+buy at the ask, sell at the bid, fees paid. `fwd_return_*` compares mid prices and looks better than reality. A mark
+is taken only within 15 minutes after its horizon; otherwise it stays empty.
 
-The outcome tracker is the evidence. Read `/polymarket/performance` →
-Outcome-Horizon Scorecard (`polymarket_signal_outcomes`; `fwd_return_*` is in
-probability points, signed by direction — positive = the signal was right).
+- **Arbitrage**: over at least 30 days, detections that still show a profit after fees, and few false ones. No
+  detection at all is a normal result: other bots close these gaps in moments.
+- **Momentum**: at least 200 marked signals with a positive average `net_return`, over many markets and weeks. Even
+  then there is no live path for it.
+- One category or a few markets that dominate the signals mean noise from one event.
 
-Do not touch any live flag until ALL of the following hold, out-of-sample
-(i.e. measured on signals generated AFTER the last knob change):
+Change a setting, and the count starts again.
 
-- **Arb**: every arb detection over ≥30 days, manually re-quoted against the
-  real CLOB book (Polymarket UI order book is enough), would still have been
-  net-positive after fees at executable asks. Zero detections is an acceptable
-  outcome; a false positive is not.
-- **Momentum**: ≥200 fully-marked signals with `hit_24h > 0.55` AND
-  `avg_24h > 0` — sustained, not a single lucky week.
-- **new_market**: treat as WATCH-only forever unless it separately clears the
-  same bar.
-- The signals/hour chart shows the stream is not dominated by one category or
-  a handful of market_ids (concentration = one game's noise, not edge).
+## 5. Going live
 
-If momentum never clears the bar, that is a fine result: keep the module as a
-free data/advice layer and only ever consider the arb leg for live.
+Pair arbitrage only. First read `docs/PHASE3_LIVE_READINESS.md`; its gates apply here too.
 
-## 5. Going-live checklist (in order, no skipping)
+1. A Polygon wallet used for nothing else. If the money is in an account made on the Polymarket site, set
+   `signature_type` (1 = e-mail login, 2 = browser wallet) and `funder_address` to that account's address. For a plain
+   wallet leave both empty.
+2. A small amount of POL for gas and of the collateral token. Polymarket changed its exchange contracts in 2026:
+   take the current collateral token and contract addresses from Polymarket's own documentation, not from this
+   repository. The `usdc_address`, `ctf_address` and `ctf_exchange_address` settings are not used by the order code.
+3. The token approvals Polymarket asks for. A plain wallet has to give them by hand; the bot neither gives nor checks
+   them, and the first order fails without them.
+4. `POLYMARKET_PRIVATE_KEY` on the `/credentials` page. The API key triple is derived from it if absent.
+5. Small limits for the first weeks: `max_position_size_usd=10`, `max_market_exposure_usd=20`,
+   `max_total_exposure_usd=50`, `max_open_markets=2`.
+6. `shadow_mode=false`, then `live_execution_enabled=true`, `POLYMARKET_DRY_RUN=false` in `.env`, and restart.
+7. The start-up log must list open orders (expect none) and the rebuilt exposure.
+8. Follow the first trade on `/polymarket/positions` and on the Polymarket site.
 
-1. **Dedicated Polygon wallet.** Fresh EOA used for nothing else. Decide
-   EOA vs Polymarket proxy wallet: if the funds live in a Polymarket-UI
-   account, set `signature_type` (1 = email/magic, 2 = browser wallet proxy)
-   and `funder_address` to the proxy address; a bare EOA leaves both empty.
-2. **Fund it**: POL for gas plus a SMALL amount of USDC.e
-   (`0x2791Bca1...4174` — verify against `usdc_address` in config).
-3. **One-time approvals** (EOA path; the proxy path already has them):
-   approve USDC.e to the CTF Exchange (`ctf_exchange_address`) and
-   `setApprovalForAll` on the CTF ERC-1155 (`ctf_address`). Without these the
-   first order fails at the exchange.
-4. **Store secrets** via the dashboard credentials page / secrets manager:
-   `POLYMARKET_PRIVATE_KEY` (required). Optional API creds
-   (`POLYMARKET_API_KEY/SECRET/PASSPHRASE`) — if absent they are derived from
-   the key on first client init.
-5. **Verify the client**: with flags still shadow, check
-   `logs/polymarket/polymarket.log` has no
-   `POLYMARKET_PRIVATE_KEY not configured` / `py-clob-client not installed`
-   warnings, and recent trades do not show
-   `skip_reason='clob_client_unavailable'` once flags open.
-6. **Set risk caps LOW**: `max_position_size_usd=10`,
-   `max_market_exposure_usd=20`, `max_total_exposure_usd=50`,
-   `max_open_markets=2` for the first week.
-7. **Flip the flags in this order**: `shadow_mode=false`, then
-   `live_execution_enabled=true`. Ensure `POLYMARKET_DRY_RUN`/`DRY_RUN` do not
-   force dry-run and no pause/killswitch file exists.
-8. **Restart the module** and confirm the startup reconcile lines: it must
-   report open CLOB orders (expected 0) and the rebuilt exposure map.
-9. **Watch the first trade end-to-end** on `/polymarket/positions`: statuses
-   `live_filled` (good), `live_failed` (leg 1 never filled — harmless),
-   `live_leg2_failed` / `live_unwind_failed` (see playbook below).
+No real order has been sent with the current code. The client was tested against fakes only.
 
-## 6. Live operations
+## 6. Order results
 
-- **Order lifecycle**: place (FOK preferred) → poll up to
-  `order_fill_timeout_s` → cancel on timeout. Ledger statuses:
-  `live_filled`, `live_failed` (nothing filled), `live_leg2_failed`
-  (unhedged YES recorded honestly), `live_unwound` (leg-1 sold back),
-  `live_unwind_failed` (operator action required).
-- **Restart reconciliation** runs automatically when live gates are open:
-  resting CLOB orders are logged loudly; exposure is rebuilt from the ledger
-  (BUY−SELL net, 30-day window).
-- **Settlement**: NOT automated. Winning YES+NO pairs redeem $1/share via CTF
-  `redeemPositions` — currently a manual step (Polymarket UI is fine).
-  Dashboard PnL stays "expected" until redemption accounting exists.
-- **Fees**: taker fees + Polygon gas are approximated by
-  `fee_gas_buffer_bps`; verify against the first real fills and raise the
-  buffer if reality is worse.
+YES first, then NO, each fill-or-kill, equal shares, at a limit no worse than the price the size was computed with.
 
-## 7. Incident playbook
-
-| Situation | Action | Effect |
+| Status | Meaning | Do |
 |---|---|---|
-| Stop THIS module now | create `logs/.pause_polymarket` (dashboard pause) | Cycle idles; no orders; other modules unaffected |
-| Stop new LIVE orders, keep shadow running | set `live_execution_enabled=false` (Settings) | Next executor call records simulated again |
-| Stop EVERYTHING | `logs/.killswitch` via emergency-stop | All modules' live paths blocked |
-| `live_leg2_failed` in the ledger | Check the paired `live_unwound` row. If instead `live_unwind_failed`: you hold unhedged YES shares | Sell the position manually (Polymarket UI) or hold to resolution; the CRITICAL log line has shares/size |
-| Suspect resting orders after a crash/halt | restart the module (reconcile lists open orders) or check the account's open orders in the UI | Never assume flat after a halt — verify |
-| Gamma timeouts / `No markets fetched` | transient; engine fail-softs and retries next cycle | Investigate only if `gamma_last_error` persists across many cycles |
-| Config typo stops cycles (`could not convert string to float`) | fix the value in Settings (dot decimals) | Cycles resume next poll |
+| `live_filled` | Both sides bought | Nothing; redeem after resolution |
+| `live_failed` | First side not bought | Nothing |
+| `live_leg2_failed` + `live_unwound` | Second side failed, first was sold back | Look at the loss |
+| `live_leg2_failed` + `live_unwind_failed` | You hold one side without a hedge | Sell it on the site, or hold it knowingly |
 
-Order of preference when unsure: pause file (surgical, reversible) →
-`live_execution_enabled=false` (kills live only) → killswitch (everything).
+A request that times out counts as possibly filled. After a crash, check the open orders on the site: do not assume
+there are none.
 
-## 8. Known limitations
+## 7. Stopping
 
-- **Gamma mids ≠ executable asks.** Shadow edges are upper bounds; the live
-  order uses the detector's price with FOK (fills entirely at that price or
-  not at all), but a full order-book re-quote before ordering is not built.
-- **In-play sports noise** dominates the top-volume universe; use the
-  category denylist.
-- **UMA resolution risk**: a "resolved" market can be disputed; near-
-  resolution filtering reduces but does not eliminate this.
-- **Single venue**: all exposure is on one platform's CLOB + one L2.
-- **No balance/allowance preflight**: an underfunded wallet fails at order
-  time (recorded honestly), not before.
+| Goal | Action |
+|---|---|
+| Stop this module | Pause on `/modules`, or `touch logs/.pause_polymarket` |
+| No live orders, keep recording | `live_execution_enabled=false` |
+| Stop everything | Kill switch (`docs/runbook.md`) |
+
+A decimal comma in a setting stops the cycles until it is corrected: write `0.05`.
+
+## 8. Limits
+
+- A resolved market can still be disputed.
+- All money is on one platform and one chain.
+- Balance and approvals are not checked before an order.

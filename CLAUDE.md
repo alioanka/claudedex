@@ -1,145 +1,171 @@
 # ClaudeDex Trading Bot
-Multi-strategy crypto trading bot. Each strategy runs as an independent subprocess managed by `main.py`; each can be enabled/disabled via `.env` flags.
+Multi-strategy crypto bot. `main.py` runs every enabled module as its own subprocess;
+modules share one Postgres database and signal each other through flag files in `logs/`.
+Everything trades on paper until the steps under "Going LIVE" are done.
+
+No strategy here has proven that it makes money. The table says what the data shows.
+
 ## Modules
-Enable flags follow the pattern `<MODULE>_MODULE_ENABLED` in `.env` (see `main.py` for the authoritative list). Default state is DISABLED unless noted.
+Enable flag: `<MODULE>_MODULE_ENABLED` in `.env`; `main.py` is the authoritative list.
+On by default: DASHBOARD, CAPITAL_GUARD, and DEX when run in Docker. Each
+`modules/<dir>/CLAUDE.md` has the details. Entry point: `modules/<dir>/main_<name>.py`.
 
-### Trading modules
-| Module | Dir | Entry | Verdict |
+### Trading
+| Module | Dir | What it does | Evidence and limits |
 |---|---|---|---|
-| DEX | `modules/dex_trading/` | `main_dex.py` | AMBER → GREEN candidate (P1-04 pool_engine sweep closed in a21ec41); default ON in docker-compose |
-| ARBITRAGE | `modules/arbitrage/` | `main_arbitrage.py` | AMBER → GREEN candidate (spatial; triangular path explicitly gated by atomic-receiver contract — scope cut, not defect) |
-| SOLANA | `modules/solana_trading/` | `main_solana.py` | AMBER → GREEN candidate (Jupiter spot; MB-15 Drift is a toggleable feature, not a blocker) |
-| SNIPER | `modules/sniper/` | `main_sniper.py` | AMBER → GREEN candidate (Phase 2 WSS volume = 2.6× polling over 22h/87k trades; per-event latency unverifiable under getTransaction commitment wait; pre-LIVE fixes shipped — active-positions cap + Jupiter quote price fallback + block_time_anchored DB propagation + LIVE-mode safety-filter startup guard; final step: flip safety_check_enabled=true in DB) |
-| FUTURES | `modules/futures_trading/` | `main_futures.py` | AMBER → GREEN candidate (Bybit V5 surface complete; reconcile + position normalizer + restart-cap detection shipped) |
-| AI | `modules/ai_analysis/` | `main_ai.py` | AMBER → GREEN candidate (executor delegation + secrets + prompt-injection sanitization closed) |
-| COPY_TRADING | `modules/copy_trading/` | `main_copy.py` | AMBER → GREEN candidate (MB-22..MB-25, BaseModule conversion, pool_engine + secrets all closed) |
-| STAT_ARB | `modules/stat_arb/` | `main_stat_arb.py` | SHADOW-FIRST statistical pairs mean-reversion on liquid USDT perps (Bybit via ccxt); only expansion-wave module with a WIRED live order path — gated behind shadow_mode=false AND live_execution_enabled=true AND should_skip_live AND RiskManager; hard z-stop is the tail-risk control; mig 132 |
-| POLYMARKET | `modules/polymarket/` | `main_polymarket.py` | SHADOW-FIRST prediction markets (Gamma API read-only; YES+NO<1 arb + momentum signals recorded simulated; LIVE CLOB gated OFF behind shadow_mode=false AND live_execution_enabled=true AND should_skip_live AND RiskManager; mig 101) |
+| DEX | `dex_trading` | Young tokens on EVM DEXes, engine in `core/engine.py` | 58 paper closes up to 2026-07-09 averaged -0.07% before costs: no edge shown. LIVE only on V2-style pools quoted in the native coin |
+| FUTURES | `futures_trading` | Daily trend plus funding carry on USDT perps (Binance or Bybit) | Best candidate, unproven. Replay out of sample: 144 trades, PF 1.78, Sharpe 1.54, but about 70% of the profit comes from five trades, the symbols are survivors, and that period was looked at repeatedly. The older engine lost on paper (691 trades, PF 0.55) |
+| SOLANA | `solana_trading` | Momentum on Jupiter tokens, new pump.fun tokens | The older engine lost: 754 closes, PF 0.65. The rewritten one has no results yet |
+| SNIPER | `sniper` | Fresh Solana pools with safety gates; no EVM | No trade yet |
+| ARBITRAGE | `arbitrage` | V2-pool arbitrage with a flash-loan receiver contract | Expected edge about zero or negative (median about -97 bps on Ethereum). Solana only observes |
+| COPY_TRADING | `copy_trading` | Mirrors approved leader wallets, EVM and Solana | No copies in production yet, so no evidence |
+| AI | `ai_analysis` | News sentiment through an LLM, traded on perps | 2 closed paper trades |
+| POLYMARKET | `polymarket` | Pair arbitrage from real order books; momentum is advice only | 1,708 momentum signals, 0 arbitrages; the old outcome marks ignored costs |
+| OPTIONS_VOL | `options_vol` | Deribit BTC/ETH hedge advice | Costs premium by design. No order code |
 
-### Advisory / meta layers (zero order paths unless noted)
-| Module | Dir | Entry | Verdict |
-|---|---|---|---|
-| DASHBOARD | `modules/dashboard/` | `main_dashboard.py` | AMBER → GREEN candidate (security + operational P0s + reconcile-state surface + RESTART OVER-CAP banner); default ENABLED |
-| ADVISOR | `modules/advisor/` | `main_advisor.py` | ADVICE-ONLY, no trade execution (Wave-20+; CRYPTO/US/BIST/FX/Midas signals) |
-| META_CONTROLLER | `modules/meta_controller/` | `main_meta_controller.py` | ADVISORY-BY-DEFAULT self-deciding layer: scores rolling DRY+LIVE performance, writes ACTIVATE/KEEP/PAUSE to `meta_decisions`; autopilot gated behind DB `meta_autopilot_enabled=false`, and when enabled only writes/clears `logs/.pause_<module>` (never killswitch, never trades); migs 112-113 |
-| ORCHESTRATOR_AI | `modules/orchestrator_ai/` | `main_orchestrator_ai.py` | ADVISORY-ONLY: scores DRY_RUN performance, writes to_live/to_dry/hold recommendations to `orchestrator_recommendations`; operator approves explicitly; no health server (DB heartbeats) |
-| PORTFOLIO_ALLOCATOR | `modules/portfolio_allocator/` | `main_portfolio_allocator.py` | ADVISORY-ONLY: per-module capital-allocation proposals (`portfolio_allocations`, fractional-Kelly, 5-40% bounds, 10% reserve); no feedback loop auto-executes them; no health server |
-| REGIME_ALLOCATOR | `modules/regime_allocator/` | `main_regime_allocator.py` | ADVISORY-ONLY: vol-regime classification (Binance/Bybit free klines) + per-module weight proposals to `regime_allocation_proposals`; migs 118-119 |
-| SENTINEL | `modules/sentinel/` | `main_sentinel.py` | ADVISORY-BY-DEFAULT minutes-scale anomaly watchdog (depeg, price divergence, silent module, full rejection, loss velocity, correlated drawdown → `sentinel_anomalies`); autopilot (`sentinel_autopilot_enabled=false`) can only write/clear its own `logs/.pause_<module>` files; mig 122 |
-| PARAM_TUNER | `modules/param_tuner/` | `main_param_tuner.py` | SHADOW-ONLY bandit knob-tuner: writes PROPOSALS to `param_proposals`; risk/leverage/live/secret keys hard-excluded; `auto_apply_enabled=false` default; counterfactual rewards = overfit risk, acceptance must be out-of-sample; mig 129 |
+Paper or simulation only, whatever the flags say:
+| Module | Dir | Evidence |
+|---|---|---|
+| TREND_DESK | `trend_desk` | Daily trend, momentum and carry book. Sharpe 0.98 out of sample, but chosen after seeing that data; deflated Sharpe 0.30 to 0.72, flat in 2026 |
+| STAT_ARB | `stat_arb` | Parked. Loses to its costs in five years of data (`research/RESULTS.md`) |
+| BASIS_DESK | `basis_desk` | Funding and basis carry advice, live legs not built |
+| CLMM_LP | `clmm_lp` | Simulated liquidity ranges against a HODL benchmark, no mint code |
+| YIELD_TREASURY | `yield_treasury` | Idle-capital advice, deposit path not built |
+| INTENT_SOLVER | `intent_solver` | Parked scaffold. The CoW API answered 403 to every production call: leave it off |
 
-### Observability / data / scaffold modules (default OFF, no order paths)
-| Module | Dir | Entry | Verdict |
-|---|---|---|---|
-| EXECUTION_QUALITY | `modules/execution_quality/` | `main_execution_quality.py` | Read-only TCA: quoted-vs-realized cost decomposition per trade + per-module scorecards (`tca_trade_costs`, `tca_scorecards`); mig 120 |
-| TREASURY | `modules/treasury/` | `main_treasury.py` | Phase-1 OBSERVE-ONLY wallet/gas/inventory monitor (`treasury_snapshots`); never signs/transfers; mig 121 |
-| MARKET_DATA_WAREHOUSE | `modules/market_data_warehouse/` | `main_market_data_warehouse.py` | OHLCV + funding-rate archive from free sources (`market_candles`, `market_series`); pure data; mig 123 |
-| CATALYST_CALENDAR | `modules/catalyst_calendar/` | `main_catalyst_calendar.py` | Forward-catalyst feed: unlocks (DefiLlama), listings (Binance CMS), macro dates (`catalysts`); static macro list EXPIRES 2026-12-31; mig 124 |
-| OPTIONS_VOL | `modules/options_vol/` | `main_options_vol.py` | Deribit BTC/ETH hedging ADVISOR (protective puts/collars, premium-capped, `options_vol_suggestions` simulated); BUY legs live-capable behind the full dual-flag gate chain, SELL legs hardcoded record-only; mig 125 |
-| YIELD_TREASURY | `modules/yield_treasury/` | `main_yield_treasury.py` | Idle-capital carry ADVISOR (`yield_treasury_advice`); live deposit path NOT BUILT (`live_deposit_path_not_built` even with all flags open); honest low upside vs smart-contract risk; mig 126 |
-| EXECUTION_GATEWAY | `modules/execution_gateway/` | `main_execution_gateway.py` | MEV-aware EVM send-policy LIBRARY (private order flow + public fallback, nonce/gas policy, kill-switch at send boundary); never originates trades, never holds keys; no module wired to it yet; mig 127 |
-| CLMM_LP | `modules/clmm_lp/` | `main_clmm_lp.py` | SHADOW-ONLY concentrated-liquidity LP proposer (`clmm_shadow_positions`, net-of-IL APR); no mint/rebalance/burn code in v1 (`live_path_not_implemented`); IL/toxic-flow caveats — deferred until TCA proves quality; mig 128 |
-| INTENT_SOLVER | `modules/intent_solver/` | `main_intent_solver.py` | PARKED scaffold (doc verdict: PARK IT): records simulated CoW/UniswapX fill opportunities (`intent_fill_opportunities`); ZERO live code — flags are documented no-ops; mig 130 |
-| BASIS_DESK | `modules/basis_desk/` | `main_basis_desk.py` | Delta-neutral funding/basis carry ADVISOR (Bybit+Binance, full hedged-structure costing, `basis_carry_suggestions` simulated); live two-leg wiring intentionally not implemented; mig 131 |
-| SMART_MONEY | `modules/smart_money/` | `main_smart_money.py` | Read-only on-chain smart-money flow scorer (forward-return wallet scores, no-look-ahead; `smart_money_signals` advisory); EVM only in v1; zero broadcast code; mig 133 |
+### Safety, advice and data (no orders)
+| Module | Dir | Role |
+|---|---|---|
+| DASHBOARD | `dashboard` | Web UI and API, Telegram commands |
+| CAPITAL_GUARD | `capital_guard` | Loss breaker over all modules, edge verdict per module. Without it no LIVE entry passes |
+| ORCHESTRATOR_AI | `orchestrator_ai` | Paper-to-live advice, and the per-module daily loss breaker |
+| PORTFOLIO_ALLOCATOR, REGIME_ALLOCATOR | same names | Capital-split proposals, approved by hand |
+| META_CONTROLLER, SENTINEL | same names | Performance scores and anomaly alerts. Autopilots (off) can only pause modules |
+| PARAM_TUNER | `param_tuner` | Setting proposals; auto-apply off, risk and live keys excluded |
+| ADVISOR | `advisor` | Advice on crypto, US, BIST, FX and Turkish funds |
+| EXECUTION_QUALITY | `execution_quality` | Trade cost analysis |
+| TREASURY | `treasury` | Wallet and gas balances, never signs |
+| MARKET_DATA_WAREHOUSE | `market_data_warehouse` | Candle archive; nothing reads it yet |
+| CATALYST_CALENDAR | `catalyst_calendar` | Unlocks, listings, macro dates; the static macro list ends 2027-12-31 |
+| EXECUTION_GATEWAY | `execution_gateway` | EVM send-policy library, no caller yet |
+| SMART_MONEY | `smart_money` | Wallet flow scores, EVM only |
 
-`modules/backtest_replay/` is not a subprocess — it is invoked synchronously via the dashboard `POST /api/backtest/replay` (read-only counterfactual replay).
+`modules/backtest_replay` has no process; the dashboard calls it.
 
-Each module has its own `CLAUDE.md` with entry point, config keys, kill-switch paths, log location, and risk-gate hooks.
-## Health-port map
-`/health` = liveness, `/status` = stats. `*` = probe-only default (no bound server; dashboard falls back to DB heartbeats). `orchestrator_ai` and `portfolio_allocator` bind no health server. Override env pattern: `<MODULE>_HEALTH_PORT`. Only 8080 is published by docker-compose — probe the rest from inside the container.
+## Ports
+`/health` and `/status` on each port (futures and solana: `/health` and `/stats`). Compose publishes only 8080, on 127.0.0.1. Probe
+the rest inside the container. Override with `<MODULE>_HEALTH_PORT` (dashboard:
+`DASHBOARD_PORT`, copy trading: `COPYTRADING_HEALTH_PORT`).
 
-| Port | Module | Port | Module |
-|---|---|---|---|
-| 8080 | dashboard | 8093 | treasury |
-| 8081 | futures | 8094 | sentinel |
-| 8082 | solana | 8095 | market_data_warehouse |
-| 8083 | sniper* | 8096 | catalyst_calendar |
-| 8084 | arbitrage* | 8097 | options_vol |
-| 8085 | dex | 8098 | yield_treasury |
-| 8086 | advisor | 8099 | execution_gateway |
-| 8087 | ai* | 8100 | clmm_lp |
-| 8088 | copy_trading* | 8101 | param_tuner |
-| 8089 | polymarket | 8102 | intent_solver |
-| 8090 | meta_controller | 8103 | basis_desk |
-| 8091 | regime_allocator | 8104 | stat_arb |
-| 8092 | execution_quality | 8105 | smart_money |
-## Run flows
-Run-from-CLI: `python main.py` launches every module whose `*_MODULE_ENABLED=true` flag in `.env` as a subprocess. Each subprocess writes to its own `logs/<module>/` directory.
+| Port | Module | Port | Module | Port | Module |
+|---|---|---|---|---|---|
+| 8080 | dashboard | 8090 | meta_controller | 8100 | clmm_lp |
+| 8081 | futures | 8091 | regime_allocator | 8101 | param_tuner |
+| 8082 | solana | 8092 | execution_quality | 8102 | intent_solver |
+| 8083 | sniper (no server) | 8093 | treasury | 8103 | basis_desk |
+| 8084 | arbitrage | 8094 | sentinel | 8104 | stat_arb |
+| 8085 | dex | 8095 | market_data_warehouse | 8105 | smart_money |
+| 8086 | advisor | 8096 | catalyst_calendar | 8106 | orchestrator_ai |
+| 8087 | ai (no server) | 8097 | options_vol | 8107 | portfolio_allocator |
+| 8088 | copy_trading | 8098 | yield_treasury | 8108 | trend_desk |
+| 8089 | polymarket | 8099 | execution_gateway | 8109 | capital_guard |
 
-Run-from-dashboard: the dashboard runs independently on port 8080 and does NOT require trading modules to be running. Authenticate at `/login`, then use per-module enable/disable/pause controls under `/modules`. Emergency-stop button at the top of every page hits `/api/bot/emergency-exit`.
+Sniper and AI report through heartbeat rows in the database. The dex, futures and solana
+ports can close positions and have no login: keep them on loopback.
+
+## Running it
+- Docker: `docker compose up -d --build`. First start and updates: `docs/DEPLOYMENT_GUIDE.md`.
+- Without Docker: `python scripts/migrate_database.py`, then `python main.py`.
+- Tests: `python -m pytest tests -q`. Those marked `requires_db` skip without a Postgres server.
+- `main.py` restarts a dead module after 5, 15, 60, 300 and 900 seconds, then keeps trying, and
+  restarts one whose event loop hangs for `ORCHESTRATOR_HANG_SECONDS` (900).
+- `touch logs/.restart_<key>` restarts one module. The key is the `module_key` in `main.py`.
+- Logs: `logs/<module>/`, plus `logs/orchestrator.log`.
+- Settings live in the table `config_settings`, edited on the dashboard. `.env` holds enable
+  flags, ports and the paper/live switch. Credentials are stored encrypted in `secure_credentials`.
+
 ## Safety primitives
-- `core/dry_run.py` — `should_skip_live(module_dry_run, *, module, account)` returns `True` iff module DRY_RUN is set, the global kill switch is set, or the module is paused via `logs/.pause_<module>`.
-- `logs/.killswitch` — flag file written by `scripts/emergency_stop.py` or the dashboard's `/api/bot/emergency-exit`. Polled by every BaseModule subprocess via `core.dry_run.start_killswitch_poller`.
-- `core/risk_manager.py` — `RiskManager.validate_trade(token, amount)`. Called by ARB, AI, SOLANA (entry-only), and COPY_TRADING (BUY-only) execution paths before broadcast. FUTURES has its own `FuturesRiskManager.validate_new_position`.
-- `config/pool_engine.py` — `PoolEngine.get_endpoint(provider_type)` is the single source of RPC URLs across all on-chain modules.
-## Wave-13 status (2026-05-30)
-| Module | Wave-13 changes |
-|---|---|
-| DEX | AMBER→GREEN: BUG P0 scoring fixed (vol/liq threshold 2.0→0.05, was blocking 100% of candidates); ML ensemble wired (artifacts needed); auto-retrain loop fixed; EVM chain discovery strategy-4 added. Mig 036 seeds min_vol_liq_ratio + ml_retrain keys. |
-| ARBITRAGE | AMBER→GREEN: -10005bps bug fixed (19/31 pairs had wrong direction, WETH borrow vs non-WETH token — now 22 valid pairs). Pair-direction runtime guard added. |
-| SOLANA | AMBER→GREEN: datetime tz crash fixed in _save_trade_to_db; pnl_pct clamped to [-100,2000]% at write. Mig 034 alters timestamps to TIMESTAMPTZ. |
-| SNIPER | AMBER→GREEN: absurd PnL bug fixed (USD/native unit mismatch in monitor); WSS 429 detection + RPC rotation. Mig 037 adds compound index + max_hold_minutes seed. Wave-13 PM: RiskManager wired (entry-only, fail-soft). |
-| FUTURES | AMBER→GREEN: volume gate demoted to diagnostic-only (was blocking 100% of signals at 0.80x threshold vs live 0.17-0.76x range); log noise fixed; testnet log clarified. |
-| AI | AMBER→GREEN: Claude model 404 fixed (haiku-latest→sonnet-20241022, now DB-configurable); dead news source dropped; confidence threshold lowered 0.50→0.35 to match observed signal distribution. |
-| COPY_TRADING | AMBER→GREEN: Solana wallet derived from PK at executor source (was None → Jupiter 400); EVM V3+aggregator + Solana Orca/Meteora detection added (was missing 22 method IDs and 11 DEX programs). |
-| DASHBOARD | AMBER→GREEN: DEX ml_source badge + ensemble version; copy probation/exposure knobs; AI model IDs + confidence decimal fix + health badge; pool fallback tier badge. |
-| INFRA | AMBER→GREEN: pool_engine anti-starvation fallback + exp backoff; secrets_manager idempotent re-init; migration 035 seeds Solana/BASE/FANTOM public RPC fallbacks. |
-## Recovery wave addendum (2026-06-11)
-Salvage/repair wave on top of Waves 14-25: sniper revival baseline (mig 089), futures FUT-RM-27 per-symbol tiering + rolling gate (mig 088), copy leader lifecycle (mig 092), arbitrage economics gates (LIVE execution default OFF behind `live_execution_enabled`), Solana pump.fun LIVE gating via `should_skip_live` + `pumpfun_live_enabled` knob (mig 096), Solana PriceValidator wired into `_get_token_price`, DEX week-1 tuning seeds + DB-first exit watchdog — watchdog closes are DRY_RUN-only (mig 095), dashboard per-module runtime-status endpoint + honest runtime badges, advisor Fonoloji activation auto-prefer (mig 083). Stale-worktree clobber from 0cb4c3a repaired in 46092cd. Note: migration numbers 084-087, 090-091, 093-094 are intentionally unused; `min_net_spread_bps_<chain>` / `live_execution_enabled` arb keys have no seed migration yet (code defaults are fail-safe OFF).
-## Enhancement wave 2 addendum (2026-06-11)
-DEX entry-side tunables consumed (`trading.max_trades_per_day` + `chain_weights`; position SL/TP now read DB `risk_management.stop_loss_pct`/`take_profit_pct`). Dashboard pause writes the SHORT engine key (`logs/.pause_<short>`); `/api/trades/history` scoped to DEX legacy `trades` table, fail-soft. Arbitrage econ-gate seeds shipped in mig 097 (closes the "no seed migration yet" note above). Solana mig 100 drops the dead `('solana_pumpfun','enabled')` row with a guarded operator-intent copy. NEW POLYMARKET module (mig 101). NEW default-OFF strategies, both seeded by mig 102: futures funding-carry v2 (`futures_funding_carry_enabled`, entries route through `_open_position` so every risk gate incl. `validate_new_position` applies) and AI cross-source confirmation (`ai_confirmation_signal_enabled`, filter-only — can only skip entries, never adds them; pure tape math, no LLM spend). Health-port map: 8080 dashboard, 8081 futures, 8082 solana, 8083 sniper*, 8084 arbitrage*, 8085 dex, 8086 advisor, 8087 ai*, 8088 copy_trading*, 8089 polymarket (*probe-only defaults — those modules bind no health server; dashboard falls back to DB heartbeats). COPYTRADING probe default moved 8085→8088 (was colliding with DEX); AI probe default moved 8086→8087 (was colliding with advisor).
-## Live-readiness wave addendum (2026-06-12)
-Live-flip hardening across all trading modules (migs 103-113; 114 intentionally unused; all new seeds preserve DRY_RUN-safe defaults — no live-execution flag defaults to true). DEX: LIVE entry/exit path made real (RiskManager.validate_trade fail-closed at broadcast, kill-switch/pause at the broadcast boundary, native-unit orders, DRY_RUN plumbing wired — flipping to LIVE was previously a silent no-op; knobs in mig 105; manual close routes through on-chain sell). SOLANA: late-confirmation rescue window (mig 106) + Drift risk-gate tuple bug fixed (gate always passed). SNIPER: LIVE Solana sends confirmed before booking, restart reconcile + exit-retry backoff (mig 107), failed partial-take no longer mutates position state, EVM leg quoted amount_out + approve-before-sell. ARBITRAGE: tx receipt confirmed before booking LIVE fills — reverted = gas burnt, not profit (mig 108); shadow/killswitch gates enforced in solana_engine. FUTURES: close-path honesty — never paper-close LIVE positions while orders are blocked (mig 109); ccxt open_long/open_short fix. COPY: execution tunables + durable idempotency + EVM exit mirroring + BUY-only caps (mig 110). AI: legacy-path LLM budget gate (core/llm_budget.try_consume) + per-trade notional ceiling (mig 111). NEW META_CONTROLLER module (migs 112-113, see table). Dashboard v4: control-center page (`/api/control-center/overview`, `/api/performance/cross-module`, `/api/meta/decisions`) + advisor sim performance panel (`/api/advisor/performance`, migs 103-104). Health port 8090 = meta_controller (extends the wave-2 port map).
-## Module-expansion wave addendum (2026-06-13)
-Sixteen new default-OFF subprocess modules registered in `main.py` (flags in `.env`, all `false`), migs 118-133 (+ mig 135 copy-trading v3 discovery/shadow-sim; 114-117 and 134 intentionally unused). Two groups: advisory/meta (regime_allocator migs 118-119, sentinel 122, param_tuner 129) and observability/data/strategy (execution_quality 120, treasury 121, market_data_warehouse 123, catalyst_calendar 124, options_vol 125, yield_treasury 126, execution_gateway 127, clmm_lp 128, intent_solver 130, basis_desk 131, stat_arb 132, smart_money 133). Design invariants verified against code 2026-06-13 (zero doc drift found): every module polls `logs/.killswitch` + `logs/.pause_<module>`; no seed flips any live flag to true; modules with a live concept use the dual-flag chain (`shadow_mode=true` AND `live_execution_enabled=false` defaults) + `should_skip_live` + RiskManager. Live-capability honesty: only STAT_ARB has a wired live order path (gated OFF); OPTIONS_VOL BUY legs are live-capable behind the full chain (SELL legs record-only); CLMM_LP/BASIS_DESK/YIELD_TREASURY terminate in `live_path_not_implemented`-class skip reasons even with all gates open; INTENT_SOLVER is a parked scaffold with zero live code; the rest are read-only. Actuation honesty: sentinel + meta_controller autopilots (both default OFF in DB) can only write/clear pause files; param_tuner auto-apply (default OFF) can only change whitelisted non-risk config keys. Health ports 8091-8105 extend the map (full table above). Skeptical carry-notes from the research docs stand: clmm_lp and yield_treasury have low/negative expected edge until TCA + HODL-benchmark accounting prove otherwise; param_tuner counterfactual rewards overfit in shadow; intent_solver is documented to explain why NOT to build it.
-## Wave-F5 addendum (2026-07-06)
-Repair wave for the operator's 11 reported issues (root-cause reports: `docs/agents/wave-f5/01..08`; closure report: `docs/agents/wave-f5/00_WAVE_F5_FINAL_REPORT.md`). Migrations 137-144, all idempotent, no live/paid flag flipped to true (the only activations: copy discovery + shadow-sim — non-trading, mig 141 conditional — and the AI confirmation FILTER, mig 139, which can only skip entries).
-- **ORCHESTRATOR (RC-D1)**: `main.py` restart-budget reset hoisted out of `restart()` so the permanent-failure latch self-heals after 1h; NEW operator flag `logs/.restart_<module>` (polled 5s by `_restart_flag_monitor`) clears the latch + budget and forces a restart — same flag-file IPC as killswitch/pause. This is what left DEX dead for 20 days.
-- **ARBITRAGE**: HTTP 401/403 during quoting now routes to `_handle_rpc_infra_failure` (endpoint rotation + hourly WARN + `rpc_health` in runtime stats, host-only) instead of poisoning the liquidity blacklist; mig 142 shrinks default `flash_loan_amount` 10→1 ETH + price-impact pre-filter + periodic RPC re-resolve. **Verdict downgraded GREEN-candidate → AMBER/SHADOW**: executable legs are V2-only vs a ~65bps+ cost floor against 1-30bps real divergence — expected edge ≈ 0 until a V3 receiver leg ships; judge by the hourly `SPREAD DISTRIBUTION` log line.
-- **FUTURES**: mig 139 geometry/gate seeds — `atr_tp_rr_ratio` 2.0→1.0 (TP1 was unreachable: 0 TP exits in 691 trades, PF 0.55), trailing arm at +0.75%, rolling gate 48h/0.48, `min_signal_score` 4, HARD `min_volume_ratio` 0.25, `blocked_entry_hours_utc` 3-5, `short_min_rsi` 35. Tuning needs 2+ weeks fresh DRY_RUN before judging.
-- **AI**: SHORT `profit_loss` sign fixed at the close path (side-aware) + idempotent recompute backfill in mig 139; `core/llm_budget` daily cap 25→150 with per-module reservations (ai=40, kap=30) and an advisor ceiling (60); CryptoCompare key-gated (401 spam); per-signal position cap; A6 exit geometry (SL -2 / TP 2.5 / 48h).
-- **SOLANA**: fake-PnL chain closed — scan/entry prices route through PriceValidator, hard price jumps quorum-gated via cross-source corroboration, poisoned historical trades tagged `metadata.excluded` (mig 140A, kept for audit) instead of pinning +2000% wins.
-- **SNIPER**: self-healing Solana listener (`_startup_supervisor` re-resolves via pool_engine with backoff; `listener_status=rpc_auth_failed` surfaced loudly — it had been a silent zombie for 20 days); multi-key Helius rotation in listener + safety checker; hard tuning in mig 140B (liquidity 25k, taxes 5%, safety 70, size 0.05 SOL, 25-position cap, ...); NEW entry-only `sniper_max_daily_loss_usd` + `sniper_entry_cooldown_seconds`; trades-page filter JS crash fixed. Needs real Helius keys to detect anything.
-- **COPY_TRADING**: discovery revival — mig 141 conditionally activates discovery + shadow sim (both non-trading; live copy still needs operator approval), cross-sweep fee-payer accumulation, per-key Helius daily budget + 429 key rotation, per-source diagnostics with honest fallback marking, `smart_money_scores` as an EVM candidate source; AI-Trader adaptations (shadow MTM, crowding penalty, leader holdings reconcile — advisory only).
-- **POLYMARKET**: mig 137 signal-quality knobs (liquidity floor, too-good-to-be-true edge cap, flip cooldown, real `new_market` age check) + forward-outcome tracking (`polymarket_price_snapshots`, `polymarket_signal_outcomes`, LATE-marked); dedicated `/polymarket/*` dashboard pages incl. outcome-horizon scorecard; the DEX-token `RiskManager.validate_trade` call (which ran honeypot analysis on CLOB token ids) is REPLACED by polymarket-native exposure caps (`_validate_risk`, fail-closed) — the shadow_mode + live_execution_enabled + should_skip_live chain is unchanged. Shadow-first: no live consideration until the outcome scorecard proves edge.
-- **ADVISOR**: midas `await` bug (killed all fund advice), per-channel sim-cap no longer blocks PUBLISHING advice, NaN-safe JSON + mig 138 NaN row cleanup, Fonoloji HTTP-451 circuit breaker + BIST source swap (borsapy baked into image), curated `bist50` universe default, KAP bounded re-queue of budget-starved UNCLASSIFIED stamps, scheme-aware sliding session cookie.
-- **INTEL/OPS**: treasury secrets init, intent_solver browser UA + hourly dead-source backoff + mig 143 poll 60s→3600s (it 403-hammered CoW 28k times), param_tuner retargeted at knobs that actually close trades (futures/solana, mig 143 — shadow posture unchanged), basis_desk per-cycle venue summaries, smart_money hourly WARN when eth_getLogs is blocked, dashboard `_aux_runtime_spec` restored (all 16 intel/ops panels read UNKNOWN).
-- **MULTI-KEY ROTATION (operator request)**: numbered env/secrets pattern `HELIUS_API_KEY[_2..9]`, `ETHERSCAN_API_KEY[_N]`, `BIRDEYE_API_KEY[_N]`, `<CHAIN>_RPC_URL[_N]` — every slot registers as its own rotating pool_engine endpoint; new accessors `get_api_key()` (rotated key + endpoint id) + `report_key_success/rate_limit/failure`; consumed by copy, sniper, discovery. Mig 144 adds the `BIRDEYE_API` provider type for the dashboard dropdown. Operator setup: `docs/RPC_API_KEYS_GUIDE.md` (3-4 Helius, 2 Etherscan, 2 Alchemy, 1-2 Infura, 1 Birdeye free accounts).
-- **DASHBOARD IA**: home is `/control-center` (`/`, `/full-dashboard` 302 there); `/modules` is the single module-control hub (`/module-control`, `/pro-controls` 302); `/proposals` merges orchestrator + allocation inboxes; `/global-settings` retired into typed `/config/<type>` editors; DEX gets the standard 5-page set with legacy aliases 302 to `/dex/*`; orphan templates + legacy `monitoring/dashboard.py` deleted. Full redirect table: `docs/dashboards.md`.
-- **PM verification pass (this wave's gate)**: migrations 137-144 audited (idempotent, no collisions, BEGIN/COMMIT balanced, no unintended flag flips); all changed files compile; no duplicate method defs in `enhanced_dashboard.py`; api-key leak fixes: sniper listener URL slices (`_redact_url`) and arbitrage RPC-infra error strings (`_redact_rpc_error`).
-## Wave-F6 addendum (2026-07-10)
-Adjudication + repair wave against an external GPT-5.6 audit (full ruling: `docs/agents/wave-f6/06_gpt56_adjudication.md`; root-cause reports `01..05`; closure report `docs/agents/wave-f6/00_WAVE_F6_FINAL_REPORT.md`). Migrations 147-150, all idempotent, no live/paid flag flipped to true. The ONLY activations: `copy_auto_discovery_enabled` + `copy_shadow_sim_enabled` (mig 149, both non-trading — read-only discovery + paper shadow sim).
-- **SECURITY (P0 cluster, adjudication #2/#4/#5)**: RBAC hardening. `auth/middleware.py` adds `require_operator` (ADMIN|OPERATOR) alongside `require_admin`, plus a global default-deny VIEWER **write-floor** in `auth_middleware_factory` (any mutating method — POST/PUT/DELETE/PATCH — from a VIEWER session is 403'd regardless of per-route gate; only `/api/auth/change-password` + `/api/auth/logout` stay open to every role). Every mutating `enhanced_dashboard.py` route now carries an explicit `require_operator`/`require_admin` gate (sensitive-config + emergency-exit + user-mgmt = admin; trading ops + settings = operator). `auth/route_authz.py` runs a startup self-test that WARNs any ungated mutating route (module_routes/test_runner routes intentionally rely on the write-floor). CORS: the wildcard-with-credentials default is replaced by the `DASHBOARD_CORS_ORIGINS` allowlist (same env the Socket.IO layer uses; never `*`+credentials). Session-expired XHR now 401→`/login` redirect. **Operator lock-out note**: the sole account-bootstrap path (`scripts/init_auth.py`) creates role `admin`; `create_user`/`api_create_user` default new accounts to `viewer`. If your primary account is somehow a viewer you would be write-locked — verify + fix SQL in the final report.
-- **RATE-LIMITING (adjudication #12, report 01)**: root cause = ONE real Helius account behind five endpoint NAMES. `config/pool_engine.py` now dedups endpoints by embedded account key (`_dedup_endpoints_by_key`, keeps first per distinct key, in-memory only — DB rows untouched) and logs `HELIUS_API: N distinct key(s) across M endpoint name(s)` at startup. copy's daily Helius budget (`discovery_v3._helius_key_count`) counts by the same distinct-account fingerprint (was multiplying budget 5× against one quota). Cadence cuts in mig 149: `copy_helius_rps` 8→2, `copy_poll_interval_s` 15→30. **The fix is honesty + load reduction only — real headroom needs distinct extra Helius accounts.**
-- **COPY discovery revival (report 01/04)**: the Wave-F5 mig 141 conditional flip never matched the stored value, so discovery + shadow-sim were dead for weeks (operator symptom: "discovery finds only my wallet, 0 copies"). Mig 149 sets both flags `true` UNCONDITIONALLY (both non-trading; live copy still needs operator approval + the full live gate chain).
-- **ARBITRAGE phantom-PnL repair (adjudication #11, report 02)**: the control-center's arbitrage PnL (+3250 all-time, 100% win, Sharpe 3.00) was 100% booked by the triangular DRY_RUN branch — gross quote-time spread, zero gas, ~2400× notional inflation (1 CRV mislabeled as 1 ETH), on a path that cannot execute live (MB-05 atomic-receiver guard). `triangular_engine.py` now books net-of-gas and self-tags DRY rows `metadata.excluded=true` at insert; mig 150 Part A back-tags pre-fix history (mirror of Solana mig-140A; rows kept for audit). **Verdict: PARK IT** — executable legs are V2-only vs a ~65bps cost floor against 1-30bps real divergence.
-- **CORE SAFETY (adjudication #6/#15)**: `RiskManager.validate_trade` + `calculate_position_size` switched off the nonexistent `wallet_manager.get_available_balance()` (which AttributeError'd → permanent veto on EVERY gated live entry) onto the fail-soft `self.get_available_balance()`. DEX contract-verification gate (`core/engine.py` `_final_safety_checks` step 6) made **DRY_RUN-aware**: warn-only in DRY_RUN (preserves paper data collection), fail-closed in LIVE; DB knob `trading.block_unverified_contracts` (mig 147, default true) overrides to warn-only in both modes. DEX win-counter double-count fixed (`successful_trades` was incremented at OPEN and again at profitable close → `successful > total`).
-- **KILL-SWITCH blind spots (adjudication #3)**: `start_killswitch_poller()` added to `main_futures.py`, `main_solana.py`, `main_ai.py` (were plain engines with no poller — `logs/.killswitch` could not stop their live writes). Poller is a per-process idempotent singleton; no double-start.
-- **SNIPER (report 03)**: mig 148 `sniper_bsr_fallback_mode` (default `skip_gate`) — a down Birdeye buy/sell-ratio source was rejecting 99.5% of candidates (Wave-13 100%-block class); now skips ONLY the BSR gate while all other safety gates run. Stale Wave-17 BSR gate comment corrected.
-- **SOLANA (report 03)**: entry prices route through cross-source corroboration; Drift driftpy env `KeyError` fixed + rate-limit RM-block downgraded to WARN.
-- **FUTURES (report 03)**: mig 150 Part B `max_hold_minutes` 240→480 — rr=1.0 (mig 139) still produced 0 take_profit exits in 3 days (17/37 closes hit the 240-min time limit before TP1). ONE geometry lever; judge after 2+ weeks fresh DRY_RUN.
-- **ADVISOR (report 04)**: Kronos forecaster synthesises OHLC from close-only klines before inference (was failing on close-only sources).
-- **HYGIENE**: deleted dead broken files — `trading/strategies/scalping copy.py` (SyntaxError:983, unimportable) and root `/main_dex.py` (diverged duplicate; `main.py:524` launches the `modules/dex_trading/` copy).
-- **PM verification pass (this wave's gate)**: migs 147-150 audited (unique numbers, no collision with 137-146, idempotent via ON CONFLICT / conditional UPDATE / guarded jsonb tag, transactions balanced or runner-wrapped, no live/paid flag flip — only the two non-trading copy activations); all changed Python compiles; AST duplicate-method scan clean on the multi-touched hotspots (`enhanced_dashboard.py`, `pool_engine.py`, `core/engine.py`, `core/risk_manager.py`, 3 mains); security lock-out traced (bootstrap = admin, auth self-service ungated, CORS allowlist correct); cross-agent seams verified (killswitch pollers idempotent, Helius dedup fingerprint consistent pool↔copy, VIEWER write-floor catches ungated module/test routes, mig-147 key name matches engine read). **Known residual follow-ups (NOT fixed this wave): DEX EVM pair discovery is collector-side (`data/collectors/dexscreener.py` — global Solana-dominated lists); `solana_trading` position-monitor ~40s poll wants 90-120s; Drift perp RiskManager needs a perp-appropriate liquidity gate.**
-## Wave-F7 addendum (2026-07-10)
-Smart RPC/API governor + per-module GPT-5.6 fix-completeness sweep. Migrations 151-152, idempotent, no live/paid flag flipped. Reports: `docs/agents/wave-f7/07_gpt56_per_module_fixes.md`; governor guide in `docs/RPC_API_KEYS_GUIDE.md` §8.
-- **SMART RPC/API GOVERNOR (operator ask: "if any module spams an RPC/API, limit + minimize it")**: NEW `config/rpc_governor.py` — self-regulating request management wired through the existing `pool_engine` seam (`get_endpoint`/`get_api_key`/`acquire_rate_limit`/`report_rate_limit`/`report_success`), so every current caller benefits without per-call-site edits. (1) **Per-(module,provider) attribution** — module inferred from the subprocess `sys.argv[0]`, overridable via `current_module` contextvar / `set_calling_module()` / optional `module=` kwarg; best-effort, never crashes a call. (2) **AIMD adaptive limiter** — each (module,provider) pair owns a token bucket; a 429 attributed to it halves its rps (floor `governor_min_rps` 0.2), a 20s clean window recovers +0.25/s to the provider ceiling → the module generating the most 429s decays fastest (auto-throttles the spammer, quiet modules keep speed). (3) **Spam clamp** — >10 req/s over 10s or >3000 method-weighted credits/min (enhanced-tx=100, getHealth=1) → hard-clamp + named WARN once/min. (4) **Execution priority** — 30% of each provider ceiling reserved for `priority='execution'/'quote'`; background scans draw from the 70% pool with a wait cap and can never rate-limit a live send. (5) **Request coalescing** — `pool.coalesce(key, factory, ttl)` shares one in-flight result among identical concurrent idempotent reads (primitive shipped + self-tested; smart_money/copy getLogs call-site adoption is a follow-up). (6) **Dashboard** — `/settings/rpc-api` Statistics tab shows per-module req/min, credits/min, 429-rate, current rps, ceiling, and green/yellow/red badge (each subprocess flushes `rpc_governor_status` every ~30s; `/api/rpc-pool/governor` read-only). mig 151 seeds knobs (`config_type='rpc_governor'`, `governor_enabled=true`; `false` reverts to the legacy shared bucket). Offline self-test: `python -m config.rpc_governor` (8 groups). **Honesty: the governor PACES + surfaces load and auto-strangles a spammer; it cannot create quota — sustained all-floor rates still mean the workload exceeds the accounts (add distinct provider accounts).**
-- **META-LAYER poison exclusion (orchestrator_ai + meta_controller)**: both were still SCORING `metadata.excluded=true` rows (Solana mig-140A poison + arbitrage mig-150A phantom) that prior waves excluded only from dashboards — the mechanical cause of "Solana to_live on negative PF". Shared `EXCLUDED_ROW_FILTER` across all 7 trade tables + paper-evidence caveat in every `to_live` reason.
-- **SENTINEL lifecycle (mig 152)**: anomalies had no terminal state (GPT's "retained critical record"). Added `resolved_at`/`acknowledged_at/by` + auto-resolve (`anomaly_auto_resolve_minutes`=240, rows kept for audit); `_window_pnl` now excludes phantom rows that were feeding loss-velocity.
-- **BACKTEST_REPLAY**: `flip_ts` was computed but never applied → counterfactual ≡ actual (delta always 0). Implemented the live-window haircut (`live_haircut_usd_per_trade`=0.5) + excluded-row filter.
-- **SOLANA Drift / FUTURES funding**: Drift's fake +12% DRY_RUN funding now tagged `simulated_funding:true` (verified log-only, never reaches `solana_trades`/scorecards); futures funding estimate was cosmetic — now debited from `net_pnl` for SIMULATED closes only (LIVE untouched; exchange settles real funding).
-- **DASHBOARD**: F6's promised control-center arbitrage-PnL reset was not actually delivered — the overview + cross-module series queries lacked the exclusion filter and still served the phantom +3250; fixed both.
-- **HYGIENE**: deleted duplicate `modules/solana_strategies/solana_config_manager.py` (zero importers; the live one is `modules/solana_trading/config/solana_config_manager.py`).
-- **Operator caveat**: futures DRY_RUN PF and the meta-layer scores will DROP after deploy — that is the honesty fixes working (phantom/poison PnL removed from the math), not a regression.
-- **Verdict counts (per-module report)**: module table — 15 already-fixed (prior waves), 6 fixed-F7, 4 false-positive-stale, 3 by-design, 3 roadmap, 2 recorded-open, 3 operator; nothing left both unfixed and unrecorded. Recorded follow-ups: governor STARVED-endpoint refusal for broadcasts, arbitrage per-page `/api/arbitrage/*` filters, sentinel ack route, copy LIVE-SELL min_out floor, Drift perp RM gate, solana monitor cadence, DEX chain-scoped EVM discovery (why DEX is still idle).
-## See also
-- Deployment from clean host: `docs/DEPLOYMENT_GUIDE.md`
-- Day-to-day operation: `docs/OPERATIONS_GUIDE.md`
-- One-screen module index: `docs/MODULE_CATALOG.md`
-- Module research/skeptic docs: `docs/agents/NEW_MODULE_IDEAS.md`, `docs/agents/NEW_STRATEGY_BACKLOG.md`
-- Phase 1 module audits: `docs/agents/reports/<MODULE>_*.md`
-- Wave-13 module reports: `docs/agents/wave13/agent_*.md`
-- Wave-14 backlog: `docs/agents/wave13/WAVE14_BACKLOG.md`
-- Master backlog: `docs/agents/MASTER_BACKLOG.md`
-- Multi-agent plan: `docs/agents/PLAN.md`
+- **Paper or live** (`core/dry_run.py`): a module trades live only if the environment
+  (`<MODULE>_DRY_RUN`, else `DRY_RUN`, default true) and the database row
+  `<module>_config.dry_run` both say false. Copy trading's row is in `copytrading_config`;
+  polymarket has no row by default, then `.env` alone decides. Read at start-up: restart after a change.
+- **Kill switch** `logs/.killswitch`: blocks every live broadcast at once. Clearing it means
+  deleting the file and restarting. It also stops real sells in dex, solana, sniper and
+  copy trading; futures and AI may still send reduce-only closes. The dashboard's Kill switch button
+  first asks futures, solana, dex, sniper and copy trading to close.
+- **Pause** `logs/.pause_<key>`: no new entries, exits go on. Keys: dex, futures, solana,
+  sniper, arbitrage, copy_trading, ai, polymarket, stat_arb, options_vol.
+- **Live gate** (`core/live_gate.py`): refuses LIVE entries while `logs/.entries_frozen` exists,
+  when the last good capital_guard check is older than 15 minutes, when the module's edge verdict
+  is NEGATIVE, or when the edge is unproven and `live_gate_config.allow_unproven_<module>` is not
+  true. An unreadable database refuses.
+- **Capital guard**: writes `logs/.entries_frozen` on a daily loss of 5%, a 7-day drawdown of 10%,
+  or 8 losses in a row, measured against `capital_guard.capital_base_usd`. The freeze ends at the
+  next UTC day; deleting the file releases it early; a file made by hand is never removed.
+- **Allocation guard** (`core/allocation_guard.py`): budget per module, per wallet group and in
+  total, for LIVE entries. 0 means no limit, and futures, sniper and arbitrage ship with 0.
+- **RiskManager** (`core/risk_manager.py`): `validate_trade(token, usd)` runs breakers, balance, the
+  gates above and token safety. Futures has `futures_risk_manager.py`; Polymarket has its own caps.
+- **RPC** (`config/pool_engine.py`, `config/rpc_governor.py`): the only source of endpoints and
+  rotating provider keys; slows a module that causes rate limits.
+- **LLM spend**: `core/llm_budget.py` caps calls per day across all modules.
+
+## Going LIVE
+One module at a time, smallest size first. Checklist: `docs/PHASE3_LIVE_READINESS.md`.
+1. Collect paper results until capital_guard gives a verdict (PROVEN needs 50 trades over 14 days
+   and a confidence interval above zero). NEGATIVE cannot be overridden.
+2. Set `capital_guard.capital_base_usd` to the money really at risk, and budgets in
+   `allocation_guard_config`. Set `ORCHESTRATOR_AI_MODULE_ENABLED=true` for the per-module breaker.
+3. Use a dedicated wallet or exchange sub-account with a small balance, and store its key on the
+   `/credentials` page.
+4. Set `<MODULE>_DRY_RUN=false` in `.env`, and `dry_run=false` on the module's settings page.
+5. Turn on the module's own switch: futures `entries_suppressed=false`; solana
+   `<strategy>_live_enabled`; sniper `sniper_live_enabled` with `safety_check_enabled`; arbitrage
+   `shadow_mode=false` and `live_execution_enabled=true` plus a receiver contract; AI
+   `direct_trading`; copy trading an approved leader; polymarket `shadow_mode=false` and
+   `live_execution_enabled=true`.
+6. If the edge is unproven and you accept that, set `live_gate_config.allow_unproven_<module>=true`.
+7. Restart, and check the LIVE badge and the first fills against the exchange or chain.
+
+Back out: pause the module, close its positions, then set `dry_run=true`. A module restarted on
+paper no longer manages its real positions.
+
+## Dashboard and security
+- Port 8080 listens on 127.0.0.1. Use `ssh -L 8080:127.0.0.1:8080 <server>`, a VPN or a TLS proxy
+  (then set `DASHBOARD_TRUSTED_PROXIES`). Setting `DASHBOARD_BIND=0.0.0.0` has no TLS.
+- Roles: a viewer only reads. An operator closes positions and edits ordinary settings. An admin alone
+  pauses, starts, stops, changes live or dry-run switches, guard settings, credentials and users.
+- Every state change needs the CSRF header. New mutating routes need `require_operator` or
+  `require_admin`. Settings go through `_write_setting`, which audits them.
+- Secrets: read them with `security/secrets_manager.py`; never log, commit or return them.
+- Numbers on pages are USD from `monitoring/module_stats.py`. Paper and live are never added
+  together, and rows tagged `metadata.excluded` never count. UI conventions: `docs/dashboards.md`.
+
+## Invariants for code changes
+- No default, migration or script turns on live trading, an autopilot or auto-apply.
+- An entry gate that cannot decide refuses. No gate may block the exit of a real position.
+- A real position is never closed on paper. Fills are booked from receipts or exchange answers.
+- Every live send calls `should_skip_live` right before it.
+- P&L includes fees, slippage, gas and funding. Unknown values stay null; nothing is invented.
+- Migrations are forward-only and safe to run twice. Never edit or renumber an applied one; the next
+  number is one above the highest file in `migrations/`.
+- `requirements.txt` is a hash lock compiled from `requirements.in`. Edit the `.in` file, then recompile.
+- Each behaviour fix gets a regression test in `tests/unit/`.
+
+## Pitfalls
+- `docker compose down -v` deletes the database. Use `docker compose stop` or `down`.
+- Column names differ per trade table. Reuse `monitoring/module_stats.py` or `_MODULE_QUERIES` in
+  `modules/orchestrator_ai/core/orchestrator_engine.py`.
+- Config types are not uniform: copy trading uses `copytrading_config`, several futures sections exist,
+  and the short key `ai` is `ai_analysis` for restarts.
+- Several API keys of one provider account share one quota.
+- `.encryption_key` decrypts every credential. Back it up apart from the database dumps.
+- Futures and AI on the same exchange account see each other's positions: use sub-accounts.
+- Good paper results are optimistic: no competition, no own market impact beyond the model.
+
+## More
+- `docs/DEPLOYMENT_GUIDE.md`, `docs/OPERATIONS_GUIDE.md`, `docs/runbook.md` (incidents)
+- `docs/MODULE_CATALOG.md` (tables and config types), `docs/engines.md`, `docs/logging.md`
+- `docs/PHASE3_LIVE_READINESS.md`, `docs/POLYMARKET_GUIDE.md`, `docs/RPC_API_KEYS_GUIDE.md`
+- `docs/security/CREDENTIAL_MANAGEMENT_GUIDE.md`, `docs/TELEGRAM_SETUP.md`
+- `docs/agents/wave-g/00_WAVE_G_REPORT.md` (latest changes), `docs/agents/WAVE_HISTORY.md`

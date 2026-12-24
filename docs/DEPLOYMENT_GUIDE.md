@@ -1,233 +1,129 @@
-# ClaudeDex Deployment Guide
+# Deployment guide
 
-End-to-end instructions for standing up the full stack from a clean host.
-Pairs with `docs/OPERATIONS_GUIDE.md` (day-to-day use), `docs/MODULE_CATALOG.md`
-(one-screen module index), `docs/deployment.md` (topology deep-dive),
-`docs/staging.md` (promotion workflow), and `docs/runbook.md` (incidents).
+From an empty Linux host to a running bot on paper. Daily use: `docs/OPERATIONS_GUIDE.md`.
+Incidents: `docs/runbook.md`. Commands run from the repository root.
 
-## 1. Prerequisites
+## 1. What you need
 
-- Linux host with Docker Engine + Docker Compose v2 (`docker compose`, not `docker-compose`).
-- ~4 GB RAM headroom for the bot container (compose caps it at `mem_limit: 4g`, `cpus: 3.0`) plus Postgres/Redis.
-- Outbound HTTPS (RPC providers, exchange APIs) — no inbound ports required except the dashboard.
-- Git checkout of the repo; all commands below run from the repo root.
+- Docker Engine with Compose v2, git, and about 8 GB of RAM. The bot container is limited to 6 GB
+  (`BOT_MEM_LIMIT` in `.env`) and 3 CPUs.
+- Outbound HTTPS. No inbound port: the dashboard listens on 127.0.0.1 only.
 
-The stack is three containers (`docker-compose.yml`):
-
-| Service | Image | Ports published |
+| Container | Image | Published on the host |
 |---|---|---|
-| `postgres` | `timescale/timescaledb:latest-pg14` | internal only |
-| `redis` | `redis:7-alpine` | internal only |
-| `trading-bot` | built from `Dockerfile` | `8080:8080` (dashboard ONLY) |
+| `trading-postgres` | `timescale/timescaledb:latest-pg14`, or `POSTGRES_IMAGE` | 127.0.0.1 only |
+| `trading-redis` | `redis:7-alpine` | 127.0.0.1 only |
+| `trading-bot` | built from `Dockerfile` | `${DASHBOARD_BIND:-127.0.0.1}:8080` |
 
-Note: module health ports (8081-8105, section 6) are **not published** by
-compose — probe them from inside the container.
+PostgreSQL 14 has had no security fixes since November 2026. Moving to a newer major version needs a
+dump and restore into a new volume; changing the image tag alone does not work. Take a backup first.
 
-## 2. Secrets and configuration model
-
-Two layers, deliberately separate:
-
-1. **`.env` (host file, mounted read-only into the container)** — module
-   enable/disable flags (`<MODULE>_MODULE_ENABLED=true|false`), DB host/port,
-   log level. Editing `.env` requires only `docker compose restart trading-bot`
-   (it is a volume mount, NOT baked at build time). **No rebuild needed for
-   `.env` changes.**
-2. **DB `settings` table** — everything else: every strategy knob, risk limit,
-   shadow/live flag, threshold. Seeded by migrations, edited live from the
-   dashboard Settings tabs. Changes take effect without restarts (modules
-   re-read config on their tick).
-
-Sensitive credentials:
-
-- Docker secrets files (read by compose `secrets:` section):
-  ```bash
-  mkdir -p secrets && chmod 700 secrets
-  echo "bot_user"            > secrets/db_user
-  echo "<strong-password>"   > secrets/db_password
-  echo "<strong-password>"   > secrets/redis_password
-  chmod 600 secrets/*
-  ```
-  or interactively: `./scripts/setup_secrets.sh`.
-- `.encryption_key` — created/verified by `./scripts/setup_encryption_key.sh`,
-  mounted read-only at `/app/.encryption_key`. Required by the secrets manager
-  that encrypts API keys/private keys at rest in the `secure_credentials` table.
-- Exchange/chain API keys and wallet private keys go into the DB via
-  `scripts/setup_secure_credentials.py` (or `scripts/migrate_credentials_to_db.py`
-  for an existing `.env`-based install). They do **not** live in `.env`.
-
-## 3. Build
+## 2. First start
 
 ```bash
-docker compose build trading-bot
+./scripts/setup_secrets.sh          # secrets/db_user, db_password, redis_password (generated)
+./scripts/setup_encryption_key.sh   # .encryption_key, mode 600
+cp .env.example .env                # DRY_RUN=true is the default
+docker compose up -d --build
+docker compose logs -f trading-bot
+docker compose exec trading-bot python scripts/init_auth.py
 ```
 
-Two things to know about the image (`Dockerfile`):
+`init_auth.py` creates the user `admin` and prints the password once. Existing installations keep
+their users.
 
-- **The pip dependency list is HARDCODED in the Dockerfile stages** —
-  `requirements.txt` is COPIED but **not** pip-installed. If you add a Python
-  dependency, you must add it to the appropriate Dockerfile stage or it will
-  not be in the image. (Several stages document past breakage from forgetting
-  this, e.g. the advisor's `yfinance<0.2.59` pin and tefas libraries in
-  Stage 7c.)
-- **Migrations are baked into the image** (`COPY . .` includes `migrations/`),
-  and the entrypoint (`scripts/docker-entrypoint.sh`) runs them automatically
-  before starting `main.py`. A code change to migrations therefore DOES
-  require a rebuild; a `.env` change does not.
+Back up `.encryption_key` somewhere other than the database backups. Without it no stored credential
+can be read; with it and a database dump, all of them can.
 
-Heavy/optional stages (TensorFlow, PyTorch, Kronos deps, advisor data libs)
-are fail-soft: a transient PyPI failure degrades a feature instead of
-breaking the build. Check the build log for `⚠️` lines.
-
-## 4. Database migrations
-
-Migrations live in `migrations/NNN_*.sql`, currently numbered 001-135 with
-**intentional gaps** (048, 059, 084-087, 090-091, 093-094, 098-099, 114-117,
-134 are unused numbers — do not "fill" them). 120-133 are the module-expansion
-wave (execution_quality through smart_money); 135 is the copy-trading v3
-discovery/shadow-sim wave.
-
-How they run:
-
-- **Automatically**: `scripts/docker-entrypoint.sh` runs
-  `python scripts/migrate_database.py` on every container start, before the
-  app. If a migration fails, the container exits — the bot never starts on a
-  half-migrated schema.
-- **Manually** (e.g. against a stopped stack):
-  ```bash
-  docker compose run --rm trading-bot python scripts/migrate_database.py
-  ```
-
-Properties of the runner (`scripts/migrate_database.py`):
-
-- **Idempotent** — applied versions are tracked in a `migrations` table
-  (filename stem = version); already-applied files are skipped. Safe to run
-  repeatedly.
-- Each file is applied in a transaction; failure rolls back that file.
-- Files are applied in **sorted filename order** — never renumber an applied
-  migration.
-- Canonical directory is top-level `migrations/`; the legacy
-  `data/storage/migrations/` path is a fallback only.
-
-## 5. First start
+Open the dashboard from your own computer:
 
 ```bash
-# 1. Secrets (section 2), then:
-cp .env.example .env        # set module flags; start with everything except dashboard OFF
-docker compose up -d
-docker compose logs -f trading-bot   # watch migrations apply, then module launch
+ssh -L 8080:127.0.0.1:8080 <server>
 ```
 
-`main.py` starts the dashboard subprocess first (so it stays reachable even if
-trading modules fail), then spawns each module whose `<MODULE>_MODULE_ENABLED=true`,
-restarting crashed children with backoff. Compose `restart: "no"` on the bot
-container is deliberate — a crashed orchestrator stays down for operator
-inspection rather than flap-restarting against a bad state.
+then http://localhost:8080. For permanent access use a VPN or a reverse proxy with TLS on the same
+host, and set `DASHBOARD_TRUSTED_PROXIES` to the proxy's address and `DASHBOARD_CORS_ORIGINS` to the
+public origin. `DASHBOARD_BIND=0.0.0.0` publishes the page without TLS: only behind a firewall that
+admits your own addresses. Docker bypasses `ufw` rules for published ports.
 
-Verify:
+## 3. Where settings live
+
+| Kind | Place | Takes effect |
+|---|---|---|
+| Module flags, ports, `DRY_RUN` | `.env` | `docker compose restart trading-bot` |
+| Strategy and risk settings | database, edited on the dashboard | on the module's next reload; a page says so when it needs a restart |
+| Keys and tokens | database, encrypted, page `/credentials` | after the module restarts |
+| Database and Redis passwords | `secrets/` | with the containers. Changing the file does not change an existing database password |
+
+At start the container copies `.env`, `.encryption_key` and `secrets/` for the bot, takes over `logs/`,
+`data/` and `models/`, and then drops root. It runs as the owner of `data/`, or as uid 10001 if that
+is root.
+
+## 4. Migrations
+
+`scripts/docker-entrypoint.sh` runs `scripts/migrate_database.py` before the app on every start.
+A failing migration stops the start. Applied files are recorded and skipped. By hand:
 
 ```bash
-curl -s http://localhost:8080/health        # dashboard liveness (also the container HEALTHCHECK)
+docker compose exec trading-bot python scripts/migrate_database.py
 ```
 
-Then log in at `http://<host>:8080/login` and check the Modules page.
+Migrations only go forward. Numbers have gaps on purpose.
 
-## 6. Health-port map
-
-`/health` = liveness, `/status` = stats (where bound). Ports marked `*` are
-**probe-only defaults**: that module binds no health server; the dashboard
-falls back to DB heartbeats for its status badge. `orchestrator_ai` and
-`portfolio_allocator` bind no health server at all (DB heartbeats only).
-Override pattern: `<MODULE>_HEALTH_PORT` env var.
-
-| Port | Module | | Port | Module |
-|---|---|---|---|---|
-| 8080 | dashboard | | 8093 | treasury |
-| 8081 | futures | | 8094 | sentinel |
-| 8082 | solana | | 8095 | market_data_warehouse |
-| 8083 | sniper* | | 8096 | catalyst_calendar |
-| 8084 | arbitrage* | | 8097 | options_vol |
-| 8085 | dex | | 8098 | yield_treasury |
-| 8086 | advisor | | 8099 | execution_gateway |
-| 8087 | ai* | | 8100 | clmm_lp |
-| 8088 | copy_trading* | | 8101 | param_tuner |
-| 8089 | polymarket | | 8102 | intent_solver |
-| 8090 | meta_controller | | 8103 | basis_desk |
-| 8091 | regime_allocator | | 8104 | stat_arb |
-| 8092 | execution_quality | | 8105 | smart_money |
-
-Only 8080 is published to the host. Probe the rest from inside:
+## 5. Check that it works
 
 ```bash
-docker compose exec trading-bot curl -s http://localhost:8094/health   # e.g. sentinel
+docker compose ps                                                  # trading-bot is "healthy"
+curl -s http://127.0.0.1:8080/health
+docker compose exec trading-bot curl -s http://127.0.0.1:8109/status   # capital_guard
+bash scripts/preflight.sh                                          # database, migrations, what is set to LIVE
 ```
 
-## 7. Enabling a module
+The top bar of every dashboard page must say DRY RUN. The port of each module is in the root
+`CLAUDE.md`; only 8080 is reachable from the host.
 
-1. Edit `.env`: set `<MODULE>_MODULE_ENABLED=true`
-   (full flag list is in `main.py`; one flag per module, default `false` for
-   everything new — only DEX defaults `true` in compose).
-2. `docker compose restart trading-bot` (no rebuild).
-3. Verify it came up:
-   - `docker compose exec trading-bot curl -s http://localhost:<port>/health`
-   - dashboard Modules page badge goes green (or DB-heartbeat for probe-only modules)
-   - `tail -f logs/<module>/<module>.log` on the host (logs are volume-mounted)
-4. Confirm its DB config was seeded: dashboard Settings tab for that module
-   should show its keys (seeded by the module's migration).
+## 6. Turning on a module
 
-To enable from the dashboard instead, use the per-module enable/disable/pause
-controls under `/modules` — see `docs/OPERATIONS_GUIDE.md`.
+Set `<MODULE>_MODULE_ENABLED=true` in `.env`, run `docker compose restart trading-bot`, and look at
+`/modules` and `logs/<module>/`. Start with few modules and give each some weeks on paper. Going live is
+a separate procedure: `docs/PHASE3_LIVE_READINESS.md`.
 
-## 8. DRY_RUN-first doctrine
+## 7. Update
 
-**Nothing goes LIVE on first enable.** Every module ships with safe defaults:
+```bash
+./scripts/full_backup.sh
+git pull && docker compose up -d --build
+docker compose logs --since 10m trading-bot | grep -iE "error|migration"
+```
 
-- Trading modules honor their `DRY_RUN` flag, the global kill switch
-  (`logs/.killswitch`), and per-module pause files (`logs/.pause_<module>`)
-  via `core/dry_run.should_skip_live(...)`.
-- All module-expansion-wave modules (migs 120-133) are advisory/shadow by
-  default; the ones with a live path at all (`options_vol`, `clmm_lp`,
-  `basis_desk`-class strategies, `polymarket`) sit behind **dual flags**
-  (`shadow_mode=true` AND `live_execution_enabled=false`) plus
-  `should_skip_live` plus RiskManager. No migration seed flips any live flag
-  to true.
-- `yield_treasury`'s live deposit path is **not built** — even with every flag
-  open it terminates in `live_deposit_path_not_built`. `intent_solver` is a
-  parked scaffold.
+The update that introduced hashed sessions logs everyone out once. If the dashboard no longer answers on
+the server's public address after an update, that is the new default: use the tunnel from section 2.
 
-Promotion path per module is **shadow → DRY_RUN → LIVE**, with observation
-gates at each step — see `docs/staging.md` and `docs/OPERATIONS_GUIDE.md`.
+Images built before `.dockerignore` excluded them contain `.env` and `.encryption_key`. Remove those
+images, and if one was ever pushed or shared, rotate every key in it:
 
-## 9. Pre-LIVE punch-list
+```bash
+docker image prune -a      # removes all images no container uses
+```
 
-Before flipping any module's live flag, walk this list:
+## 8. Rollback
 
-1. **Global**: kill switch clear (`logs/.killswitch` absent), dashboard
-   emergency-stop tested once, RiskManager limits reviewed for the account size.
-2. **Module ran ≥1 week in DRY_RUN/shadow** with its dashboard panel showing
-   sane simulated P&L and no error-log growth (`logs/<module>/*_errors.log`).
-3. **DEX**: set `trading.live_max_execute_retries=1` in DB (seeded default is
-   3; the executor retry loop can double-spend a flaky broadcast — see
-   `modules/dex_trading/CLAUDE.md`).
-4. **SNIPER**: flip `safety_check_enabled=true` in DB (LIVE-mode safety-filter
-   startup guard expects it).
-5. **ARBITRAGE / POLYMARKET / OPTIONS_VOL / CLMM_LP**: these need BOTH
-   `shadow_mode=false` AND `live_execution_enabled=true` — flipping one alone
-   does nothing (by design).
-6. **FUTURES**: confirm testnet vs mainnet API keys; review per-symbol tiering
-   (mig 088) and leverage overrides.
-7. Credentials present in `secure_credentials` for the venue the module
-   trades on (a missing key fails closed, but verify before, not after).
-8. Take a DB backup (`docker compose exec postgres pg_dump ...`) before any
-   live flip so you can reconstruct state.
+1. `docker compose stop trading-bot`. Real positions stay open on the exchange or chain.
+2. `git checkout <previous tag or commit>`, then `docker compose up -d --build`.
+3. If an older version cannot work with the newer schema, restore the dump from step 7 into an empty
+   database. The command is at the top of `scripts/full_backup.sh`.
 
-## 10. Updating and rollback
+Never run `docker compose down -v`: `-v` deletes the database volume.
 
-- **Config change** (DB settings): instant, no restart.
-- **`.env` change**: `docker compose restart trading-bot`.
-- **Code change**: `git pull && docker compose build trading-bot && docker compose up -d trading-bot`.
-  New migrations apply automatically on start.
-- **Rollback**: migrations are forward-only (no down scripts). Roll back code
-  via git + rebuild; if a migration must be undone, restore the DB backup
-  taken in step 9.8. Always engage the kill switch
-  (`python scripts/emergency_stop.py` or dashboard emergency-stop) before a
-  rollback of live-trading code.
+## 9. Backups
+
+`./scripts/full_backup.sh` writes `backups/tradingbot_<time>.dump` and keeps the newest 14
+(`KEEP=30 ./scripts/full_backup.sh` keeps 30). Run it from cron and copy the files to another machine.
+It does not copy `.env` or `.encryption_key`. Try a restore once before you need it.
+
+## 10. Kubernetes
+
+`kubernetes/` holds a deployment, a service, an ingress and two secret templates. They expect Postgres
+and Redis in the cluster. Copy `secret.yaml.template` to `secret.yaml` (ignored by git), fill it in, set
+your image, and apply. Keep `replicas: 1`: two instances would trade the same wallets twice. These
+manifests have not been tried on a real cluster.
