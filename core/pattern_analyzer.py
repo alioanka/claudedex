@@ -4,13 +4,12 @@ Pattern Analyzer - Technical analysis and pattern recognition
 
 import numpy as np
 import pandas as pd
-from typing import Dict, List, Optional, Tuple, Any
+from typing import Dict, List, Optional, Any
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import Enum
 import talib
 from scipy import signal
-from sklearn.preprocessing import StandardScaler
 import asyncio
 
 class PatternType(Enum):

@@ -2,7 +2,6 @@
 """Smoke tests for core.dry_run."""
 import asyncio
 import logging
-from pathlib import Path
 
 import pytest
 
@@ -26,42 +25,36 @@ def _reset_kill_switch():
     set_global_kill_switch(False)
 
 
-@pytest.mark.unit
 def test_resolve_dry_run_env_truthy(monkeypatch):
     for v in ("true", "TRUE", "1", "yes", "on", " True "):
         monkeypatch.setenv("DRY_RUN", v)
         assert resolve_dry_run_env() is True
 
 
-@pytest.mark.unit
 def test_resolve_dry_run_env_falsy(monkeypatch):
     for v in ("false", "FALSE", "0", "no", "off"):
         monkeypatch.setenv("DRY_RUN", v)
         assert resolve_dry_run_env() is False
 
 
-@pytest.mark.unit
 def test_resolve_dry_run_env_missing(monkeypatch):
     monkeypatch.delenv("DRY_RUN", raising=False)
     assert resolve_dry_run_env() is True  # safe default
     assert resolve_dry_run_env(default=False) is False
 
 
-@pytest.mark.unit
 def test_resolve_dry_run_env_typo(monkeypatch):
     monkeypatch.setenv("DRY_RUN", "ture")  # typo -> safe default
     assert resolve_dry_run_env() is True
     assert resolve_dry_run_env(default=False) is False
 
 
-@pytest.mark.unit
 def test_should_skip_live_honors_module_flag():
     assert should_skip_live(True) is True
     assert should_skip_live(False) is False
     assert should_skip_live(True, module="solana", account="abc") is True
 
 
-@pytest.mark.unit
 def test_should_skip_live_honors_global_kill_switch():
     assert should_skip_live(False) is False
     set_global_kill_switch(True)
@@ -69,7 +62,6 @@ def test_should_skip_live_honors_global_kill_switch():
     assert should_skip_live(False, module="dex") is True
 
 
-@pytest.mark.unit
 def test_global_kill_switch_toggle():
     assert is_global_kill_switch() is False
     set_global_kill_switch(True)
@@ -78,7 +70,6 @@ def test_global_kill_switch_toggle():
     assert is_global_kill_switch() is False
 
 
-@pytest.mark.unit
 def test_module_state_round_trip():
     # ensure import surface stable
     assert hasattr(dry_run, "should_skip_live")
@@ -95,8 +86,6 @@ def _reset_poller():
     set_global_kill_switch(False)
 
 
-@pytest.mark.unit
-@pytest.mark.asyncio
 async def test_poller_flips_switch_when_file_present(tmp_path, _reset_poller):
     flag = tmp_path / ".killswitch"
     flag.write_text('{"reason": "test"}')
@@ -106,8 +95,6 @@ async def test_poller_flips_switch_when_file_present(tmp_path, _reset_poller):
     assert is_global_kill_switch() is True
 
 
-@pytest.mark.unit
-@pytest.mark.asyncio
 async def test_poller_no_flip_when_file_absent(tmp_path, _reset_poller):
     flag = tmp_path / "does_not_exist"
     start_killswitch_poller(flag, interval=0.05)
@@ -115,8 +102,6 @@ async def test_poller_no_flip_when_file_absent(tmp_path, _reset_poller):
     assert is_global_kill_switch() is False
 
 
-@pytest.mark.unit
-@pytest.mark.asyncio
 async def test_poller_is_idempotent(tmp_path, caplog, _reset_poller):
     p1 = tmp_path / ".killswitch"
     p2 = tmp_path / "other.killswitch"
@@ -129,8 +114,6 @@ async def test_poller_is_idempotent(tmp_path, caplog, _reset_poller):
     assert any("already running" in r.message for r in caplog.records)
 
 
-@pytest.mark.unit
-@pytest.mark.asyncio
 async def test_poller_survives_read_errors(tmp_path, _reset_poller):
     # Make the killswitch path a directory: exists() True, read_text() fails.
     flag_dir = tmp_path / ".killswitch"
@@ -141,7 +124,6 @@ async def test_poller_survives_read_errors(tmp_path, _reset_poller):
     assert not task.done()
 
 
-@pytest.mark.unit
 def test_is_module_paused_no_flag(tmp_path, monkeypatch):
     """No flag file => not paused."""
     monkeypatch.setattr(dry_run, "_PAUSE_FLAG_DIR", tmp_path)
@@ -149,7 +131,6 @@ def test_is_module_paused_no_flag(tmp_path, monkeypatch):
     assert is_module_paused("") is False
 
 
-@pytest.mark.unit
 def test_is_module_paused_with_flag(tmp_path, monkeypatch):
     """Flag file present => paused."""
     monkeypatch.setattr(dry_run, "_PAUSE_FLAG_DIR", tmp_path)
@@ -158,7 +139,6 @@ def test_is_module_paused_with_flag(tmp_path, monkeypatch):
     assert is_module_paused("dex_trading") is False  # unrelated module
 
 
-@pytest.mark.unit
 def test_set_module_pause_writes_and_deletes(tmp_path, monkeypatch):
     monkeypatch.setattr(dry_run, "_PAUSE_FLAG_DIR", tmp_path)
     assert set_module_pause("futures_trading", True) is True
@@ -169,7 +149,6 @@ def test_set_module_pause_writes_and_deletes(tmp_path, monkeypatch):
     assert is_module_paused("futures_trading") is False
 
 
-@pytest.mark.unit
 def test_should_skip_live_honors_module_pause(tmp_path, monkeypatch):
     """MB-30: should_skip_live returns True when paused even if module_dry_run=False."""
     monkeypatch.setattr(dry_run, "_PAUSE_FLAG_DIR", tmp_path)
@@ -180,8 +159,6 @@ def test_should_skip_live_honors_module_pause(tmp_path, monkeypatch):
     assert should_skip_live(False, module="solana_strategies") is False
 
 
-@pytest.mark.unit
-@pytest.mark.asyncio
 async def test_base_module_start_wires_poller(_reset_poller):
     """Concrete BaseModule subclasses get the killswitch poller for free."""
     from modules.base_module import BaseModule, ModuleConfig, ModuleType

@@ -323,6 +323,7 @@ class RpcGovernor:
         # AIMD knobs (all DB-overridable via configure())
         self.min_rps = 0.2
         self.decrease_factor = 0.5
+        self.decrease_cooldown_s = 1.0
         self.recover_step = 0.25          # rps added per clean second
         self.clean_window_s = 20.0        # no-429 window before recovery
         # Spam clamp
@@ -507,7 +508,9 @@ class RpcGovernor:
             self._maybe_recover(pair, now)
 
             wait_cap = self.exec_max_wait_s if is_exec else self.max_wait_s
-            waited = await pair.bucket.acquire(cost, max_wait=wait_cap)
+            # Execution calls skip the module's own bucket: it is the one the
+            # module's background scans have drained or got throttled.
+            waited = 0.0 if is_exec else await pair.bucket.acquire(cost, max_wait=wait_cap)
             remaining = max(0.0, wait_cap - waited)
             cls_bucket = ps.exec_bucket if is_exec else ps.bg_bucket
             waited += await cls_bucket.acquire(cost, max_wait=remaining)
@@ -552,10 +555,14 @@ class RpcGovernor:
             return
         if now - pair.last_429_mono < self.clean_window_s:
             return
-        if now - pair.last_increase_mono < 1.0:
+        # recover_step is per clean second. Calls may be minutes apart, so
+        # credit all the clean time since the last increase, not one step.
+        clean_since = max(pair.last_increase_mono, pair.last_429_mono + self.clean_window_s)
+        elapsed = now - clean_since
+        if elapsed < 1.0:
             return
         pair.last_increase_mono = now
-        pair.rps = min(ceiling, pair.rps + self.recover_step)
+        pair.rps = min(ceiling, pair.rps + self.recover_step * elapsed)
         pair.bucket.set_rate(pair.rps)
 
     # ------------------------------------------------------------------
@@ -570,7 +577,12 @@ class RpcGovernor:
             now = time.monotonic()
             pair.stats.r429_60s.add(1, now)
             pair.stats.r429_1h.add(1, now)
+            # A burst of in-flight requests fails together. That is one
+            # congestion event, so it halves the rate once.
+            same_event = now - pair.last_429_mono < self.decrease_cooldown_s
             pair.last_429_mono = now
+            if same_event:
+                return
             old = pair.rps
             pair.rps = max(self.min_rps, pair.rps * self.decrease_factor)
             if pair.rps != old:
@@ -606,34 +618,24 @@ class RpcGovernor:
         Safe ONLY for idempotent reads (getLogs/getTransaction/price fetch).
         """
         ttl = self.coalesce_ttl_s if ttl is None else float(ttl)
-        now = time.monotonic()
-        try:
-            entry = self._coalesce_map.get(key)
-            if entry is not None:
-                task, expiry = entry
-                if now < expiry and not (task.done() and task.exception() is not None):
-                    return await asyncio.shield(task)
+        entry = self._coalesce_map.get(key)
+        if entry is not None:
+            task, _ = entry
+            return await asyncio.shield(task)
+
+        task = asyncio.ensure_future(factory())
+        self._coalesce_map[key] = (task, ttl)
+
+        def _done(finished: asyncio.Task) -> None:
+            # The TTL starts when the result arrives. Failures are not cached.
+            failed = finished.cancelled() or finished.exception() is not None
+            if failed or ttl <= 0:
                 self._coalesce_map.pop(key, None)
-            task = asyncio.ensure_future(factory())
-            self._coalesce_map[key] = (task, now + max(0.05, ttl))
-            # Opportunistic sweep so the map stays bounded.
-            if len(self._coalesce_map) > 512:
-                self._coalesce_map = {
-                    k: (t, e) for k, (t, e) in self._coalesce_map.items()
-                    if e > now and not t.done()
-                }
-            try:
-                return await asyncio.shield(task)
-            except BaseException:
-                self._coalesce_map.pop(key, None)
-                raise
-        except (asyncio.CancelledError,):
-            raise
-        except Exception:
-            # Governor bookkeeping error — run the factory directly (fail-soft).
-            if key in self._coalesce_map:
-                self._coalesce_map.pop(key, None)
-            return await factory()
+            else:
+                asyncio.get_running_loop().call_later(ttl, self._coalesce_map.pop, key, None)
+
+        task.add_done_callback(_done)
+        return await asyncio.shield(task)
 
     # ------------------------------------------------------------------
     # Introspection (dashboard)
@@ -709,22 +711,20 @@ async def _selftest() -> int:
     g.on_rate_limit("TEST_API", module="modA")
     g.on_rate_limit("TEST_API", module="modA")
     pair = g._pair("modA", "TEST_API")
-    check("AIMD decrease on 429", abs(pair.rps - 25.0) < 1e-6,
-          f"100→{pair.rps} rps after two 429s (×0.5 each)")
+    check("AIMD decrease on 429", abs(pair.rps - 50.0) < 1e-6,
+          f"100→{pair.rps} rps after a burst of two 429s (one event)")
     # Quiet sibling module keeps its full rate.
     pair_b = g._pair("modB", "TEST_API")
     check("quiet module unaffected", pair_b.rps == 100.0,
           f"modB still {pair_b.rps} rps")
 
     # 2. Additive recovery on sustained clean window ----------------------
-    g.clean_window_s = 0.15
+    g.clean_window_s = 10.0
     g.recover_step = 5.0
-    pair.last_increase_mono = 0.0
-    await asyncio.sleep(0.2)
+    pair.last_429_mono = time.monotonic() - 12.0  # two clean seconds
     g.on_success("TEST_API", module="modA")
-    rps_after_one = pair.rps
-    check("additive recovery on clean window", abs(rps_after_one - 30.0) < 1e-6,
-          f"25→{rps_after_one} rps (+5)")
+    check("additive recovery on clean window", abs(pair.rps - 60.0) < 0.5,
+          f"50→{pair.rps:.1f} rps (+5/s for 2s)")
 
     # 3. Spam clamp trips + names the module ------------------------------
     g2 = RpcGovernor()

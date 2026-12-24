@@ -16,7 +16,6 @@ import pytest
 np = pytest.importorskip("numpy")
 pd = pytest.importorskip("pandas")
 pytest.importorskip("sklearn")
-pytest.importorskip("tensorflow")
 
 from ml.models.pump_predictor import PumpPredictor  # noqa: E402
 

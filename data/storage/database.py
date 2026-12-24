@@ -1,43 +1,63 @@
 # data/storage/database.py
 
-import asyncio
+import json
 import logging
+import math
 import os
+import re
+import urllib.parse
 from typing import Dict, List, Optional, Any, Union
-from datetime import datetime, timedelta
-from decimal import Decimal
 from contextlib import asynccontextmanager
+from dataclasses import asdict, is_dataclass
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+from enum import Enum
 
 import asyncpg
 from asyncpg.pool import Pool
-import orjson
 
 
-def _json_default(obj):
-    """orjson fallback for jsonb payloads: Decimal, datetime, numpy scalars.
-
-    Wave-F5 RC-D3: DEX close-path metadata carried numpy.float64 values,
-    orjson.dumps raised 'Type is not JSON serializable' and the trade row
-    stayed OPEN forever. Numpy scalars are handled via duck-typed .item()
-    so this module never has to import numpy.
-    """
-    if isinstance(obj, Decimal):
-        return float(obj)
-    if isinstance(obj, datetime):
-        return obj.isoformat()
-    item = getattr(obj, 'item', None)
-    if callable(item):
-        return item()
-    raise TypeError(f"Type is not JSON serializable: {type(obj).__name__}")
+def _jsonable(value):
+    """Plain JSON types. NaN and infinity, which jsonb rejects, become null."""
+    if value is None or isinstance(value, (str, bool, int)):
+        return value.value if isinstance(value, Enum) else value
+    if isinstance(value, (float, Decimal)):
+        number = float(value)
+        return number if math.isfinite(number) else None
+    if isinstance(value, dict):
+        return {str(k): _jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_jsonable(v) for v in value]
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, Enum):
+        return _jsonable(value.value)
+    if is_dataclass(value) and not isinstance(value, type):
+        return _jsonable(asdict(value))
+    if hasattr(value, 'tolist'):  # numpy scalars and arrays
+        return _jsonable(value.tolist())
+    return str(value)
 
 
 def _dumps(value) -> str:
-    """JSON-encode a value for a jsonb column; tolerant of numpy/Decimal/datetime."""
-    return orjson.dumps(
-        value, default=_json_default, option=orjson.OPT_SERIALIZE_NUMPY
-    ).decode()
+    """JSON for a jsonb column. Never raises on odd metadata: a trade row that
+    cannot be written leaves the position open forever."""
+    return json.dumps(_jsonable(value))
+
 
 logger = logging.getLogger(__name__)
+
+_CANDLE_SIZES = {
+    '1m': timedelta(minutes=1), '5m': timedelta(minutes=5), '15m': timedelta(minutes=15),
+    '30m': timedelta(minutes=30), '1h': timedelta(hours=1), '4h': timedelta(hours=4),
+    '1d': timedelta(days=1),
+}
+
+
+def _check_column(name: str) -> None:
+    """Column names cannot be bound as parameters, so allow only identifiers."""
+    if not re.fullmatch(r'[a-z_][a-z0-9_]*', name):
+        raise ValueError(f"Invalid column name: {name!r}")
 
 
 def _get_db_password() -> str:
@@ -57,7 +77,7 @@ def _get_db_password() -> str:
 
 class DatabaseManager:
     """
-    PostgreSQL database manager with TimescaleDB extensions for time-series data.
+    PostgreSQL database manager. Uses TimescaleDB when it is installed.
     Handles all database operations for the trading bot.
     """
 
@@ -69,70 +89,43 @@ class DatabaseManager:
     async def connect(self) -> None:
         """Establish connection pool to PostgreSQL database."""
         try:
-            # Check if DATABASE_URL exists (single connection string)
-            database_url = self.config.get('DATABASE_URL') or os.getenv('DATABASE_URL')
+            # DATABASE_URL wins; individual settings and docker secrets fill the rest.
+            url = urllib.parse.urlparse(
+                self.config.get('DATABASE_URL') or os.getenv('DATABASE_URL') or '')
+            unquote = urllib.parse.unquote
+            host = url.hostname or self.config.get('DB_HOST') or os.getenv('DB_HOST', 'postgres')
+            port = int(url.port or self.config.get('DB_PORT') or os.getenv('DB_PORT', '5432'))
+            user = (unquote(url.username) if url.username else None) \
+                or self.config.get('DB_USER') or os.getenv('DB_USER', 'bot_user')
+            password = (unquote(url.password) if url.password else None) \
+                or self.config.get('DB_PASSWORD') or _get_db_password()
+            database = url.path.lstrip('/') or self.config.get('DB_NAME') or os.getenv('DB_NAME', 'tradingbot')
 
-            if database_url:
-                # Parse DATABASE_URL: postgresql://user:pass@host:port/dbname
-                import urllib.parse
-                parsed = urllib.parse.urlparse(database_url)
+            logger.info(f"Connecting to database at {host}:{port}/{database}")
+            self.pool = await asyncpg.create_pool(
+                host=host,
+                port=port,
+                user=user,
+                password=password,
+                database=database,
+                min_size=int(self.config.get('DB_POOL_MIN', 2)),
+                max_size=int(self.config.get('DB_POOL_MAX', 8)),
+                max_queries=self.config.get('DB_MAX_QUERIES', 50000),
+                max_inactive_connection_lifetime=self.config.get('DB_CONN_LIFETIME', 300),
+                command_timeout=self.config.get('DB_COMMAND_TIMEOUT', 60),
+                timeout=30,
+            )
 
-                host = parsed.hostname or 'postgres'
-                port = parsed.port or 5432
-                user = parsed.username or 'bot_user'
-                password = parsed.password or _get_db_password()
-                database = parsed.path.lstrip('/') or 'tradingbot'
-
-                logger.info(f"Connecting to database at {host}:{port}/{database}")
-
-                self.pool = await asyncpg.create_pool(
-                    host=host,
-                    port=port,
-                    user=user,
-                    password=password,
-                    database=database,
-                    min_size=self.config.get('DB_POOL_MIN', 2),
-                    max_size=self.config.get('DB_POOL_MAX', 8),
-                    max_queries=self.config.get('DB_MAX_QUERIES', 50000),
-                    max_inactive_connection_lifetime=self.config.get('DB_CONN_LIFETIME', 300),
-                    command_timeout=self.config.get('DB_COMMAND_TIMEOUT', 60),
-                )
-            else:
-                # Fall back to individual config keys with Docker secrets support
-                host = self.config.get('DB_HOST') or os.getenv('DB_HOST', 'postgres')
-                port = self.config.get('DB_PORT') or int(os.getenv('DB_PORT', 5432))
-                user = self.config.get('DB_USER') or os.getenv('DB_USER', 'bot_user')
-                password = self.config.get('DB_PASSWORD') or _get_db_password()
-                database = self.config.get('DB_NAME') or os.getenv('DB_NAME', 'tradingbot')
-
-                logger.info(f"Connecting to database at {host}:{port}")
-
-                self.pool = await asyncpg.create_pool(
-                    host=host,
-                    port=port,
-                    user=user,
-                    password=password,
-                    database=database,
-                    min_size=self.config.get('DB_POOL_MIN', 2),
-                    max_size=self.config.get('DB_POOL_MAX', 8),
-                    max_queries=self.config.get('DB_MAX_QUERIES', 50000),
-                    max_inactive_connection_lifetime=self.config.get('DB_CONN_LIFETIME', 300),
-                    command_timeout=self.config.get('DB_COMMAND_TIMEOUT', 60),
-                )
-
-            # Rest of the method stays the same...
-            await self._initialize_timescaledb()
-
-            # Run database migrations
             await self._run_migrations()
-
-            await self._create_tables()
 
             self.is_connected = True
             logger.info("✅ Successfully connected to PostgreSQL database")
             
         except Exception as e:
             logger.error(f"Failed to connect to database: {e}")
+            if self.pool:
+                self.pool.terminate()
+                self.pool = None
             raise
     
     async def disconnect(self) -> None:
@@ -151,7 +144,7 @@ class DatabaseManager:
     @asynccontextmanager
     async def transaction(self):
         """
-        CRITICAL FIX (P1): Transaction context manager for ACID guarantees.
+        Transaction context manager for ACID guarantees.
 
         Wraps multi-step database operations in a transaction to ensure:
         - Atomicity: All operations succeed or all fail
@@ -220,223 +213,17 @@ class DatabaseManager:
         async with self.pool.acquire() as conn:
             return await conn.execute(query, *args)
 
-    async def _initialize_timescaledb(self) -> None:
-        """Initialize TimescaleDB extensions and hypertables."""
-        async with self.acquire() as conn:
-            # Create TimescaleDB extension
-            await conn.execute("CREATE EXTENSION IF NOT EXISTS timescaledb CASCADE;")
-
-            # Create pg_stat_statements for query performance monitoring
-            await conn.execute("CREATE EXTENSION IF NOT EXISTS pg_stat_statements;")
-
-            logger.info("TimescaleDB extensions initialized")
-
     async def _run_migrations(self) -> None:
-        """Run database migrations automatically"""
+        """Bring the schema up to date. In Docker the entrypoint has already
+        done it, and refuses to start the bot when it fails."""
+        from data.migration_manager import MigrationManager
         try:
-            from data.migration_manager import MigrationManager
-
-            logger.info("🔄 Checking for database migrations...")
-
-            migration_mgr = MigrationManager(self.pool)
-            applied_count = await migration_mgr.run_migrations(fail_fast=False)
-
-            if applied_count > 0:
-                logger.info(f"✅ Applied {applied_count} migration(s)")
-            else:
-                logger.info("✅ Database schema is up to date")
-
-        except ImportError:
-            logger.warning("⚠️  Migration manager not available - skipping migrations")
+            applied = await MigrationManager(self.pool).run_migrations()
+            if applied:
+                logger.info(f"Applied {applied} migration(s)")
         except Exception as e:
-            logger.error(f"❌ Migration error: {e}", exc_info=True)
-            logger.warning("⚠️  Continuing without migrations - manual intervention may be required")
+            logger.error(f"❌ Migrations failed, the schema may be out of date: {e}")
 
-    async def _create_tables(self) -> None:
-        """Create all required database tables."""
-        async with self.acquire() as conn:
-            # Trades table
-            await conn.execute("""
-                CREATE TABLE IF NOT EXISTS trades (
-                    id SERIAL PRIMARY KEY,
-                    trade_id TEXT UNIQUE NOT NULL,
-                    token_address TEXT NOT NULL,
-                    chain TEXT NOT NULL,
-                    side TEXT NOT NULL CHECK (side IN ('buy', 'sell')),
-                    entry_price DECIMAL(30, 18) NOT NULL,
-                    exit_price DECIMAL(30, 18),
-                    amount DECIMAL(30, 18) NOT NULL,
-                    usd_value DECIMAL(20, 2) NOT NULL,
-                    gas_fee DECIMAL(20, 8),
-                    slippage DECIMAL(5, 4),
-                    profit_loss DECIMAL(20, 8),
-                    profit_loss_percentage DECIMAL(10, 4),
-                    strategy TEXT NOT NULL,
-                    risk_score DECIMAL(5, 4),
-                    ml_confidence DECIMAL(5, 4),
-                    entry_timestamp TIMESTAMPTZ NOT NULL,
-                    exit_timestamp TIMESTAMPTZ,
-                    status TEXT NOT NULL DEFAULT 'open',
-                    metadata JSONB,
-                    created_at TIMESTAMPTZ DEFAULT NOW(),
-                    updated_at TIMESTAMPTZ DEFAULT NOW()
-                );
-                
-                CREATE INDEX IF NOT EXISTS idx_trades_token_address ON trades(token_address);
-                CREATE INDEX IF NOT EXISTS idx_trades_status ON trades(status);
-                CREATE INDEX IF NOT EXISTS idx_trades_entry_timestamp ON trades(entry_timestamp DESC);
-                CREATE INDEX IF NOT EXISTS idx_trades_strategy ON trades(strategy);
-                CREATE INDEX IF NOT EXISTS idx_trades_metadata ON trades USING gin(metadata);
-            """)
-            
-            # Positions table
-            await conn.execute("""
-                CREATE TABLE IF NOT EXISTS positions (
-                    id SERIAL PRIMARY KEY,
-                    position_id TEXT UNIQUE NOT NULL,
-                    token_address TEXT NOT NULL,
-                    chain TEXT NOT NULL,
-                    entry_price DECIMAL(30, 18) NOT NULL,
-                    current_price DECIMAL(30, 18),
-                    stop_loss DECIMAL(30, 18),
-                    take_profit JSONB,
-                    amount DECIMAL(30, 18) NOT NULL,
-                    usd_value DECIMAL(20, 2) NOT NULL,
-                    unrealized_pnl DECIMAL(20, 8),
-                    unrealized_pnl_percentage DECIMAL(10, 4),
-                    risk_score DECIMAL(5, 4),
-                    correlation_score DECIMAL(5, 4),
-                    opened_at TIMESTAMPTZ NOT NULL,
-                    last_updated TIMESTAMPTZ DEFAULT NOW(),
-                    status TEXT NOT NULL DEFAULT 'open',
-                    metadata JSONB
-                );
-                
-                CREATE INDEX IF NOT EXISTS idx_positions_status ON positions(status);
-                CREATE INDEX IF NOT EXISTS idx_positions_token ON positions(token_address);
-                CREATE INDEX IF NOT EXISTS idx_positions_opened_at ON positions(opened_at DESC);
-            """)
-            
-            # Market data table (time-series)
-            await conn.execute("""
-                CREATE TABLE IF NOT EXISTS market_data (
-                    time TIMESTAMPTZ NOT NULL,
-                    token_address TEXT NOT NULL,
-                    chain TEXT NOT NULL,
-                    price DECIMAL(30, 18) NOT NULL,
-                    volume_24h DECIMAL(30, 18),
-                    volume_5m DECIMAL(30, 18),
-                    liquidity_usd DECIMAL(20, 2),
-                    market_cap DECIMAL(20, 2),
-                    holders INTEGER,
-                    buy_count_5m INTEGER,
-                    sell_count_5m INTEGER,
-                    unique_buyers_5m INTEGER,
-                    unique_sellers_5m INTEGER,
-                    price_change_5m DECIMAL(10, 4),
-                    price_change_1h DECIMAL(10, 4),
-                    price_change_24h DECIMAL(10, 4),
-                    metadata JSONB,
-                    PRIMARY KEY (time, token_address, chain)
-                );
-                
-                CREATE INDEX IF NOT EXISTS idx_market_data_token ON market_data(token_address);
-                CREATE INDEX IF NOT EXISTS idx_market_data_time ON market_data(time DESC);
-            """)
-            
-            # Convert market_data to hypertable
-            try:
-                await conn.execute("""
-                    SELECT create_hypertable('market_data', 'time', 
-                        chunk_time_interval => INTERVAL '1 day',
-                        if_not_exists => TRUE
-                    );
-                """)
-            except Exception as e:
-                if "already a hypertable" not in str(e):
-                    logger.warning(f"Could not create hypertable: {e}")
-            
-            # Alerts table
-            await conn.execute("""
-                CREATE TABLE IF NOT EXISTS alerts (
-                    id SERIAL PRIMARY KEY,
-                    alert_id TEXT UNIQUE NOT NULL,
-                    alert_type TEXT NOT NULL,
-                    priority TEXT NOT NULL,
-                    title TEXT NOT NULL,
-                    message TEXT,
-                    data JSONB,
-                    channels JSONB,
-                    sent_at TIMESTAMPTZ DEFAULT NOW(),
-                    acknowledged BOOLEAN DEFAULT FALSE,
-                    acknowledged_at TIMESTAMPTZ
-                );
-                
-                CREATE INDEX IF NOT EXISTS idx_alerts_type ON alerts(alert_type);
-                CREATE INDEX IF NOT EXISTS idx_alerts_priority ON alerts(priority);
-                CREATE INDEX IF NOT EXISTS idx_alerts_sent_at ON alerts(sent_at DESC);
-            """)
-            
-            # Performance metrics table
-            await conn.execute("""
-                CREATE TABLE IF NOT EXISTS performance_metrics (
-                    id SERIAL PRIMARY KEY,
-                    period TEXT NOT NULL,
-                    start_date TIMESTAMPTZ NOT NULL,
-                    end_date TIMESTAMPTZ NOT NULL,
-                    total_trades INTEGER,
-                    winning_trades INTEGER,
-                    losing_trades INTEGER,
-                    total_pnl DECIMAL(20, 8),
-                    total_pnl_percentage DECIMAL(10, 4),
-                    sharpe_ratio DECIMAL(10, 4),
-                    sortino_ratio DECIMAL(10, 4),
-                    calmar_ratio DECIMAL(10, 4),
-                    max_drawdown DECIMAL(10, 4),
-                    win_rate DECIMAL(5, 4),
-                    avg_win DECIMAL(20, 8),
-                    avg_loss DECIMAL(20, 8),
-                    best_trade DECIMAL(20, 8),
-                    worst_trade DECIMAL(20, 8),
-                    var_95 DECIMAL(20, 8),
-                    cvar_95 DECIMAL(20, 8),
-                    metadata JSONB,
-                    created_at TIMESTAMPTZ DEFAULT NOW()
-                );
-                
-                CREATE INDEX IF NOT EXISTS idx_performance_period ON performance_metrics(period);
-                CREATE INDEX IF NOT EXISTS idx_performance_dates ON performance_metrics(start_date, end_date);
-            """)
-            
-            # Token analysis table
-            await conn.execute("""
-                CREATE TABLE IF NOT EXISTS token_analysis (
-                    id SERIAL PRIMARY KEY,
-                    token_address TEXT NOT NULL,
-                    chain TEXT NOT NULL,
-                    analysis_timestamp TIMESTAMPTZ NOT NULL,
-                    risk_score DECIMAL(5, 4),
-                    honeypot_risk DECIMAL(5, 4),
-                    rug_probability DECIMAL(5, 4),
-                    pump_probability DECIMAL(5, 4),
-                    liquidity_score DECIMAL(5, 4),
-                    holder_score DECIMAL(5, 4),
-                    contract_score DECIMAL(5, 4),
-                    developer_score DECIMAL(5, 4),
-                    social_score DECIMAL(5, 4),
-                    technical_score DECIMAL(5, 4),
-                    volume_score DECIMAL(5, 4),
-                    metadata JSONB,
-                    created_at TIMESTAMPTZ DEFAULT NOW(),
-                    UNIQUE(token_address, chain, analysis_timestamp)
-                );
-                
-                CREATE INDEX IF NOT EXISTS idx_token_analysis_address ON token_analysis(token_address);
-                CREATE INDEX IF NOT EXISTS idx_token_analysis_timestamp ON token_analysis(analysis_timestamp DESC);
-            """)
-            
-            logger.info("Database tables created successfully")
-    
     async def save_trade(self, trade: Dict[str, Any]) -> str:
         """Save a trade record to the database."""
         
@@ -490,6 +277,7 @@ class DatabaseManager:
             set_clauses = []
             values = []
             for i, (key, value) in enumerate(updates.items(), 1):
+                _check_column(key)
                 if key == 'metadata':
                     set_clauses.append(f"{key} = ${i}::jsonb")
                     values.append(_dumps(value))
@@ -553,6 +341,7 @@ class DatabaseManager:
             set_clauses = []
             values = []
             for i, (key, value) in enumerate(updates.items(), 1):
+                _check_column(key)
                 if key in ['metadata', 'take_profit']:
                     set_clauses.append(f"{key} = ${i}::jsonb")
                     values.append(_dumps(value))
@@ -637,120 +426,43 @@ class DatabaseManager:
             
             logger.debug(f"Saved {len(data_points)} market data points")
     
-    # Fix get_historical_data signature (line ~433)
-    # REPLACE the existing method with this simplified version:
-
     async def get_historical_data(
         self,
         token: str,
-        timeframe: str = '1h'
+        timeframe: str = '1h',
+        chain: Optional[str] = None,
+        limit: int = 500,
     ) -> List[Dict[str, Any]]:
-        """
-        Get historical market data for a token.
-        
+        """Candles for a token from market_data, newest first.
+
         Args:
             token: Token address
-            timeframe: Time interval (1m, 5m, 15m, 30m, 1h, 4h, 1d)
-            
-        Returns:
-            List of OHLCV data points
+            timeframe: 1m, 5m, 15m, 30m, 1h, 4h or 1d
+            chain: Restrict to one chain; None takes whichever has data
         """
         async with self.acquire() as conn:
-            # Determine time bucket based on timeframe
-            time_buckets = {
-                '1m': '1 minute',
-                '5m': '5 minutes',
-                '15m': '15 minutes',
-                '30m': '30 minutes',
-                '1h': '1 hour',
-                '4h': '4 hours',
-                '1d': '1 day'
-            }
-            bucket = time_buckets.get(timeframe, '1 hour')
-            
-            # Default to ethereum chain and 500 limit for API compatibility
-            chain = 'ethereum'
-            limit = 500
-            
             rows = await conn.fetch("""
-                SELECT 
-                    time_bucket($1::interval, time) AS bucket,
-                    first(price, time) AS open,
+                SELECT
+                    date_bin($1, time, TIMESTAMPTZ '2000-01-01') AS bucket,
+                    (array_agg(price ORDER BY time))[1] AS open,
                     max(price) AS high,
                     min(price) AS low,
-                    last(price, time) AS close,
+                    (array_agg(price ORDER BY time DESC))[1] AS close,
                     avg(volume_5m) AS volume,
                     avg(liquidity_usd) AS liquidity,
                     avg(holders) AS holders,
-                    last(price_change_5m, time) AS price_change_5m,
-                    last(price_change_1h, time) AS price_change_1h,
-                    last(price_change_24h, time) AS price_change_24h
+                    (array_agg(price_change_5m ORDER BY time DESC))[1] AS price_change_5m,
+                    (array_agg(price_change_1h ORDER BY time DESC))[1] AS price_change_1h,
+                    (array_agg(price_change_24h ORDER BY time DESC))[1] AS price_change_24h
                 FROM market_data
-                WHERE token_address = $2 AND chain = $3
+                WHERE token_address = $2 AND ($3::text IS NULL OR chain = $3)
                     AND time > NOW() - INTERVAL '30 days'
                 GROUP BY bucket
                 ORDER BY bucket DESC
                 LIMIT $4
-            """, bucket, token, chain, limit)
-            
+            """, _CANDLE_SIZES.get(timeframe, timedelta(hours=1)), token, chain, limit)
             return [dict(row) for row in rows]
 
-    # For backward compatibility, keep the original method with a different name:
-    async def get_historical_data_extended(
-        self,
-        token_address: str,
-        timeframe: str = '1h',
-        limit: int = 500,
-        chain: str = 'ethereum'
-    ) -> List[Dict[str, Any]]:
-        """
-        Get historical market data with extended parameters (internal use).
-        
-        Args:
-            token_address: Token contract address
-            timeframe: Time interval
-            limit: Maximum number of data points
-            chain: Blockchain network
-            
-        Returns:
-            List of OHLCV data points
-        """
-        # Original implementation remains the same
-        async with self.acquire() as conn:
-            time_buckets = {
-                '1m': '1 minute',
-                '5m': '5 minutes',
-                '15m': '15 minutes',
-                '30m': '30 minutes',
-                '1h': '1 hour',
-                '4h': '4 hours',
-                '1d': '1 day'
-            }
-            bucket = time_buckets.get(timeframe, '1 hour')
-            
-            rows = await conn.fetch("""
-                SELECT 
-                    time_bucket($1::interval, time) AS bucket,
-                    first(price, time) AS open,
-                    max(price) AS high,
-                    min(price) AS low,
-                    last(price, time) AS close,
-                    avg(volume_5m) AS volume,
-                    avg(liquidity_usd) AS liquidity,
-                    avg(holders) AS holders,
-                    last(price_change_5m, time) AS price_change_5m,
-                    last(price_change_1h, time) AS price_change_1h,
-                    last(price_change_24h, time) AS price_change_24h
-                FROM market_data
-                WHERE token_address = $2 AND chain = $3
-                    AND time > NOW() - INTERVAL '30 days'
-                GROUP BY bucket
-                ORDER BY bucket DESC
-                LIMIT $4
-            """, bucket, token_address, chain, limit)
-            
-            return [dict(row) for row in rows]
-    
     async def get_active_positions(self) -> List[Dict[str, Any]]:
         """Get all active trading positions."""
         async with self.acquire() as conn:
@@ -841,9 +553,9 @@ class DatabaseManager:
             rows = await conn.fetch("""
                 SELECT * FROM token_analysis
                 WHERE token_address = $1 AND chain = $2
-                    AND analysis_timestamp > NOW() - INTERVAL '%s hours'
+                    AND analysis_timestamp > NOW() - make_interval(hours => $3)
                 ORDER BY analysis_timestamp DESC
-            """ % hours_back, token_address, chain)
+            """, token_address, chain, int(hours_back))
             
             return [dict(row) for row in rows]
     
@@ -872,29 +584,6 @@ class DatabaseManager:
                 metrics.get('var_95'), metrics.get('cvar_95'),
                 _dumps(metrics.get('metadata', {}))
             )
-    
-    async def cleanup_old_data(self, days: int = 90) -> None:
-        """Clean up old data to manage storage."""
-        async with self.acquire() as conn:
-            # Clean old market data (keep aggregated data)
-            await conn.execute("""
-                DELETE FROM market_data
-                WHERE time < NOW() - INTERVAL '%s days'
-                AND time NOT IN (
-                    SELECT time_bucket('1 hour', time) 
-                    FROM market_data 
-                    WHERE time < NOW() - INTERVAL '%s days'
-                )
-            """ % (days, days))
-            
-            # Archive old closed trades
-            await conn.execute("""
-                DELETE FROM trades
-                WHERE status = 'closed'
-                AND exit_timestamp < NOW() - INTERVAL '%s days'
-            """ % (days * 2))
-            
-            logger.info(f"Cleaned up data older than {days} days")
     
     async def get_statistics(self) -> Dict[str, Any]:
         """Get database statistics."""
@@ -931,11 +620,9 @@ class DatabaseManager:
     async def get_performance_summary(self) -> Dict[str, Any]:
         """Get comprehensive performance summary from database"""
         try:
-            # ✅ FIX: Use self.pool instead of self.db
             if not self.pool or not self.is_connected:
                 return {'error': 'Database not connected'}
             
-            # ✅ FIX: Use self.pool.acquire() instead of self.db.acquire()
             async with self.pool.acquire() as conn:
                 # Get all closed trades
                 trades = await conn.fetch("""
@@ -951,6 +638,7 @@ class DatabaseManager:
                         MIN(profit_loss) as worst_trade
                     FROM trades
                     WHERE status = 'closed' AND side = 'buy'
+                      AND COALESCE(metadata->>'excluded', 'false') <> 'true'
                 """)
                 
                 row = trades[0] if trades else None
@@ -1030,7 +718,7 @@ class DatabaseManager:
             query = """
                 SELECT id FROM positions 
                 WHERE token_address = $1 
-                ORDER BY created_at DESC 
+                ORDER BY opened_at DESC 
                 LIMIT 1
             """
             result = await self.pool.fetchval(query, token_address)

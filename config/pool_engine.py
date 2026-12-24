@@ -26,6 +26,7 @@ Usage:
 """
 
 import os
+import sys
 import asyncio
 import logging
 from logging.handlers import RotatingFileHandler
@@ -35,7 +36,11 @@ from typing import Dict, List, Optional, Any, Tuple
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
+from urllib.parse import urlsplit
+
 import aiohttp
+
+from core.heartbeat import start_heartbeat
 
 # Wave-F7 — smart per-(module, provider) governor (AIMD backoff, spam clamp,
 # execution priority, coalescing). Pure/self-tested core in
@@ -46,77 +51,56 @@ try:
 except Exception:  # pragma: no cover — governor missing == legacy behaviour
     _get_governor = None
 
-# =========================================================================
-# Dedicated Pool Engine Logging
-# =========================================================================
-log_dir = Path("logs/pool_engine")
-log_dir.mkdir(parents=True, exist_ok=True)
+# One set of files per process: two processes rotating the same file destroy
+# each other's logs.
+def _process_log_dir() -> Path:
+    script = Path(sys.argv[0] or '').resolve()
+    name = script.parent.name if script.parent.parent.name == 'modules' else 'other'
+    return Path("logs/pool_engine") / name
 
+
+log_dir = _process_log_dir()
 log_formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 
-# Pool Engine Logger
+
+def _file_handler(filename: str, max_mb: int) -> logging.Handler:
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        handler = RotatingFileHandler(log_dir / filename, maxBytes=max_mb * 1024 * 1024,
+                                      backupCount=2, delay=True)
+    except OSError:
+        handler = logging.NullHandler()  # read-only filesystem: console only
+    handler.setFormatter(log_formatter)
+    return handler
+
+
 logger = logging.getLogger("PoolEngine")
 logger.setLevel(logging.INFO)
+logger.addHandler(_file_handler('pool_engine.log', 5))
+_console = logging.StreamHandler()
+_console.setFormatter(log_formatter)
+logger.addHandler(_console)
 
-# Main Log - all activity
-main_handler = RotatingFileHandler(log_dir / 'pool_engine.log', maxBytes=10*1024*1024, backupCount=5)
-main_handler.setFormatter(log_formatter)
-main_handler.setLevel(logging.INFO)
-logger.addHandler(main_handler)
-
-# Error Log - errors only
-error_handler = RotatingFileHandler(log_dir / 'pool_engine_errors.log', maxBytes=5*1024*1024, backupCount=3)
-error_handler.setFormatter(log_formatter)
-error_handler.setLevel(logging.ERROR)
-logger.addHandler(error_handler)
-
-# Full Activity Log - comprehensive logging of all operations
-full_handler = RotatingFileHandler(log_dir / 'pool_engine_full.log', maxBytes=20*1024*1024, backupCount=5)
-full_handler.setFormatter(log_formatter)
-full_handler.setLevel(logging.DEBUG)
-full_logger = logging.getLogger("PoolEngine.Full")
-full_logger.setLevel(logging.DEBUG)
-full_logger.addHandler(full_handler)
-# BUG 1: confine to its own file. These are children of "PoolEngine" and were
-# propagating UP to the parent's console + main-file handlers, so every line
-# was emitted three times (parent console, parent main.log, own file). Pinning
-# propagate=False stops the storm while keeping each dedicated audit file.
-full_logger.propagate = False
-
-# Rate Limit Log - rate limit events specifically
-rate_limit_handler = RotatingFileHandler(log_dir / 'pool_engine_rate_limits.log', maxBytes=5*1024*1024, backupCount=3)
-rate_limit_handler.setFormatter(log_formatter)
 rate_limit_logger = logging.getLogger("PoolEngine.RateLimit")
 rate_limit_logger.setLevel(logging.INFO)
-rate_limit_logger.addHandler(rate_limit_handler)
+rate_limit_logger.addHandler(_file_handler('rate_limits.log', 5))
 rate_limit_logger.propagate = False
 
-# Health Check Log - health check results
-health_handler = RotatingFileHandler(log_dir / 'pool_engine_health.log', maxBytes=5*1024*1024, backupCount=3)
-health_handler.setFormatter(log_formatter)
 health_logger = logging.getLogger("PoolEngine.Health")
 health_logger.setLevel(logging.INFO)
-health_logger.addHandler(health_handler)
+health_logger.addHandler(_file_handler('health.log', 2))
 health_logger.propagate = False
 
-# Console output (shared across all pool engine loggers)
-console = logging.StreamHandler()
-console.setFormatter(log_formatter)
-logger.addHandler(console)
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 def _normalize_datetime(dt: Optional[datetime]) -> Optional[datetime]:
-    """
-    Normalize datetime to naive UTC for consistent comparisons.
-    PostgreSQL with asyncpg can return timezone-aware datetimes,
-    but we use datetime.utcnow() which is timezone-naive.
-    """
+    """Aware UTC. Naive values are taken as UTC, never as local time."""
     if dt is None:
         return None
-    if dt.tzinfo is not None:
-        # Convert to UTC and remove timezone info
-        return dt.astimezone(timezone.utc).replace(tzinfo=None)
-    return dt
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
 
 
 # Wave-F5 multi-key support: numbered env/secret variants (KEY, KEY_2 .. KEY_9)
@@ -185,59 +169,61 @@ class Endpoint:
     chain: Optional[str] = None
     supports_ws: bool = False
     ws_url: Optional[str] = None
+    # Runtime demotion after errors. Kept apart from `priority`, which belongs
+    # to the operator, and never persisted. It fades by itself, because an
+    # endpoint that is no longer selected cannot earn it back by succeeding.
+    _penalty: float = 0.0
+    _penalty_at: float = 0.0
+
+    PENALTY_DECAY_PER_MINUTE = 10.0
+    MAX_PENALTY = 500.0
+    # A dead endpoint gets one trial request after this long.
+    UNHEALTHY_RETRY_SECONDS = 300.0
+
+    @property
+    def penalty(self) -> float:
+        minutes = (time.monotonic() - self._penalty_at) / 60.0
+        return max(0.0, self._penalty - minutes * self.PENALTY_DECAY_PER_MINUTE)
+
+    def adjust_penalty(self, delta: float) -> None:
+        self._penalty = min(self.MAX_PENALTY, max(0.0, self.penalty + delta))
+        self._penalty_at = time.monotonic()
+
+    @property
+    def effective_priority(self) -> float:
+        return self.priority + self.penalty
 
     @property
     def is_available(self) -> bool:
-        """Check if endpoint is available for use"""
-        if not self.is_enabled:
-            return False
-        if self.status == EndpointStatus.DISABLED:
-            return False
-        if self.status == EndpointStatus.RATE_LIMITED:
-            if self.rate_limit_until and datetime.now(self.rate_limit_until.tzinfo) < self.rate_limit_until:
-                return False
-        if self.status == EndpointStatus.UNHEALTHY and self.consecutive_failures >= 10:
-            return False
-        return True
+        return self.is_soft_usable and self.seconds_until_available <= 0
 
     @property
     def is_soft_usable(self) -> bool:
-        """
-        True iff the endpoint is enabled and not hard-disabled/permanently-unhealthy.
-
-        Used as a last-resort fallback when ALL endpoints in a pool are rate-limited
-        or transiently unhealthy.  We pick the one whose rate-limit expires soonest
-        rather than returning None and starving callers entirely.
-        """
-        if not self.is_enabled:
-            return False
-        if self.status == EndpointStatus.DISABLED:
-            return False
-        # Permanently unhealthy (>= 10 consecutive failures) is still hard-blocked
-        if self.status == EndpointStatus.UNHEALTHY and self.consecutive_failures >= 10:
-            return False
-        return True
+        """Enabled by the operator, whatever its current health."""
+        return self.is_enabled and self.status != EndpointStatus.DISABLED
 
     @property
     def seconds_until_available(self) -> float:
-        """Seconds until this endpoint becomes available (0 if already available)."""
-        if self.is_available:
-            return 0.0
-        if self.status == EndpointStatus.RATE_LIMITED and self.rate_limit_until:
-            now = datetime.now(self.rate_limit_until.tzinfo)
-            remaining = (self.rate_limit_until - now).total_seconds()
-            return max(0.0, remaining)
-        return float('inf')
+        """Seconds left of a rate-limit cooldown or of a dead endpoint's rest."""
+        now = _utcnow()
+        until = None
+        if self.status == EndpointStatus.RATE_LIMITED:
+            until = _normalize_datetime(self.rate_limit_until)
+        elif self.status == EndpointStatus.UNHEALTHY and self.consecutive_failures >= 10:
+            last = _normalize_datetime(self.last_failure_at)
+            until = last + timedelta(seconds=self.UNHEALTHY_RETRY_SECONDS) if last else None
+        return max(0.0, (until - now).total_seconds()) if until else 0.0
 
     def get_effective_url(self) -> str:
-        """Get URL with API key if applicable"""
-        if self.api_key:
-            # Handle different API key formats
-            if '?' in self.url:
-                return f"{self.url}&api-key={self.api_key}"
-            else:
-                return f"{self.url}?api-key={self.api_key}" if 'api-key' not in self.url else self.url
-        return self.url
+        """URL to call. Helius wants its key in the query string, also when it is
+        registered as a plain SOLANA_RPC. The other keyed APIs take theirs in a
+        header, so their URL is left alone."""
+        is_helius = (self.provider_type == 'HELIUS_API'
+                     or 'helius' in (urlsplit(self.url).hostname or ''))
+        if not is_helius or not self.api_key or 'api-key=' in self.url:
+            return self.url
+        sep = '&' if '?' in self.url else '?'
+        return f"{self.url}{sep}api-key={self.api_key}"
 
 
 @dataclass
@@ -251,7 +237,7 @@ class ProviderEndpoints:
         """Get all available endpoints sorted by priority and health"""
         available = [e for e in self.endpoints if e.is_available]
         # Sort by priority (lower is better), then by health_score (higher is better)
-        return sorted(available, key=lambda e: (e.priority, -e.health_score))
+        return sorted(available, key=lambda e: (e.effective_priority, -e.health_score))
 
     def get_next_endpoint(self) -> Optional[Endpoint]:
         """
@@ -267,17 +253,12 @@ class ProviderEndpoints:
             # rate-limit expiry rather than returning None and starving callers.
             return self._get_least_penalized_fallback()
 
-        # BUG 3 — spread load across all equal-priority healthy endpoints
-        # instead of hammering one. Weighted-RANDOM selection (the previous
-        # behaviour) can return the SAME endpoint many times in a row, which
-        # under a 33-wallet burst meant one Helius key got every call and
-        # starved while sibling keys sat idle. We now ROUND-ROBIN through the
-        # top tier so consecutive get_endpoint() calls rotate to the next
-        # sibling first, only repeating a key after every sibling was handed
-        # out once. Weight is preserved as a tie/ordering influence (higher
-        # weight sorts earlier) but no longer lets one endpoint monopolise.
-        top_priority = available[0].priority
-        top_tier = [e for e in available if e.priority == top_priority]
+        # Rotate through endpoints of equal configured priority. Ten points of
+        # slack keep a small leftover penalty from splitting equals apart.
+        best = available[0].effective_priority
+        base = min(e.priority for e in available if e.effective_priority - best < 10)
+        top_tier = [e for e in available
+                    if e.effective_priority - best < 10 and e.priority == base]
 
         if len(top_tier) == 1:
             return top_tier[0]
@@ -372,12 +353,13 @@ class PoolEngine:
         self._health_check_interval = 3600  # 1 hour
         self._env_fallback_used = False
         self._last_db_sync = None
+        self._reload_interval = 120  # picks up dashboard edits made in another process
 
-        # Cache for quick lookups
         self._endpoint_cache: Dict[str, Endpoint] = {}  # url -> endpoint
-        # endpoint.id -> last time report_success persisted it (throttle)
         self._last_success_persist: Dict[int, datetime] = {}
-
+        # (endpoint id, module, success, error type) -> [count, latency sum,
+        # latency samples, last error message]; written out every flush.
+        self._usage: Dict[tuple, list] = {}
         # Rate limit backoff settings
         self._default_rate_limit_duration = 300  # 5 minutes
         self._max_consecutive_failures = 10
@@ -391,16 +373,8 @@ class PoolEngine:
         self._rl_logged_state: Dict[int, bool] = {}
         self._rl_last_warn_ts: Dict[int, float] = {}
         self._rl_suppressed_count: Dict[int, int] = {}
+        self._starved_warned: Dict[str, float] = {}
         self._rl_warn_throttle_s = 60.0  # re-WARN at most once per endpoint/min
-
-        # FEATURE 4 — keep-alive liveness rotation.
-        # Cheap getHealth/eth_blockNumber ping rotated slowly through EVERY
-        # endpoint (including low-priority fallbacks) so provider keys that
-        # auto-disable on idle (e.g. Ankr 30-day) stay warm. Index walks the
-        # flattened endpoint list; interval is deliberately slow.
-        self._keepalive_interval = 1800  # 30 min between single-endpoint pings
-        self._keepalive_task: Optional[asyncio.Task] = None
-        self._keepalive_cursor = 0
 
         # FEATURE 2/3 — per-provider outbound pacing (token bucket).
         # Reusable async rate limiters keyed by provider_type so any module
@@ -449,6 +423,7 @@ class PoolEngine:
         """
         try:
             self.db_pool = db_pool
+            start_heartbeat()
 
             if db_pool:
                 # Try to load from database
@@ -515,48 +490,68 @@ class PoolEngine:
                     ORDER BY provider_type, priority
                 """)
 
-                if not rows:
-                    return False
-
-                for row in rows:
-                    endpoint = Endpoint(
-                        id=row['id'],
-                        provider_type=row['provider_type'],
-                        name=row['name'],
-                        url=row['url'],
-                        api_key=row['api_key'],
-                        status=EndpointStatus(row['status']),
-                        is_enabled=row['is_enabled'],
-                        priority=row['priority'],
-                        weight=row['weight'],
-                        # Normalize datetimes to naive UTC for consistent comparisons
-                        rate_limit_until=_normalize_datetime(row['rate_limit_until']),
-                        last_success_at=_normalize_datetime(row['last_success_at']),
-                        last_failure_at=_normalize_datetime(row['last_failure_at']),
-                        success_count=row['success_count'],
-                        failure_count=row['failure_count'],
-                        avg_latency_ms=row['avg_latency_ms'] or 0,
-                        health_score=row['health_score'] or 100,
-                        consecutive_failures=row['consecutive_failures'],
-                        chain=row['chain'],
-                        supports_ws=row['supports_ws'],
-                        ws_url=row['ws_url']
-                    )
-
-                    self._add_endpoint(endpoint)
-                    self._endpoint_cache[row['url']] = endpoint
-
-                # Wave-F6 RC-1: collapse same-account duplicate names (the
-                # DB-seeded Helius rows embed the key in the URL and bypass
-                # the api_mappings/_has_api_key dedup paths).
-                self._dedup_endpoints_by_key()
-
-                self._last_db_sync = datetime.utcnow()
-                return True
-
         except Exception as e:
             logger.error(f"Failed to load from database: {e}")
             return False
+
+        # Build the new tables aside and swap them in, so that a reload drops
+        # deleted rows, never duplicates, and is invisible to other tasks.
+        old = {e.id: e for p in self.providers.values() for e in p.endpoints}
+        providers: Dict[str, ProviderEndpoints] = {}
+        cache: Dict[str, Endpoint] = {}
+        for row in rows:
+            try:
+                endpoint = self._endpoint_from_row(row, old.get(row['id']))
+            except Exception as e:
+                logger.error("Skipping unusable rpc_api_pool row %s: %s", row['id'], e)
+                continue
+            group = providers.setdefault(
+                endpoint.provider_type, ProviderEndpoints(provider_type=endpoint.provider_type))
+            group.endpoints.append(endpoint)
+            cache[endpoint.url] = endpoint
+        for name, group in providers.items():
+            if name in self.providers:
+                group.last_selected_index = self.providers[name].last_selected_index
+        self.providers, self._endpoint_cache = providers, cache
+        self._dedup_endpoints_by_key()
+        self._last_db_sync = _utcnow()
+        return bool(rows)
+
+    @staticmethod
+    def _endpoint_from_row(row, known: Optional[Endpoint]) -> Endpoint:
+        """Endpoint for a DB row. `known` is the same endpoint already held by
+        this process; its health is fresher than the shared row, but the
+        identity and priority always come from the row."""
+        endpoint = Endpoint(
+            id=row['id'], provider_type=row['provider_type'], name=row['name'],
+            url=row['url'], api_key=row['api_key'], is_enabled=row['is_enabled'],
+            priority=100 if row['priority'] is None else row['priority'], weight=row['weight'] or 100,
+            chain=row['chain'], supports_ws=bool(row['supports_ws']), ws_url=row['ws_url'],
+            status=EndpointStatus(row['status'] or 'active'),
+            rate_limit_until=_normalize_datetime(row['rate_limit_until']),
+            last_success_at=_normalize_datetime(row['last_success_at']),
+            last_failure_at=_normalize_datetime(row['last_failure_at']),
+            success_count=row['success_count'] or 0,
+            failure_count=row['failure_count'] or 0,
+            avg_latency_ms=float(row['avg_latency_ms'] or 0),
+            health_score=float(row['health_score'] if row['health_score'] is not None else 100),
+            consecutive_failures=row['consecutive_failures'] or 0,
+        )
+        if known is not None and (known.url, known.api_key) == (endpoint.url, endpoint.api_key):
+            for attr in ('_penalty', '_penalty_at', 'rate_limit_count', 'last_rate_limit_at',
+                         'last_success_at', 'last_failure_at', 'success_count', 'failure_count',
+                         'avg_latency_ms', 'health_score', 'consecutive_failures'):
+                setattr(endpoint, attr, getattr(known, attr))
+            if endpoint.status != EndpointStatus.DISABLED:
+                endpoint.status = known.status
+                endpoint.rate_limit_until = known.rate_limit_until
+                # A sibling process may have hit the account limit more recently.
+                shared = _normalize_datetime(row['rate_limit_until'])
+                if row['status'] == 'rate_limited' and shared and shared > _utcnow() and (
+                        known.rate_limit_until is None or shared > known.rate_limit_until):
+                    endpoint.status = EndpointStatus.RATE_LIMITED
+                    endpoint.rate_limit_until = shared
+        return endpoint
 
     async def _load_from_env(self) -> None:
         """Load endpoints from environment variables as fallback"""
@@ -960,9 +955,7 @@ class PoolEngine:
         """Count total endpoints"""
         return sum(len(p.endpoints) for p in self.providers.values())
 
-    # =========================================================================
-    # Public API - Endpoint Selection
-    # =========================================================================
+    # --- Public API - Endpoint Selection
 
     async def get_endpoint(self, provider_type: str, module: str = None,
                            priority: str = None, method: str = None) -> Optional[str]:
@@ -997,29 +990,55 @@ class PoolEngine:
 
         endpoint = provider.get_next_endpoint()
         if not endpoint:
-            # All endpoints are hard-disabled or permanently unhealthy; .env is last resort.
-            logger.warning(f"No available endpoints for: {provider_type} (all hard-blocked)")
+            logger.warning(f"Every endpoint for {provider_type} is disabled")
             return self._get_env_fallback(provider_type)
 
-        available_count = len(provider.get_available_endpoints())
-        if available_count == 0:
-            # Soft fallback: endpoint is rate-limited but will recover — log clearly.
+        if not endpoint.is_available:
             secs = endpoint.seconds_until_available
-            logger.warning(
-                f"All {provider_type} endpoints rate-limited; using least-penalized "
-                f"'{endpoint.name}' (recovers in {secs:.0f}s)"
-            )
-            rate_limit_logger.warning(
-                f"STARVED {provider_type}: returning '{endpoint.name}' "
-                f"despite rate-limit (soonest recovery {secs:.0f}s)"
-            )
-        else:
-            full_logger.debug(
-                f"SELECTED: {provider_type} -> {endpoint.name} "
-                f"(priority={endpoint.priority}, health={endpoint.health_score:.1f})"
-            )
+            if self._is_execution(priority, method):
+                alternative = self._execution_alternative(provider_type)
+                if alternative:
+                    return alternative
+                # Nothing else exists. Handing this out can fail with a 429,
+                # but refusing would block an exit from an open position.
+                logger.error(
+                    f"EXECUTION call on {provider_type}: every endpoint is cooling down, "
+                    f"trying '{endpoint.name}' anyway ({secs:.0f}s left)")
+            else:
+                self._warn_starved(provider_type, endpoint, secs)
 
         return endpoint.get_effective_url()
+
+    @staticmethod
+    def _is_execution(priority: Optional[str], method: Optional[str]) -> bool:
+        gov = _get_governor() if _get_governor else None
+        if gov is not None:
+            return gov._is_execution(priority, method)
+        return str(priority or '').lower() in ('execution', 'quote')
+
+    # Provider types that serve the same chain's JSON-RPC.
+    _EXECUTION_SIBLINGS = {'SOLANA_RPC': 'HELIUS_API', 'HELIUS_API': 'SOLANA_RPC'}
+
+    def _execution_alternative(self, provider_type: str) -> Optional[str]:
+        """An endpoint for the same chain that is not cooling down, or None."""
+        sibling = self.providers.get(self._EXECUTION_SIBLINGS.get(provider_type, ''))
+        if sibling:
+            available = sibling.get_available_endpoints()
+            if available:
+                return available[0].get_effective_url()
+        env_url = self._get_env_fallback(provider_type)
+        if env_url and env_url.startswith('http') and self._find_endpoint(provider_type, env_url) is None:
+            return env_url
+        return None
+
+    def _warn_starved(self, provider_type: str, endpoint: Endpoint, secs: float) -> None:
+        now = time.monotonic()
+        if now - self._starved_warned.get(provider_type, float('-inf')) < self._rl_warn_throttle_s:
+            return
+        self._starved_warned[provider_type] = now
+        logger.warning(
+            f"All {provider_type} endpoints are cooling down; using '{endpoint.name}' "
+            f"({secs:.0f}s left). Add accounts or lower this module's request rate.")
 
     async def get_all_endpoints(self, provider_type: str) -> List[str]:
         """
@@ -1055,9 +1074,7 @@ class PoolEngine:
         endpoints = await self.get_all_endpoints(provider_type)
         return endpoints[:max_fallbacks] if endpoints else []
 
-    # =========================================================================
-    # Public API - Rotated API keys (Wave-F5 multi-key)
-    # =========================================================================
+    # --- Public API - Rotated API keys (Wave-F5 multi-key)
 
     def _select_endpoint(self, provider_type: str) -> Optional[Endpoint]:
         """Rotated healthy endpoint (same policy as get_endpoint, object form)."""
@@ -1104,9 +1121,6 @@ class PoolEngine:
             if endpoint:
                 key = self._extract_api_key(endpoint)
                 if key:
-                    full_logger.debug(
-                        f"KEY SELECTED: {provider_type} -> {endpoint.name} (id={endpoint.id})"
-                    )
                     return (key, endpoint.id)
         # .env fallback — rotate through numbered vars so even DB-less
         # bootstrap spreads load across configured keys.
@@ -1175,9 +1189,7 @@ class PoolEngine:
                 endpoint.provider_type, endpoint.url, error_type, error_message
             )
 
-    # =========================================================================
-    # Public API - Outbound Pacing (FEATURE 2/3)
-    # =========================================================================
+    # --- Public API - Outbound Pacing (FEATURE 2/3)
 
     def configure_rate_limiter(
         self, provider_type: str, rps: float, burst: Optional[float] = None
@@ -1251,9 +1263,7 @@ class PoolEngine:
         except Exception as e:
             logger.debug(f"acquire_rate_limit({provider_type}) no-op: {e}")
 
-    # =========================================================================
-    # Wave-F7 — RPC Governor plumbing
-    # =========================================================================
+    # --- Wave-F7 — RPC Governor plumbing
 
     def _governor(self):
         """Governor singleton, or None (fail-soft)."""
@@ -1304,8 +1314,6 @@ class PoolEngine:
 
     def _start_governor_tasks(self) -> None:
         """Load governor knobs from DB + start the status flush loop."""
-        if self._governor() is None:
-            return
         if self._governor_flush_task is None or self._governor_flush_task.done():
             self._governor_flush_task = asyncio.create_task(self._governor_flush_loop())
 
@@ -1335,6 +1343,11 @@ class PoolEngine:
         while True:
             try:
                 await asyncio.sleep(self._governor_flush_interval)
+                await self._flush_usage()
+                if (self.db_pool and self._last_db_sync
+                        and _utcnow() - self._last_db_sync > timedelta(seconds=self._reload_interval)):
+                    await self._load_from_database()
+                    await self._load_governor_config()
                 gov = self._governor()
                 if gov is None or not self.db_pool:
                     continue
@@ -1405,7 +1418,7 @@ class PoolEngine:
         if gov is not None:
             try:
                 for r in gov.snapshot():
-                    r['updated_at'] = datetime.utcnow().isoformat()
+                    r['updated_at'] = _utcnow().isoformat()
                     merged[(r['module'], r['provider_type'])] = r
             except Exception:
                 pass
@@ -1442,9 +1455,7 @@ class PoolEngine:
 
         return None
 
-    # =========================================================================
-    # Public API - Status Reporting
-    # =========================================================================
+    # --- Public API - Status Reporting
 
     async def report_rate_limit(
         self,
@@ -1471,22 +1482,29 @@ class PoolEngine:
         if not endpoint:
             return
 
-        # Honour a caller-supplied duration exactly (e.g. parsed Retry-After);
-        # otherwise exponential back-off so repeated 429s cool down (cap 30 min).
+        now = _utcnow()
+        cooling = not endpoint.is_available and endpoint.status == EndpointStatus.RATE_LIMITED
+        last = _normalize_datetime(endpoint.last_rate_limit_at)
+        if last and now - last > timedelta(hours=1):
+            endpoint.rate_limit_count = 0
         if duration_seconds:
             duration = duration_seconds
         else:
-            base = self._default_rate_limit_duration  # 300 s
-            duration = min(base * (2 ** max(0, endpoint.rate_limit_count)), 1800)
+            # Back off exponentially per rate-limit episode, capped at 30 min.
+            # Other requests of the same burst do not count as new episodes.
+            episodes = max(0, endpoint.rate_limit_count - (1 if cooling else 0))
+            duration = min(self._default_rate_limit_duration * 2 ** episodes, 1800)
 
+        until = now + timedelta(seconds=duration)
+        if cooling:
+            until = max(until, _normalize_datetime(endpoint.rate_limit_until) or until)
+        else:
+            endpoint.rate_limit_count += 1
+            endpoint.health_score = max(0, endpoint.health_score - 10)
+            endpoint.adjust_penalty(50)
         endpoint.status = EndpointStatus.RATE_LIMITED
-        endpoint.rate_limit_until = datetime.utcnow() + timedelta(seconds=duration)
-        endpoint.rate_limit_count += 1
-        endpoint.last_rate_limit_at = datetime.utcnow()
-        endpoint.health_score = max(0, endpoint.health_score - 10)
-
-        # Move to end of queue by increasing priority
-        endpoint.priority = min(endpoint.priority + 50, 1000)
+        endpoint.rate_limit_until = until
+        endpoint.last_rate_limit_at = now
 
         # BUG 1 — single concise log line per STATE TRANSITION, not per 429.
         # The previous code emitted the same WARNING from three loggers
@@ -1502,7 +1520,7 @@ class PoolEngine:
         rate_limit_msg = (
             f"Rate limited: {provider_type} - {endpoint.name} "
             f"(until {endpoint.rate_limit_until}, count={endpoint.rate_limit_count}, "
-            f"duration={duration}s, priority={endpoint.priority})"
+            f"duration={duration}s, penalty={endpoint.penalty:.0f})"
         )
         if not was_logged or (now_mono - last_warn) >= self._rl_warn_throttle_s:
             suppressed = self._rl_suppressed_count.pop(eid, 0)
@@ -1520,11 +1538,9 @@ class PoolEngine:
         # Audit trail (file-only; not console) keeps full forensic history.
         rate_limit_logger.info(rate_limit_msg)
 
-        # Update database
-        await self._update_endpoint_status(endpoint)
-
-        # Log usage
-        await self._log_usage(endpoint, False, error_type='rate_limit', error_message=error_message)
+        self._log_usage(endpoint, False, error_type='rate_limit', error_message=error_message)
+        if not cooling:
+            await self._update_endpoint_status(endpoint)
 
     def _note_rate_limit_recovery(self, endpoint: Endpoint) -> None:
         """
@@ -1564,12 +1580,12 @@ class PoolEngine:
 
         prev_status = endpoint.status
         endpoint.success_count += 1
-        endpoint.last_success_at = datetime.utcnow()
+        endpoint.last_success_at = _utcnow()
         endpoint.consecutive_failures = 0
 
         # Reset status if it was rate limited and limit has passed
         if endpoint.status == EndpointStatus.RATE_LIMITED:
-            if not endpoint.rate_limit_until or datetime.utcnow() >= endpoint.rate_limit_until:
+            if not endpoint.rate_limit_until or _utcnow() >= endpoint.rate_limit_until:
                 endpoint.status = EndpointStatus.ACTIVE
                 endpoint.rate_limit_until = None
                 self._note_rate_limit_recovery(endpoint)
@@ -1577,7 +1593,7 @@ class PoolEngine:
         # Reset status if it was unhealthy
         if endpoint.status == EndpointStatus.UNHEALTHY:
             endpoint.status = EndpointStatus.ACTIVE
-            full_logger.info(f"Endpoint recovered from unhealthy: {endpoint.name}")
+            health_logger.info(f"Endpoint recovered from unhealthy: {endpoint.name}")
 
         # Update latency (rolling average)
         if latency_ms:
@@ -1591,24 +1607,8 @@ class PoolEngine:
         latency_score = max(0, 100 - (endpoint.avg_latency_ms / 10))  # Lower latency = higher score
         endpoint.health_score = min(100, (success_rate * 70) + (latency_score * 0.3))
 
-        # PRIORITY RECOVERY: If priority was penalized, gradually recover it
-        # Base priority is typically 100, so if it's higher, we can improve it
-        base_priority = 100
-        if endpoint.priority > base_priority:
-            # Recover 5 priority points on each success (min base_priority)
-            old_priority = endpoint.priority
-            endpoint.priority = max(base_priority, endpoint.priority - 5)
-            if endpoint.priority != old_priority:
-                full_logger.debug(
-                    f"Priority improved for {endpoint.name}: {old_priority} -> {endpoint.priority}"
-                )
-
-        # Log to full activity log
-        full_logger.debug(
-            f"SUCCESS: {provider_type} - {endpoint.name} | "
-            f"latency={latency_ms}ms | priority={endpoint.priority} | "
-            f"health={endpoint.health_score:.1f}"
-        )
+        endpoint.adjust_penalty(-5)
+        self._log_usage(endpoint, True, latency_ms=latency_ms)
 
         # Persist to rpc_api_pool so the dashboard (which reads the DB, not
         # this process's memory) reflects recovery/latency/score. Only the
@@ -1618,15 +1618,12 @@ class PoolEngine:
         # otherwise at most once per 60s per endpoint — report_success fires
         # on every RPC call and must not become a DB write storm.
         if endpoint.id is not None and self.db_pool:
-            now = datetime.utcnow()
+            now = _utcnow()
             last = self._last_success_persist.get(endpoint.id)
             if (endpoint.status != prev_status or last is None
-                    or (now - last).total_seconds() >= 60):
+                    or (now - last).total_seconds() >= 300):
                 self._last_success_persist[endpoint.id] = now
-                asyncio.create_task(self._update_endpoint_status(endpoint))
-
-        # Log usage (don't await to avoid blocking)
-        asyncio.create_task(self._log_usage(endpoint, True, latency_ms=latency_ms))
+                await self._update_endpoint_status(endpoint)
 
     async def report_failure(
         self,
@@ -1649,41 +1646,33 @@ class PoolEngine:
             return
 
         endpoint.failure_count += 1
-        endpoint.last_failure_at = datetime.utcnow()
+        endpoint.last_failure_at = _utcnow()
         endpoint.consecutive_failures += 1
 
         # Decrease health score
         endpoint.health_score = max(0, endpoint.health_score - 5)
 
-        # PRIORITY PENALTY: Increase priority (lower = better, higher = worse)
-        # Penalize by 10 points per failure (smaller than rate limit penalty of 50)
-        old_priority = endpoint.priority
-        endpoint.priority = min(endpoint.priority + 10, 500)
-
-        # Log to full activity log
-        full_logger.info(
-            f"FAILURE: {provider_type} - {endpoint.name} | "
-            f"error={error_type or 'unknown'} | priority: {old_priority} -> {endpoint.priority} | "
+        endpoint.adjust_penalty(10)
+        health_logger.info(
+            f"FAILURE: {provider_type} - {endpoint.name} | error={error_type or 'unknown'} | "
             f"consecutive_failures={endpoint.consecutive_failures}"
         )
 
         # Mark as unhealthy if too many consecutive failures
-        if endpoint.consecutive_failures >= self._max_consecutive_failures:
+        became_unhealthy = (endpoint.consecutive_failures >= self._max_consecutive_failures
+                            and endpoint.status == EndpointStatus.ACTIVE)
+        if became_unhealthy:
             endpoint.status = EndpointStatus.UNHEALTHY
-            # Additional priority penalty for unhealthy endpoints
-            endpoint.priority = min(endpoint.priority + 100, 1000)
-            unhealthy_msg = (
+            endpoint.adjust_penalty(100)
+            logger.warning(
                 f"Endpoint marked unhealthy: {provider_type} - {endpoint.name} "
-                f"(consecutive failures: {endpoint.consecutive_failures}, priority: {endpoint.priority})"
-            )
-            logger.warning(unhealthy_msg)
-            health_logger.warning(unhealthy_msg)
+                f"({endpoint.consecutive_failures} consecutive failures); "
+                f"next trial in {endpoint.UNHEALTHY_RETRY_SECONDS:.0f}s")
 
-        # Persist changes to database
-        await self._update_endpoint_status(endpoint)
-
-        # Log usage
-        await self._log_usage(endpoint, False, error_type=error_type, error_message=error_message)
+        self._log_usage(endpoint, False, error_type=error_type, error_message=error_message)
+        # The first failure and the transition are what others need to see.
+        if became_unhealthy or endpoint.consecutive_failures == 1:
+            await self._update_endpoint_status(endpoint)
 
     def _find_endpoint(self, provider_type: str, url: str) -> Optional[Endpoint]:
         """Find endpoint by provider type and URL"""
@@ -1716,12 +1705,11 @@ class PoolEngine:
                         last_rate_limit_at = $5,
                         health_score = $6,
                         consecutive_failures = $7,
-                        priority = $8,
-                        last_success_at = $9,
-                        last_failure_at = $10,
-                        success_count = $11,
-                        failure_count = $12,
-                        avg_latency_ms = $13
+                        last_success_at = $8,
+                        last_failure_at = $9,
+                        success_count = $10,
+                        failure_count = $11,
+                        avg_latency_ms = $12
                     WHERE id = $1
                 """,
                     endpoint.id,
@@ -1731,7 +1719,6 @@ class PoolEngine:
                     endpoint.last_rate_limit_at,
                     endpoint.health_score,
                     endpoint.consecutive_failures,
-                    endpoint.priority,
                     endpoint.last_success_at,
                     endpoint.last_failure_at,
                     endpoint.success_count,
@@ -1741,48 +1728,50 @@ class PoolEngine:
         except Exception as e:
             logger.error(f"Failed to update endpoint status in DB: {e}")
 
-    async def _log_usage(
-        self,
-        endpoint: Endpoint,
-        success: bool,
-        latency_ms: int = None,
-        error_type: str = None,
-        error_message: str = None,
-        module_name: str = None
-    ) -> None:
-        """Log endpoint usage to database"""
-        if not self.db_pool:
-            return
+    def _log_usage(self, endpoint: Endpoint, success: bool, latency_ms: int = None,
+                   error_type: str = None, error_message: str = None) -> None:
+        """Count one request in memory; _flush_usage writes the totals."""
+        try:
+            from config.rpc_governor import get_calling_module
+            module = get_calling_module()
+        except Exception:
+            module = None
+        row = self._usage.setdefault((endpoint.id, module, success, error_type), [0, 0, 0, None])
+        row[0] += 1
+        if latency_ms:
+            row[1] += latency_ms
+            row[2] += 1
+        if error_message:
+            row[3] = str(error_message)[:500]
 
+    async def _flush_usage(self) -> None:
+        """One row per (endpoint, module, outcome) and interval, not per request."""
+        if not self.db_pool or not self._usage:
+            return
+        batch, self._usage = self._usage, {}
+        rows = [(eid, (module or '')[:50] or None, ok, round(lat / n) if n else None,
+                 (err or '')[:100] or None, msg, count)
+                for (eid, module, ok, err), (count, lat, n, msg) in batch.items()]
         try:
             async with self.db_pool.acquire() as conn:
-                await conn.execute("""
+                # The join skips endpoints deleted since the request was made.
+                await conn.executemany("""
                     INSERT INTO rpc_api_usage_history (
                         endpoint_id, module_name, success, latency_ms,
-                        error_type, error_message
-                    ) VALUES ($1, $2, $3, $4, $5, $6)
-                """,
-                    endpoint.id,
-                    module_name,
-                    success,
-                    latency_ms,
-                    error_type,
-                    error_message
-                )
+                        error_type, error_message, request_count)
+                    SELECT p.id, $2, $3, $4, $5, $6, $7
+                    FROM rpc_api_pool p WHERE p.id = $1
+                """, rows)
         except Exception as e:
-            logger.debug(f"Failed to log usage: {e}")
+            logger.warning(f"Endpoint usage totals lost for one interval: {e}")
 
-    # =========================================================================
-    # Health Check
-    # =========================================================================
+    # --- Health Check
 
     def _start_health_check_task(self) -> None:
         """Start background health check task"""
         if self._health_check_task is None or self._health_check_task.done():
             self._health_check_task = asyncio.create_task(self._health_check_loop())
             logger.info("Started health check background task")
-        # FEATURE 4 — also start the slow keep-alive rotation alongside.
-        self._start_keepalive_task()
         # Wave-F7 — governor: load DB knobs + start the status flush loop.
         self._start_governor_tasks()
 
@@ -1791,7 +1780,7 @@ class PoolEngine:
         while True:
             try:
                 await asyncio.sleep(self._health_check_interval)
-                await self.run_health_checks()
+                await self.run_health_checks(claim=True)
             except asyncio.CancelledError:
                 logger.info("Health check task cancelled")
                 break
@@ -1799,107 +1788,39 @@ class PoolEngine:
                 logger.error(f"Error in health check loop: {e}")
                 await asyncio.sleep(60)  # Wait before retry
 
-    def _start_keepalive_task(self) -> None:
-        """Start the slow keep-alive liveness rotation (FEATURE 4)."""
-        if self._keepalive_interval <= 0:
-            return
-        if self._keepalive_task is None or self._keepalive_task.done():
-            self._keepalive_task = asyncio.create_task(self._keepalive_loop())
-            logger.info(
-                f"Started keep-alive rotation (every {self._keepalive_interval}s, "
-                "1 endpoint per tick)"
-            )
+    @staticmethod
+    def _is_http_rpc(endpoint: Endpoint) -> bool:
+        return (endpoint.provider_type.endswith('_RPC') or endpoint.provider_type == 'HELIUS_API') \
+            and endpoint.url.startswith('http')
 
-    async def _keepalive_loop(self) -> None:
-        """
-        FEATURE 4 — keep provider keys warm.
-
-        Providers like Ankr DISABLE keys idle for ~30 days. The full health
-        check only probes RPC endpoints and runs hourly; low-priority/poor-ping
-        fallbacks that selection never picks could still go cold. This loop
-        rotates a SINGLE cheap liveness ping (Solana getHealth / EVM
-        eth_blockNumber) through EVERY enabled endpoint — one per tick on a
-        deliberately slow schedule — so each endpoint is touched several times
-        per week regardless of selection. Adds negligible load and does not
-        influence selection (we report success only; a failure here does not
-        penalise an otherwise-unused fallback into the unhealthy state).
-        """
-        while True:
-            try:
-                await asyncio.sleep(self._keepalive_interval)
-                endpoint = self._next_keepalive_endpoint()
-                if endpoint is None:
-                    continue
-                await self._keepalive_ping(endpoint)
-            except asyncio.CancelledError:
-                logger.info("Keep-alive task cancelled")
-                break
-            except Exception as e:
-                logger.debug(f"Keep-alive loop error: {e}")
-                await asyncio.sleep(60)
-
-    def _flatten_endpoints(self) -> List[Endpoint]:
-        """Flatten all endpoints across providers into one ordered list."""
-        flat: List[Endpoint] = []
-        for provider in self.providers.values():
-            flat.extend(provider.endpoints)
-        return flat
-
-    def _next_keepalive_endpoint(self) -> Optional[Endpoint]:
-        """Pick the next endpoint to keep warm, walking the flattened list."""
-        flat = [e for e in self._flatten_endpoints() if e.is_enabled]
-        if not flat:
+    async def _claim_health_checks(self) -> Optional[set]:
+        """Ids this process should probe now. All module processes share one
+        pool table; without the claim each would probe every endpoint hourly.
+        None means no database, so probe everything."""
+        if not self.db_pool:
             return None
-        idx = self._keepalive_cursor % len(flat)
-        self._keepalive_cursor = (self._keepalive_cursor + 1) % len(flat)
-        return flat[idx]
-
-    async def _keepalive_ping(self, endpoint: Endpoint) -> None:
-        """
-        Cheap liveness ping for keep-alive. RPC endpoints get a real
-        getHealth/eth_blockNumber; non-RPC (API) endpoints are skipped (no
-        universal cheap probe). Success is reported (keeps last_success fresh,
-        which is what providers watch for idle-disable); failure is logged at
-        DEBUG only and does NOT mark the endpoint unhealthy — this is a warmth
-        ping for fallbacks, not a selection-affecting health verdict.
-        """
         try:
-            if 'RPC' not in endpoint.provider_type and not endpoint.chain:
-                return
-            if endpoint.chain == 'solana' or 'solana' in endpoint.provider_type.lower():
-                payload = {"jsonrpc": "2.0", "id": 1, "method": "getHealth"}
-            else:
-                payload = {"jsonrpc": "2.0", "id": 1, "method": "eth_blockNumber", "params": []}
-            start = time.time()
-            async with aiohttp.ClientSession() as session:
-                async with session.post(
-                    endpoint.get_effective_url(),
-                    json=payload,
-                    timeout=aiohttp.ClientTimeout(total=8),
-                ) as response:
-                    latency = int((time.time() - start) * 1000)
-                    if response.status == 200:
-                        await self.report_success(
-                            endpoint.provider_type, endpoint.url, latency
-                        )
-                        health_logger.info(
-                            f"Keep-alive OK: {endpoint.name} ({latency}ms)"
-                        )
-                        return
-                    health_logger.debug(
-                        f"Keep-alive non-200 for {endpoint.name}: {response.status}"
-                    )
+            async with self.db_pool.acquire() as conn:
+                rows = await conn.fetch("""
+                    UPDATE rpc_api_pool SET last_health_check_at = NOW()
+                    WHERE is_enabled AND (last_health_check_at IS NULL
+                        OR last_health_check_at < NOW() - make_interval(secs => $1))
+                    RETURNING id
+                """, float(self._health_check_interval) * 0.9)
+            return {r['id'] for r in rows}
         except Exception as e:
-            health_logger.debug(f"Keep-alive ping failed for {endpoint.name}: {e}")
+            logger.warning(f"Health check claim failed: {e}")
+            return set()
 
-    async def run_health_checks(self) -> Dict[str, Any]:
+    async def run_health_checks(self, claim: bool = False) -> Dict[str, Any]:
         """
-        Run health checks on all endpoints
+        Probe every JSON-RPC endpoint. With claim=True only those that no other
+        process has probed in the last interval.
 
         Returns:
             Dict with health check results
         """
-        logger.info("Running health checks on all endpoints...")
+        claimed = await self._claim_health_checks() if claim else None
         results = {
             'checked': 0,
             'healthy': 0,
@@ -1910,18 +1831,20 @@ class PoolEngine:
 
         for provider_type, provider in self.providers.items():
             for endpoint in provider.endpoints:
+                if claimed is not None and endpoint.id not in claimed:
+                    continue
                 results['checked'] += 1
 
                 # Check if rate limit has expired
                 if endpoint.status == EndpointStatus.RATE_LIMITED:
-                    if endpoint.rate_limit_until and datetime.utcnow() >= endpoint.rate_limit_until:
+                    if endpoint.rate_limit_until and _utcnow() >= endpoint.rate_limit_until:
                         endpoint.status = EndpointStatus.ACTIVE
                         endpoint.rate_limit_until = None
                         results['recovered'] += 1
                         self._note_rate_limit_recovery(endpoint)
 
                 # For RPC endpoints, try a simple health check
-                if 'RPC' in provider_type and endpoint.is_enabled:
+                if self._is_http_rpc(endpoint) and endpoint.is_enabled:
                     try:
                         is_healthy = await self._check_rpc_health(endpoint)
                         if is_healthy:
@@ -1935,6 +1858,7 @@ class PoolEngine:
                             results['unhealthy'] += 1
                             # Mark endpoint as unhealthy if check fails
                             endpoint.consecutive_failures += 1
+                            endpoint.last_failure_at = _utcnow()
                             if endpoint.status != EndpointStatus.RATE_LIMITED:
                                 endpoint.status = EndpointStatus.UNHEALTHY
                                 endpoint.health_score = max(0, endpoint.health_score - 15)
@@ -1954,11 +1878,8 @@ class PoolEngine:
                     elif endpoint.status == EndpointStatus.UNHEALTHY:
                         results['unhealthy'] += 1
 
-                # Update last health check time
-                endpoint.last_health_check_at = datetime.utcnow()
-
-        # Sync to database
-        await self._sync_to_database()
+                endpoint.last_health_check_at = _utcnow()
+                await self._update_endpoint_status(endpoint)
 
         health_check_msg = (
             f"Health check complete: {results['checked']} checked, "
@@ -1974,7 +1895,8 @@ class PoolEngine:
         """Check health of an RPC endpoint"""
         try:
             # Different health checks for different chains
-            if endpoint.chain == 'solana':
+            # `chain` is optional on the dashboard form; the provider type is not.
+            if endpoint.chain == 'solana' or endpoint.provider_type in ('SOLANA_RPC', 'HELIUS_API'):
                 payload = {"jsonrpc": "2.0", "id": 1, "method": "getHealth"}
             else:
                 payload = {"jsonrpc": "2.0", "id": 1, "method": "eth_blockNumber", "params": []}
@@ -1988,8 +1910,8 @@ class PoolEngine:
                 ) as response:
                     latency = int((time.time() - start) * 1000)
                     if response.status == 200:
-                        data = await response.json()
-                        if 'result' in data or 'error' not in data:
+                        data = await response.json(content_type=None)
+                        if isinstance(data, dict) and 'result' in data:
                             await self.report_success(endpoint.provider_type, endpoint.url, latency)
                             return True
                     return False
@@ -2008,15 +1930,20 @@ class PoolEngine:
                 for endpoint in provider.endpoints:
                     await self._update_endpoint_status(endpoint)
 
-            self._last_db_sync = datetime.utcnow()
+            self._last_db_sync = _utcnow()
             logger.debug("Synced endpoint status to database")
 
         except Exception as e:
             logger.error(f"Failed to sync to database: {e}")
 
-    # =========================================================================
-    # CRUD Operations for Dashboard
-    # =========================================================================
+    # --- CRUD Operations for Dashboard
+
+    @staticmethod
+    def _valid_url(url: Any) -> bool:
+        if str(url or '').lower().startswith(('http://', 'https://', 'ws://', 'wss://')):
+            return True
+        logger.error("Rejected endpoint: the URL must start with http(s):// or ws(s)://")
+        return False
 
     async def add_endpoint(
         self,
@@ -2028,7 +1955,7 @@ class PoolEngine:
         priority: int = 100
     ) -> Optional[int]:
         """Add a new endpoint"""
-        if not self.db_pool:
+        if not self.db_pool or not self._valid_url(url):
             return None
 
         try:
@@ -2087,11 +2014,16 @@ class PoolEngine:
             param_num = 2
 
             allowed_fields = ['name', 'url', 'api_key', 'priority', 'weight', 'is_enabled', 'chain']
-            for field in allowed_fields:
-                if field in updates:
-                    set_clauses.append(f"{field} = ${param_num}")
-                    values.append(updates[field])
+            for column in allowed_fields:
+                if column in updates:
+                    set_clauses.append(f"{column} = ${param_num}")
+                    values.append(updates[column])
                     param_num += 1
+            if 'url' in updates and not self._valid_url(updates['url']):
+                return False
+            if {'url', 'api_key', 'is_enabled'} & updates.keys():
+                # The old health verdict says nothing about the new settings.
+                set_clauses.append("status = 'active', consecutive_failures = 0, rate_limit_until = NULL")
 
             if not set_clauses:
                 return False
@@ -2221,28 +2153,30 @@ class PoolEngine:
                 # Overall stats
                 overall = await conn.fetchrow("""
                     SELECT
-                        COUNT(*) as total_requests,
-                        SUM(CASE WHEN success THEN 1 ELSE 0 END) as successful,
-                        SUM(CASE WHEN NOT success THEN 1 ELSE 0 END) as failed,
-                        AVG(latency_ms) as avg_latency,
+                        COALESCE(SUM(request_count), 0) as total_requests,
+                        COALESCE(SUM(request_count) FILTER (WHERE success), 0) as successful,
+                        COALESCE(SUM(request_count) FILTER (WHERE NOT success), 0) as failed,
+                        SUM(latency_ms::numeric * request_count) / NULLIF(SUM(request_count)
+                            FILTER (WHERE latency_ms IS NOT NULL), 0) as avg_latency,
                         COUNT(DISTINCT endpoint_id) as endpoints_used
                     FROM rpc_api_usage_history
-                    WHERE created_at > NOW() - INTERVAL '%s hours'
-                """ % hours)
+                    WHERE created_at > NOW() - make_interval(hours => $1)
+                """, int(hours))
 
                 # Per provider stats
                 per_provider = await conn.fetch("""
                     SELECT
                         p.provider_type,
-                        COUNT(*) as requests,
-                        SUM(CASE WHEN h.success THEN 1 ELSE 0 END) as successful,
-                        AVG(h.latency_ms) as avg_latency
+                        SUM(h.request_count) as requests,
+                        COALESCE(SUM(h.request_count) FILTER (WHERE h.success), 0) as successful,
+                        SUM(h.latency_ms::numeric * h.request_count) / NULLIF(SUM(h.request_count)
+                            FILTER (WHERE h.latency_ms IS NOT NULL), 0) as avg_latency
                     FROM rpc_api_usage_history h
                     JOIN rpc_api_pool p ON p.id = h.endpoint_id
-                    WHERE h.created_at > NOW() - INTERVAL '%s hours'
+                    WHERE h.created_at > NOW() - make_interval(hours => $1)
                     GROUP BY p.provider_type
                     ORDER BY requests DESC
-                """ % hours)
+                """, int(hours))
 
                 return {
                     'overall': serialize_dict(dict(overall)) if overall else {},
@@ -2254,9 +2188,7 @@ class PoolEngine:
             logger.error(f"Failed to get usage stats: {e}")
             return {}
 
-    # =========================================================================
-    # Cleanup
-    # =========================================================================
+    # --- Cleanup
 
     async def shutdown(self) -> None:
         """Shutdown the pool engine"""
@@ -2269,13 +2201,6 @@ class PoolEngine:
             except asyncio.CancelledError:
                 pass
 
-        if self._keepalive_task:
-            self._keepalive_task.cancel()
-            try:
-                await self._keepalive_task
-            except asyncio.CancelledError:
-                pass
-
         if self._governor_flush_task:
             self._governor_flush_task.cancel()
             try:
@@ -2283,7 +2208,7 @@ class PoolEngine:
             except asyncio.CancelledError:
                 pass
 
-        # Final sync to database
+        await self._flush_usage()
         await self._sync_to_database()
 
         self.initialized = False

@@ -7,7 +7,6 @@ not the hardcoded *10**18 of utils.helpers.ether_to_wei.
 """
 
 from decimal import Decimal
-from unittest.mock import MagicMock
 
 import pytest
 

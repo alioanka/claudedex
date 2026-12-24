@@ -33,8 +33,8 @@ Enforcement is an in-process, lock-protected counter keyed on the UTC date,
 persisted to a small JSON file so a process restart / crash-loop cannot reset
 the count and re-spend within the same day. Each module runs as its own
 subprocess, so the JSON file (default logs/.llm_budget.json) is the shared,
-cross-process source of truth. Concurrent writers use an atomic replace; an
-occasional lost increment is acceptable for an approximate safety cap.
+cross-process source of truth: every read-modify-write holds an flock. If the
+file cannot be read or written, the calls this process already made still count.
 
 Global-cap resolution (first hit wins):
   1. explicit `cap=` argument
@@ -57,10 +57,12 @@ Self-check: ``python -m core.llm_budget``
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import logging
 import os
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Optional
@@ -83,6 +85,7 @@ _lock = threading.Lock()
 _logger = logging.getLogger("llm_budget")
 
 _state = {"day": "", "count": 0, "counts": {}}  # type: ignore[var-annotated]
+_own_today: Dict[str, Dict[str, int]] = {}  # day -> calls this process made
 _warned: Dict[str, str] = {}  # bucket -> day the "budget reached" WARNING fired
 
 
@@ -90,10 +93,25 @@ def _today() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
 
+@contextmanager
+def _file_lock():
+    """Serialise the read-modify-write across processes."""
+    try:
+        _BUDGET_FILE.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(_BUDGET_FILE.with_suffix(".lock"), "w")
+    except OSError:
+        yield  # read-only disk: the in-process count below still caps spend
+        return
+    with fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        yield
+
+
 def _load_from_disk() -> dict:
     try:
         with _BUDGET_FILE.open("r") as fh:
-            return json.load(fh)
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
     except Exception:
         return {}
 
@@ -128,8 +146,8 @@ def _save_to_disk(day: str, counts: Dict[str, int]) -> None:
             # `count` is kept for backward-compat with old readers.
             json.dump({"day": day, "count": total, "counts": counts}, fh)
         tmp.replace(_BUDGET_FILE)  # atomic
-    except Exception:
-        pass  # best-effort; the in-memory counter still enforces within the run
+    except Exception as e:
+        _logger.error("[llm_budget] cannot persist spend to %s: %s", _BUDGET_FILE, e)
 
 
 def _resolve_cap(config: Optional[dict], explicit: Optional[int]) -> int:
@@ -217,12 +235,12 @@ def try_consume(
         for b, d in _DEFAULT_CEILINGS.items()
     }
 
-    with _lock:
+    with _lock, _file_lock():
         today = _today()
-        disk = _load_from_disk()
-        counts = _counts_for_today(disk, today)
-        if disk.get("day") != today:
-            _warned.clear()  # new UTC day -> allow warnings to fire again
+        counts = _counts_for_today(_load_from_disk(), today)
+        # What this process already spent counts even if the file was lost.
+        for b, n in _own_today.get(today, {}).items():
+            counts[b] = max(counts.get(b, 0), n)
 
         total = int(sum(counts.values()))
         used = int(counts.get(bucket, 0))
@@ -271,6 +289,10 @@ def try_consume(
             return False
 
         counts[bucket] = used + 1
+        if today not in _own_today:
+            _own_today.clear()
+        own = _own_today.setdefault(today, {})
+        own[bucket] = own.get(bucket, 0) + 1
         _save_to_disk(today, counts)
         _state.update({
             "day": today,
@@ -304,6 +326,7 @@ if __name__ == "__main__":  # tiny self-check (no network, no DB)
 
     # Reservation isolation: a fresh day/file, tiny reserved buckets.
     _BUDGET_FILE = Path(tempfile.mkdtemp()) / ".llm_budget.json"
+    _own_today.clear()
     cfg = {
         "llm_daily_max_calls": 10,
         "llm_reserve_ai": 4,

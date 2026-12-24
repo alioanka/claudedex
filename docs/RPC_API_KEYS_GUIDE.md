@@ -32,7 +32,7 @@ Pick ONE of (checked in this order):
 1. **Encrypted DB (preferred for prod)** — store each key in the
    `secure_credentials` table under the same names (`HELIUS_API_KEY`,
    `HELIUS_API_KEY_2`, ...), e.g. via the dashboard credentials page or
-   `setup_env_keys.py`. `pool_engine.initialize()` probes the secrets
+   `scripts/update_credential.py`. `pool_engine.initialize()` probes the secrets
    manager for all numbered variants and registers each as an endpoint.
 2. **Dashboard `/settings/rpc-api`** — add rows directly to the pool
    (`rpc_api_pool` table). Multiple rows per provider_type already work;

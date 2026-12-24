@@ -5,12 +5,7 @@ artifacts the live engine reads (`models/*.pkl`, `models/scaler.pkl`,
 
 WHY THIS EXISTS
 ---------------
-`scripts/retrain_models.py` trains three *separate* legacy models into
-`ml/models/` and NEVER builds an `EnsemblePredictor` nor writes the `models/`
-artifacts the engine loads — so it could never flip the live ML path off its
-`heuristic_fallback`. This script closes that gap. It is the canonical ensemble
-retrain entrypoint (retrain_models.py is superseded for the ensemble, kept for
-the legacy single models).
+Without these artifacts the engine's ML path stays on `heuristic_fallback`.
 
 FEATURE PARITY (the critical invariant)
 ---------------------------------------

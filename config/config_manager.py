@@ -3,15 +3,14 @@ Configuration Manager for DexScreener Trading Bot
 Centralized configuration management with validation, hot-reloading, and environment handling
 """
 from __future__ import annotations
-from typing import Tuple, List, Dict, Any, Optional, Callable, Union
+from typing import List, Dict, Any, Optional, Callable
 
 import os
 import json
 import yaml
 import asyncio
-import hashlib
 from datetime import datetime
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass
 from pathlib import Path
 import logging
 from enum import Enum
@@ -19,7 +18,6 @@ from enum import Enum
 import aiofiles
 from pydantic import BaseModel, ValidationError, validator, Field
 from pydantic.types import SecretStr
-from jsonschema import validate, ValidationError as JsonValidationError
 
 from security.encryption import EncryptionManager
 
@@ -722,15 +720,25 @@ class ConfigManager:
             config_data = self._decrypt_sensitive_values(config_data)
         
         if schema_class:
-            try:
-                validated_config = schema_class(**config_data)
-                self.configs[config_type] = validated_config
-                logger.info(f"Loaded {config_type.value} configuration")
-            except ValidationError as e:
-                logger.error(f"Validation error in {config_type.value} config: {e}")
-                raise
+            self.configs[config_type] = self._validated(config_type, schema_class, config_data)
+            logger.info(f"Loaded {config_type.value} configuration")
         else:
             logger.warning(f"No schema defined for {config_type.value}")
+
+    @staticmethod
+    def _validated(config_type: ConfigType, schema_class, config_data: Dict) -> BaseModel:
+        """Build the config. A bad value falls back to its own default instead of
+        throwing away every other setting, stop-losses included."""
+        try:
+            return schema_class(**config_data)
+        except ValidationError as e:
+            bad = {err['loc'][0] for err in e.errors() if err['loc']}
+            if not bad:
+                raise
+            logger.error(
+                f"❌ Invalid {config_type.value} settings, using their defaults: "
+                + "; ".join(f"{'.'.join(map(str, err['loc']))}: {err['msg']}" for err in e.errors()))
+            return schema_class(**{k: v for k, v in config_data.items() if k not in bad})
 
     async def _load_config_from_file(self, config_type: ConfigType) -> Optional[Dict]:
         """Load configuration from file"""
@@ -805,18 +813,19 @@ class ConfigManager:
                     value = row['value']
                     value_type = row['value_type']
 
-                    # Convert value based on type
-                    if value_type == 'int':
-                        config_data[key] = int(value)
-                    elif value_type == 'float':
-                        config_data[key] = float(value)
-                    elif value_type == 'bool':
-                        config_data[key] = value.lower() in ('true', '1', 'yes', 'on')
-                    elif value_type == 'json':
-                        import json
-                        config_data[key] = json.loads(value)
-                    else:
-                        config_data[key] = value
+                    try:
+                        if value_type == 'int':
+                            config_data[key] = int(value)
+                        elif value_type == 'float':
+                            config_data[key] = float(value)
+                        elif value_type == 'bool':
+                            config_data[key] = value.strip().lower() in ('true', '1', 'yes', 'on')
+                        elif value_type == 'json':
+                            config_data[key] = json.loads(value)
+                        else:
+                            config_data[key] = value
+                    except (TypeError, ValueError, AttributeError):
+                        logger.error(f"❌ {config_type.value}.{key} is not a valid {value_type}, ignored")
 
                 return config_data
 
@@ -909,6 +918,7 @@ class ConfigManager:
                         last_rotated = NOW(),
                         rotation_interval_days = $4,
                         updated_by = $5,
+                        is_active = TRUE,
                         updated_at = NOW()
                 """, key, encrypted_value, description, rotation_days, user_id)
 
@@ -993,7 +1003,6 @@ class ConfigManager:
                         value_str = str(value)
                     elif isinstance(value, (dict, list)):
                         value_type = 'json'
-                        import json
                         value_str = json.dumps(value)
                     else:
                         value_type = 'string'
@@ -1177,7 +1186,7 @@ class ConfigManager:
 
     async def _check_for_changes(self) -> None:
         """Check for configuration file changes"""
-        for file_path, last_modified in self.file_watchers.items():
+        for file_path, last_modified in list(self.file_watchers.items()):
             try:
                 current_modified = Path(file_path).stat().st_mtime
                 
@@ -1241,7 +1250,9 @@ class ConfigManager:
                 )
                 
                 self.change_history.append(change)
-                logger.info(f"Config change detected: {config_type.value}.{key} = {new_value}")
+                secret = any(w in key.lower() for w in ('password', 'secret', 'token', 'key'))
+                logger.info(f"Config change detected: {config_type.value}.{key} = "
+                            f"{'***' if secret else new_value}")
 
     async def _notify_config_watchers(self, config_type: ConfigType, new_config: BaseModel) -> None:
         """Notify registered watchers about configuration changes"""

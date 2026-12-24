@@ -1,14 +1,13 @@
 # ClaudeDex Dashboard Reference
 
-Page map, auth flow, API route table, and Socket.IO event taxonomy
-for the dashboard module. Pairs with `modules/dashboard/CLAUDE.md`
+Page map, UI conventions, auth flow, API route table, and Socket.IO events
+of the dashboard module. Pairs with `modules/dashboard/CLAUDE.md`
 (module overview) and `docs/runbook.md` (operational procedures).
 
 ## 1. Page map (final IA — Wave-F5 consolidation, 2026-07)
 
 Routes are registered across `monitoring/enhanced_dashboard.py`
-(top-level + fallback module pages), `monitoring/module_routes.py`
-(embedded-mode module pages), and `monitoring/auth_routes.py` /
+and `monitoring/auth_routes.py` /
 `credentials_routes.py` / `analytics_routes.py` / `rpc_pool_routes.py`.
 
 Principles: one home (`/control-center`), one cross-module chart page
@@ -17,21 +16,28 @@ Principles: one home (`/control-center`), one cross-module chart page
 exactly 5 pages. Every retired URL 302s to its successor (no 404'd
 bookmarks).
 
-### Sidebar tree
+### Navigation
+
+`templates/base.html` holds the whole navigation as data: the sidebar sections
+**Overview / Trading / Intelligence / Operations / Settings** and, per module, the
+tab row. Add a page there, nowhere else. The top bar shows on every page the mode
+(DRY RUN / LIVE / MODE UNKNOWN, never guessed), running engines, the alerts drawer
+and the **Kill switch**, which acts only after typing STOP.
+
 
 | Entry | Path | Description |
 |---|---|---|
 | Control Center | `/control-center` | Home (`/` 302s here). Runtime badges, per-module PnL, pause/restart/Go-LIVE, cross-module table, meta decisions. |
 | Analytics | `/analytics` | THE cross-module chart/risk page (analytics_routes). |
-| Modules | `/modules` | Single enable/disable/pause hub + intel-ops cards + Manual Trade panel (ported from pro-controls). |
+| Modules | `/modules` | One table of all modules: state, mode, P&L in the module's own currency, pause/resume, restart, go live/dry, settings. |
 | DEX / Futures / Solana / Sniper / Copy / Polymarket | `/<mod>/{dashboard,positions,trades,performance,settings}` | Standard 5-page set. Copy keeps Discovery + Wallet Monitor + Leaders extras; Arbitrage has 4 pages (no Positions by design); Polymarket settings = `/config/polymarket_config`. |
 | Financial Advisor | `/advisor/{dashboard,advice,simulations,portfolio,kap,settings}` | 6 pages. |
 | AI Analysis | `/ai/{dashboard,sentiment,performance,settings,logs}` | 5 pages. |
-| Intelligence & Ops | `/module/<key>` ×16 | Generic panels; settings via `/config/<type>`. |
+| Intelligence & Ops, Trend Desk, Capital Guard | `/module/<key>` | Generic panels; settings via `/config/<type>`. |
 | Proposals | `/proposals` | Single approvals inbox: advisory proposals + Orchestrator AI recs (`#orchestrator`) + portfolio allocation (`#allocation`). |
 | Help | `/help` | Deploy & use guide. |
 | All Settings | `/config`, `/config/{type}` | Canonical typed settings engine (docs + audit trail). |
-| Telegram / RPC-API / Wallet Balances / Credentials / Simulator / Logs / Backtest Replay | `/telegram/settings`, `/settings/rpc-api`, `/wallet-balances`, `/credentials`, `/simulator`, `/logs`, `/backtest-replay` | System pages. |
+| Telegram / RPC-API / Wallet Balances / Credentials / Trade Ledger / Logs / Backtest Replay | `/telegram/settings`, `/settings/rpc-api`, `/wallet-balances`, `/credentials`, `/simulator`, `/logs`, `/backtest-replay` | System pages. |
 
 Off-sidebar but live: `/settings` (account page, user-avatar menu only),
 `/users` (admin user CRUD, standalone template), `/test-runner`
@@ -48,7 +54,7 @@ Off-sidebar but live: `/settings` (account page, user-avatar menu only),
 | `/reports`, `/dex/reports`, `/analysis`, `/dex/analysis` | 302 `/dex/performance` | legacy DEX pages folded into performance |
 | `/backtest`, `/dex/backtest` | 302 `/backtest-replay` | superseded by the maintained replay simulator |
 | `/module-control` | 302 `/modules` | duplicate lifecycle controls |
-| `/pro-controls` | 302 `/modules` | Manual Trade ported to /modules; rest duplicated |
+| `/pro-controls` | 302 `/modules` | duplicated controls |
 | `/orchestrator` | 302 `/proposals#orchestrator` | approvals consolidated |
 | `/allocation` | 302 `/proposals#allocation` | approvals consolidated |
 | `/global-settings` | 302 `/config/allocation_guard_config` | accordion duplicated /config; guard keys live there |
@@ -61,6 +67,26 @@ Deleted templates: `index.html`, `full_dashboard.html`, `orchestrator.html`,
 `module_details.html`, `positions_arbitrage.html` (+ `analysis.js`,
 `backtest.js`, legacy `monitoring/dashboard.py`). Added: `users.html`
 (fixes the admin `/users` 500).
+
+### UI conventions
+
+| File | Role |
+|---|---|
+| `static/css/ui.css` | The design system. Loaded after page styles. Colours only through its tokens: `--accent-*` for text, `--solid-*` for filled backgrounds, `--soft-*` for tints. |
+| `static/js/ui.js` | Shared helpers, loaded in `<head>`: escaping, CSRF-aware `fetch`, `apiGet/apiPost`, toasts, dialogs, money/price/time formatting, CSV export, chart defaults. |
+| `static/js/main.js` | Shell: mode badge, engine count, banners, alerts drawer, kill switch, menus. |
+| `static/js/dry_run_widget.js` | DRY RUN / LIVE switch on the module settings pages. |
+| `static/vendor/` | Bootstrap 5.3.2, Chart.js 4.4.0 (+ date-fns adapter 3.0.0), Font Awesome 6.4.0, from the npm registry. No page loads code from another host. |
+
+Rules (guarded by `tests/unit/test_g_ui_templates.py`):
+
+- Token names, headlines and log lines are attacker-controlled. In `innerHTML` use
+  `escHtml(x)`, inside a quoted argument of an `on*` attribute `escJs(x)`, for links `safeUrl(x)`.
+- No `alert/confirm/prompt`; use `showToast`, `uiConfirm`, `confirmDialog({typed: 'WORD'})`.
+  Going live always runs through `confirmGoLive(name)`.
+- Money through `fmtUsd`/`formatCurrency`, token prices through `formatPrice`. Never add up
+  different currencies, or paper and real results.
+- A failed request shows an error state; it is never shown as zero, offline as running, or unknown as dry run.
 
 ## 2. Auth flow
 
@@ -104,6 +130,8 @@ audit row 16).
 
 ## 4. Socket.IO event taxonomy
 
+No page uses it any more: the UI polls the REST API.
+
 Handlers are defined in `_setup_socketio` (`enhanced_dashboard.py:1460`).
 
 Server handlers:
@@ -135,16 +163,14 @@ All POST/PUT/DELETE calls require `X-CSRF-Token` (MB-27).
 | POST | `/api/auth/logout` | session | logout |
 | POST | `/api/auth/change-password` | session | rotate own password |
 | POST/PUT/DELETE | `/api/auth/users[/{id}]` | admin | user CRUD |
-| POST | `/api/bot/start` | admin | start trading subprocesses |
-| POST | `/api/bot/stop` | admin | stop |
+| POST | `/api/bot/start` | admin | resume all trading modules (kill switch stays) |
+| POST | `/api/bot/stop` | admin | pause all trading modules |
 | POST | `/api/bot/restart` | admin | restart |
-| POST | `/api/bot/emergency-exit` | admin | flips killswitch + flattens |
-| POST | `/api/bot/emergency_exit` | admin | underscore alias (MB-31) |
-| GET | `/api/bot/status` | session | `{dry_run, modules, ...}` — feeds the LIVE/DRY-RUN badge (MB-32) |
-| POST | `/api/modules/{name}/start,enable,disable` | session | lifecycle |
-| POST | `/api/modules/{name}/pause` | session | writes `logs/.pause_{name}` (MB-30) |
-| POST | `/api/modules/{name}/resume` | session | deletes the flag file |
-| POST | `/api/modules/reallocate` | session | rebalance capital |
+| POST | `/api/bot/emergency-exit` | admin | asks futures/solana to close, sets the kill switch, reports what stayed open |
+| GET | `/api/bot/status` | session | `{dry_run, modules, ...}` — DEX process state |
+| POST | `/api/modules/{name}/start,enable` / `disable` | admin | same as resume / pause |
+| POST | `/api/modules/{name}/pause` | admin | writes `logs/.pause_{name}` (MB-30) |
+| POST | `/api/modules/{name}/resume` | admin | deletes the flag file |
 | GET/POST | `/api/credentials` | admin | list / add encrypted secret |
 | GET | `/api/credentials/stats` | admin | aggregate of `config_sensitive` |
 | GET/PUT/DELETE | `/api/credentials/{key}` | admin | per-secret CRUD (read returns metadata, not the value) |

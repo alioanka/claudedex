@@ -25,10 +25,8 @@ Usage:
 """
 
 import os
-import asyncio
 import logging
-from typing import Optional, List, Dict, Any
-from functools import lru_cache
+from typing import Optional, List, Dict
 
 logger = logging.getLogger(__name__)
 
@@ -49,12 +47,14 @@ class RPCProvider:
     # =========================================================================
 
     @classmethod
-    async def get_rpc(cls, provider_type: str) -> Optional[str]:
+    async def get_rpc(cls, provider_type: str, priority: Optional[str] = None) -> Optional[str]:
         """
         Get an RPC URL asynchronously
 
         Args:
             provider_type: Type of provider (e.g., 'ETHEREUM_RPC', 'SOLANA_RPC')
+            priority: 'execution' for broadcasts: skips the scan queue and
+                avoids endpoints that are cooling down
 
         Returns:
             str: RPC URL or None if not available
@@ -65,7 +65,7 @@ class RPCProvider:
         """
         pool = await cls._get_pool()
         if pool and pool.initialized:
-            url = await pool.get_endpoint(provider_type)
+            url = await pool.get_endpoint(provider_type, priority=priority)
             if url:
                 return url
 
@@ -187,7 +187,8 @@ class RPCProvider:
             provider = cls._pool_engine.providers.get(provider_type)
             if provider:
                 available = provider.get_available_endpoints()
-                return [e.get_effective_url() for e in available[:max_count]]
+                if available:
+                    return [e.get_effective_url() for e in available[:max_count]]
 
         # Fallback to .env
         multi = cls._get_env_multi_fallback(provider_type)
@@ -301,12 +302,8 @@ class RPCProvider:
         """Share one in-flight result among identical concurrent idempotent
         reads (governor dedup map). Falls back to calling factory directly."""
         pool = await cls._get_pool()
-        if pool:
-            try:
-                return await pool.coalesce(key, factory, ttl)
-            except Exception as e:
-                logger.debug(f"coalesce({key[:40]}) direct fallback: {e}")
-        return await factory()
+        # An error from the factory is the caller's, not a reason to call again.
+        return await (pool.coalesce(key, factory, ttl) if pool else factory())
 
     # =========================================================================
     # Reporting Methods
@@ -446,7 +443,6 @@ class RPCProvider:
         cls._initialized = True
 
     @staticmethod
-    @lru_cache(maxsize=32)
     def _get_env_fallback(provider_type: str) -> Optional[str]:
         """Get RPC URL fallback from environment variables"""
         env_mappings = {

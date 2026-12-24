@@ -11,8 +11,6 @@ Validates:
 - Ethereum mainnet Flashbots path is unchanged.
 """
 
-import asyncio
-from contextlib import asynccontextmanager
 from unittest.mock import MagicMock
 
 import pytest

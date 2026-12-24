@@ -722,8 +722,7 @@ class Prober:
     def _classify_ws_exception(self, e: Exception) -> Tuple[str, str]:
         if isinstance(e, asyncio.TimeoutError):
             return TIMEOUT, ''
-        # websockets.exceptions.InvalidStatusCode carries .status_code
-        status = getattr(e, 'status_code', None)
+        status = getattr(getattr(e, 'response', None), 'status_code', None)
         if status:
             return (_status_to_class(int(status)) or DEAD), f'HTTP {status}'
         return DEAD, type(e).__name__

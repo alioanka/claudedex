@@ -341,7 +341,7 @@ hdr "Unit tests for new code paths"
 # the --cov flags inherited from pytest.ini so the test step doesn't
 # break when pytest-cov isn't installed yet (older images). The empty
 # string OVERRIDES the inifile's addopts entirely.
-TEST_OUT=$(bot_pytest tests/unit/test_sniper_new_paths.py | tail -10)
+TEST_OUT=$(bot_pytest tests/unit/test_g_solana_sniper.py | tail -10)
 # Match only on pytest's actual passed-count summary line, e.g.
 # "19 passed in 0.42s". The previous grep matched any occurrence of
 # the substring "tests" — which false-positives on error paths like
@@ -349,9 +349,9 @@ TEST_OUT=$(bot_pytest tests/unit/test_sniper_new_paths.py | tail -10)
 # explicit error/failed lines so we surface real problems.
 if echo "$TEST_OUT" | grep -qE '^[0-9]+ passed'; then
     SUMMARY=$(echo "$TEST_OUT" | grep -E '^[0-9]+ passed' | tail -1 | tr -d '\r')
-    pass "tests/unit/test_sniper_new_paths.py: $SUMMARY"
+    pass "tests/unit/test_g_solana_sniper.py: $SUMMARY"
 elif echo "$TEST_OUT" | grep -qE 'no tests ran'; then
-    warn "tests/unit/test_sniper_new_paths.py: no tests ran"
+    warn "tests/unit/test_g_solana_sniper.py: no tests ran"
     echo "$TEST_OUT" | sed 's/^/          /'
 else
     warn "unit tests did not complete cleanly:"

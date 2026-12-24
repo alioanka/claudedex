@@ -10,7 +10,7 @@ ping against the model currently configured in ai_config.claude_model.
 Run INSIDE the bot container so it has DB creds + the encryption key:
     docker exec trading-bot python scripts/check_anthropic.py
 
-Read-only. Never prints the full key (masked to first/last 6 chars).
+Read-only. Never prints the full key (last 4 characters only).
 """
 import asyncio
 import os
@@ -22,7 +22,7 @@ import aiohttp
 def _mask(k: str) -> str:
     if not k:
         return "<none>"
-    return f"{k[:10]}...{k[-6:]} (len={len(k)})" if len(k) > 20 else "<short>"
+    return f"...{k[-4:]} (length {len(k)})" if len(k) > 20 else "<too short>"
 
 
 async def main() -> int:

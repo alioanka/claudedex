@@ -22,7 +22,7 @@ Estimated time: 20-30 minutes.
    (e.g. `claudedex_alerts_bot`).
 4. BotFather replies with a token that looks like:
    ```
-   5839201744:AAHq4wMfExampleTokenHerexxxxxxxxxxxxxxx
+   <BOT_ID>:<SECRET>
    ```
    Copy it — you will not see it again without `/token`.
 
@@ -224,7 +224,7 @@ strategy, `all` may be acceptable.
 For each topic ID you configured, send a test message:
 
 ```bash
-TOKEN="5839201744:AAHq4wMfExampleTokenHerexxxxxxxxxxxxxxx"
+TOKEN="<BOT_ID>:<SECRET>"
 GROUP_ID="-1001234567890"
 TOPIC_ID="7"     # Change for each topic
 

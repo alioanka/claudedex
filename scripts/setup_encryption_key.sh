@@ -1,96 +1,28 @@
 #!/bin/bash
-#
-# Setup Encryption Key Security
-# This script ensures your encryption key is properly secured
-#
+# Create .encryption_key (mode 600) if it is missing. The key decrypts every
+# stored credential: back it up somewhere other than the database backups.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/.."
 
-set -e
-
-echo "========================================"
-echo "  Encryption Key Security Setup"
-echo "========================================"
-echo ""
-
-KEY_FILE=".encryption_key"
-ENV_FILE=".env"
-
-# Check if .encryption_key already exists
-if [ -f "$KEY_FILE" ]; then
-    echo "✅ $KEY_FILE already exists"
-    KEY=$(cat "$KEY_FILE")
-    echo "   Key ends with: ...${KEY: -8}"
-
-    # Validate it's a proper Fernet key (44 chars, ends with =)
-    if [ ${#KEY} -eq 44 ] && [[ "$KEY" == *= ]]; then
-        echo "✅ Key format is valid (44 chars, ends with =)"
+KEY_FILE=.encryption_key
+if [ ! -s "$KEY_FILE" ]; then
+    KEY=$(sed -n 's/^ENCRYPTION_KEY=\([^ #]*\).*/\1/p' .env 2>/dev/null || true)
+    KEY=${KEY%%$'\n'*}
+    if [ -n "$KEY" ]; then
+        echo "Moving ENCRYPTION_KEY from .env into $KEY_FILE; now delete that line from .env."
     else
-        echo "⚠️  Key format may be invalid. Fernet keys should be 44 chars ending with ="
-        echo "   Current length: ${#KEY}"
+        # A Fernet key is 32 random bytes in URL-safe base64.
+        KEY=$(head -c 32 /dev/urandom | base64 | tr '+/' '-_')
+        echo "Generated a new key. Credentials encrypted with an older key must be imported again."
     fi
-else
-    echo "❌ $KEY_FILE does not exist"
-    echo ""
-
-    # Try to extract from .env
-    if grep -q "^ENCRYPTION_KEY=" "$ENV_FILE" 2>/dev/null; then
-        echo "📥 Found ENCRYPTION_KEY in .env, extracting..."
-        grep "^ENCRYPTION_KEY=" "$ENV_FILE" | sed 's/^ENCRYPTION_KEY=//' > "$KEY_FILE"
-        echo "✅ Created $KEY_FILE from .env"
-    else
-        echo "🔑 Generating new Fernet encryption key..."
-        python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())" > "$KEY_FILE"
-        echo "✅ Generated new encryption key"
-        echo ""
-        echo "⚠️  WARNING: If you have existing encrypted data, it will NOT be readable!"
-        echo "   You need to re-import credentials from .env after this."
-    fi
+    printf '%s\n' "$KEY" > "$KEY_FILE"
 fi
-
-# Set correct permissions
-echo ""
-echo "🔒 Setting file permissions to 600 (owner read/write only)..."
 chmod 600 "$KEY_FILE"
-echo "✅ Permissions set"
 
-# Show current permissions
-echo ""
-echo "📋 Current file status:"
-ls -la "$KEY_FILE"
-
-# Check if in .gitignore
-echo ""
-if grep -q "\.encryption_key" .gitignore 2>/dev/null; then
-    echo "✅ .encryption_key is in .gitignore"
-else
-    echo "⚠️  Adding .encryption_key to .gitignore..."
-    echo ".encryption_key" >> .gitignore
-    echo "✅ Added to .gitignore"
+KEY=$(cat "$KEY_FILE")
+if [ "${#KEY}" -ne 44 ]; then
+    echo "ERROR: $KEY_FILE is not a Fernet key (44 characters expected, ${#KEY} found)." >&2
+    exit 1
 fi
-
-# Check if tracked by git
-echo ""
-if git ls-files --error-unmatch "$KEY_FILE" 2>/dev/null; then
-    echo "❌ WARNING: $KEY_FILE is tracked by git!"
-    echo "   Run: git rm --cached $KEY_FILE"
-else
-    echo "✅ .encryption_key is NOT tracked by git"
-fi
-
-# Check .env for ENCRYPTION_KEY
-echo ""
-if grep -q "^ENCRYPTION_KEY=" "$ENV_FILE" 2>/dev/null; then
-    echo "⚠️  ENCRYPTION_KEY still exists in .env"
-    echo "   For security, remove it with: sed -i '/^ENCRYPTION_KEY=/d' .env"
-else
-    echo "✅ ENCRYPTION_KEY not in .env (good!)"
-fi
-
-echo ""
-echo "========================================"
-echo "  Setup Complete!"
-echo "========================================"
-echo ""
-echo "Next steps:"
-echo "1. Rebuild: docker-compose down && docker-compose up -d --build"
-echo "2. Re-import: docker exec -it trading-bot python scripts/force_reimport_credentials.py"
-echo ""
+echo "$KEY_FILE is ready."

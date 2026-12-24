@@ -10,6 +10,7 @@ this module must never read ``*_RPC_URL`` env vars directly.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from decimal import Decimal
 from typing import Dict, Union
@@ -121,10 +122,13 @@ async def get_evm_decimals(chain: str, token_address: str) -> int:
         return cached
 
     url = await _get_evm_rpc_url(chain)
-    try:
-        w3 = Web3(Web3.HTTPProvider(url))
+    def _call() -> int:
+        w3 = Web3(Web3.HTTPProvider(url, request_kwargs={"timeout": 10}))
         contract = w3.eth.contract(address=checksum, abi=_ERC20_DECIMALS_ABI)
-        decimals = int(contract.functions.decimals().call())
+        return int(contract.functions.decimals().call())
+
+    try:
+        decimals = await asyncio.to_thread(_call)
     except Exception as exc:
         raise UnitsError(
             f"decimals() call failed for {checksum} on {chain}: {exc}"

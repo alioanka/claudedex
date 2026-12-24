@@ -9,7 +9,6 @@ Provides comprehensive analytics across all trading modules:
 - Historical analysis
 """
 
-import asyncio
 import logging
 from typing import Dict, List, Optional, Any, Tuple
 from datetime import datetime, timedelta
@@ -275,7 +274,7 @@ class AnalyticsEngine:
             # Calculate PnL
             total_pnl = sum(Decimal(str(t.get('pnl', 0))) for t in trades)
             total_fees = sum(Decimal(str(t.get('fees', 0))) for t in trades)
-            net_pnl = total_pnl - total_fees
+            net_pnl = total_pnl  # every trade table stores PnL after fees
 
             # Calculate win/loss averages
             avg_win = (
@@ -605,6 +604,7 @@ class AnalyticsEngine:
                     WHERE entry_timestamp >= $1
                     AND entry_timestamp <= $2
                     AND status = 'closed'
+                    AND COALESCE(metadata->>'excluded', 'false') <> 'true'
                     ORDER BY entry_timestamp ASC
                 """
                 result = await self.db.fetch_all(query, start_time, end_time)
@@ -623,24 +623,26 @@ class AnalyticsEngine:
                     FROM futures_trades
                     WHERE exit_time >= $1
                     AND exit_time <= $2
+                    AND COALESCE(metadata->>'excluded', 'false') <> 'true'
                     ORDER BY exit_time ASC
                 """
                 result = await self.db.fetch_all(query, start_time, end_time)
 
             elif module_lower in ['solana', 'solana_trading']:
-                # Solana trades table - uses exit_time for time and pnl_sol for pnl
+                # Solana trades table - in USD, so it can be added to the other modules
                 query = """
                     SELECT
                         id, token_symbol as token_address, token_mint,
                         strategy, side, entry_price, exit_price,
-                        amount_sol as amount, pnl_usd as usd_value,
-                        fees_sol as fees, pnl_sol as pnl, pnl_pct,
+                        amount_sol as amount, amount_sol * sol_price_usd as usd_value,
+                        fees_sol * sol_price_usd as fees, pnl_usd as pnl, pnl_pct,
                         exit_reason, exit_time as timestamp,
                         entry_time, duration_seconds,
                         is_simulated, sol_price_usd, metadata
                     FROM solana_trades
                     WHERE exit_time >= $1
                     AND exit_time <= $2
+                    AND COALESCE(metadata->>'excluded', 'false') <> 'true'
                     ORDER BY exit_time ASC
                 """
                 result = await self.db.fetch_all(query, start_time, end_time)
@@ -649,7 +651,14 @@ class AnalyticsEngine:
                 self.logger.warning(f"Unknown module name: {module_name}")
                 return []
 
-            return [dict(row) for row in result] if result else []
+            trades = []
+            for row in result or []:
+                trade = dict(row)
+                if trade.get('pnl') is None:
+                    continue  # no result recorded: one such row would fail every sum
+                trade['fees'] = trade.get('fees') or 0
+                trades.append(trade)
+            return trades
 
         except Exception as e:
             self.logger.error(f"Error fetching trades for {module_name}: {e}")
