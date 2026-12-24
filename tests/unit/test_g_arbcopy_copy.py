@@ -166,7 +166,7 @@ async def test_a_pause_stops_buys_but_not_the_sale_of_a_real_position(monkeypatc
     async def balance(*_a):
         return held[0]
 
-    async def send(_token, _out, raw, *_a):
+    async def send(_token, _out, raw, *_a, **_k):
         asked.append(raw)
         return Fill(True, False, 'px')
     executor.token_balance, executor._live_solana = balance, send
@@ -261,11 +261,12 @@ class _Executor:
     async def network_fee(self, chain):
         return 0.0002
 
-    async def buy(self, chain, token, usd, decimals, slippage_bps, max_price=None, simulated=None):
+    async def buy(self, chain, token, usd, decimals, slippage_bps, max_price=None, simulated=None,
+                  on_send=None):
         self.buys.append((token, usd))
         return Fill(True, self.simulated, f'tx{len(self.buys)}', usd, usd / 100, 0.0, 100.0)
 
-    async def sell(self, chain, token, tokens, decimals, slippage_bps, simulated):
+    async def sell(self, chain, token, tokens, decimals, slippage_bps, simulated, on_send=None):
         self.sells.append((tokens, slippage_bps))
         if self.next_sell:
             return self.next_sell.pop(0)
@@ -465,6 +466,24 @@ async def test_stop_loss_needs_two_readings_and_max_hold_closes(engine, pool):
     await engine._protective_exits()
     reasons = {p.source_tx: p.exit['reason'] for p in await engine.store.open_positions() if p.exit}
     assert reasons['b2'] == 'max_hold'
+
+
+async def test_open_real_positions_are_marked_for_the_loss_breaker(engine, pool):
+    from modules.capital_guard.core.sources import OPEN
+    await engine._mirror(_trade('buy', 'paper'), True)
+    engine.executor.simulated = False
+    engine._last_copy.clear()
+    await engine._mirror(_trade('buy', 'real', wallet='Leader2'), True)
+    real, = [p for p in await engine.store.open_positions() if not p.simulated]
+    engine.settings.copy_stop_loss_pct = 0      # marks do not depend on the stop
+    await engine.store.request_exit(real, 'manual')    # nor on a sale that hangs
+    engine.executor.price_fetcher.tokens[TOKEN] = 0.75
+    await engine._protective_exits()
+    mark, = await pool.fetch(OPEN['copy_trading'])
+    assert mark['pnl'] == pytest.approx(8.0 * 0.75 - 8.0)
+    assert abs((datetime.now(timezone.utc) - mark['marked_at']).total_seconds()) < 5
+    positions = {p.simulated: p for p in await engine.store.open_positions()}
+    assert positions[False].exit['reason'] == 'manual' and 'marked_at' not in positions[True].meta
 
 
 async def test_leader_without_the_token_closes_our_mirror_but_an_outage_does_not(engine, pool):

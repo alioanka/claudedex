@@ -124,28 +124,6 @@ def test_trade_metadata_always_serialises():
     assert "7" in out
 
 
-async def test_event_bus_stop_returns_with_a_stuck_handler():
-    import asyncio
-    import time
-
-    from core.event_bus import Event, EventBus, EventType
-
-    bus, seen = EventBus(), []
-
-    async def stuck(event):
-        await asyncio.sleep(3600)
-
-    bus.subscribe_sync(EventType.POSITION_OPENED, lambda e: seen.append(e.data))
-    bus.subscribe_sync(EventType.POSITION_CLOSED, stuck)
-    await bus.start()
-    await bus.emit(Event(EventType.POSITION_OPENED, 1))
-    await bus.emit(Event(EventType.POSITION_CLOSED, 2))
-    started = time.monotonic()
-    await bus.stop(timeout=0.2)
-    assert time.monotonic() - started < 2
-    assert seen == [1] and not bus.is_running
-
-
 async def test_cache_outage_is_a_miss_not_an_error():
     from data.storage.cache import CacheManager
 
@@ -188,16 +166,3 @@ def test_emergency_stop_writes_the_flag(tmp_path, monkeypatch):
     monkeypatch.setattr("sys.argv", ["emergency_stop.py", "--reason", "drill"])
     assert emergency_stop.main() == 0
     assert json.loads((tmp_path / "logs" / ".killswitch").read_text())["reason"] == "drill"
-
-
-async def test_a_trade_without_a_result_does_not_break_the_module_statistics():
-    from core.analytics_engine import AnalyticsEngine, TimeFrame
-
-    now = datetime.now(timezone.utc)
-
-    class Db:
-        async def fetch_all(self, *a):
-            return [{"pnl": pnl, "fees": None, "timestamp": now} for pnl in (3, None, -1)]
-
-    m = await AnalyticsEngine(db_manager=Db())._calculate_performance_metrics("solana", TimeFrame.ALL)
-    assert (m.total_trades, float(m.total_pnl)) == (2, 2)

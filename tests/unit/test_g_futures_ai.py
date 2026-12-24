@@ -12,6 +12,7 @@ import modules.ai_analysis.core.news as news
 import modules.ai_analysis.core.sentiment_engine as se
 from modules.ai_analysis.core.ai_provider import AnalysisError, SentimentAnalyst, Verdict, parse_verdict
 from modules.ai_analysis.core.sentiment_engine import SentimentEngine, Settings
+from modules.futures_trading.exchanges.perp_client import OrderRejected
 from tests.unit.test_g_futures_engine import FakeExchange
 
 
@@ -352,6 +353,25 @@ async def test_live_position_closes_for_real_when_killed_and_back_in_paper(monke
     assert await e._act_on(verdict()) == 0
 
 
+async def test_operator_closes_a_real_position_while_paused(monkeypatch, tmp_path):
+    e = make(live=True, monkeypatch=monkeypatch, ai_symbols=('BTC',))
+    await e._act_on(verdict())
+    monkeypatch.setattr(se, 'is_module_paused', lambda m: True)
+    monkeypatch.setattr(se, 'should_skip_live', lambda *a, **k: True)
+    pos = next(iter(e.active_positions.values()))
+    (tmp_path / 'logs').mkdir()
+    flag = tmp_path / 'logs' / f'.close_ai_{pos.trade_id}'
+    flag.touch()
+    e.exchange.close_fraction = 0.1
+    await e._monitor_once()
+    assert flag.exists() and pos.trade_id in e.active_positions
+    e.exchange.close_fraction = 1.0
+    await e._monitor_once()
+    assert not flag.exists() and pos.trade_id not in e.active_positions
+    assert pos.pair not in e.exchange.account
+    assert await e._act_on(verdict()) == 0
+
+
 async def test_live_partial_close_is_not_booked(monkeypatch):
     e = make(live=True, monkeypatch=monkeypatch)
     await e._act_on(verdict())
@@ -379,7 +399,7 @@ async def test_live_entry_refusals(monkeypatch):
 
 async def test_failed_order_is_cancelled_but_timeout_that_filled_is_kept(monkeypatch):
     e = make(live=True, monkeypatch=monkeypatch, ai_symbols=('BTC',))
-    e.exchange.order_error = RuntimeError('rejected')
+    e.exchange.order_error = OrderRejected('rejected')
     assert await e._act_on(verdict()) == 0
     assert e.db_pool.matching("status = 'cancelled'") and not e.active_positions
     e = make(live=True, monkeypatch=monkeypatch, ai_symbols=('BTC',))

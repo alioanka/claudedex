@@ -55,6 +55,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
 
 # Allow `python scripts/verify_and_import_rpcs.py` from anywhere
@@ -1391,7 +1392,8 @@ DEVNET_GENESIS = 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG'
 
 
 class _WsAuthError(Exception):
-    status_code = 401
+    """Shaped like websockets.exceptions.InvalidStatus."""
+    response = SimpleNamespace(status_code=401)
 
 
 class MockProber(Prober):

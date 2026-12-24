@@ -191,7 +191,7 @@ async def test_health_probe_fits_the_provider_without_a_chain(pool, monkeypatch,
         async def __aenter__(self): return self
         async def __aexit__(self, *a): return False
 
-        def post(self, url, json, timeout):
+        def post(self, url, json, timeout, allow_redirects):
             asked.append(json["method"])
             raise OSError("no network")
     monkeypatch.setattr(pe.aiohttp, "ClientSession", Session)

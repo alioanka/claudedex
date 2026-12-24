@@ -437,7 +437,6 @@ class APIConfig(BaseModel):
     debug: bool = False
     cors_origins: List[str] = ["*"]
     cors_methods: List[str] = ["GET", "POST", "PUT", "DELETE"]
-    jwt_secret: SecretStr = SecretStr("ti4o1XMf9NWB35RzTFvE0nqrCHblvviJC-N878PWoPs")
     jwt_expiry: int = 3600
     rate_limit_requests: int = 100
     rate_limit_window: int = 60

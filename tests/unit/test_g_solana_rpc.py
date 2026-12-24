@@ -52,9 +52,16 @@ async def test_same_bytes_are_resent_until_landed():
 
 
 async def test_expired_blockhash_is_a_definite_failure():
-    rpc = ScriptedRPC(sendTransaction=["s"], getBlockHeight=[101], getSignatureStatuses=[status(None)])
+    rpc = ScriptedRPC(sendTransaction=["s"], getBlockHeight=[131], getSignatureStatuses=[status(None)])
     result, detail = await rpc.send_until_final("TX", "SIG", 100, poll_s=0)
     assert result == "failed" and "expired" in detail
+
+
+async def test_a_lagging_node_does_not_make_a_landed_transaction_expired():
+    """Declared expired, the order would be sent a second time."""
+    rpc = ScriptedRPC(sendTransaction=["s"], getBlockHeight=[101],
+                      getSignatureStatuses=[status(None), status(None), status(None), LANDED])
+    assert await rpc.send_until_final("TX", "SIG", 100, poll_s=0) == ("confirmed", "")
 
 
 async def test_onchain_error_is_not_a_success():

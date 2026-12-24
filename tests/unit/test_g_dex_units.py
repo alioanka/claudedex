@@ -35,10 +35,7 @@ def test_nothing_heavy_is_imported_and_nothing_optional_is_needed():
         "for m in ('torch','tensorflow'): sys.modules[m] = None\n"
         "import core.engine\n"
         "assert not {'sklearn','xgboost','lightgbm'} & set(sys.modules)\n"
-        "from ml.models.ensemble_model import EnsemblePredictor\n"
-        "from ml.models.pump_predictor import PumpPredictor\n"
-        "from ml.models.rug_classifier import RugClassifier\n"
-        "PumpPredictor({}); RugClassifier({})\n")
+        "from ml.models.ensemble_model import EnsemblePredictor\n")
     run = subprocess.run([sys.executable, '-c', code], cwd=ROOT, capture_output=True, text=True)
     assert run.returncode == 0, run.stderr[-2000:]
 
@@ -268,7 +265,7 @@ def test_only_an_explicit_node_error_means_the_transaction_is_not_out():
     import json as jsonlib
 
     from web3.exceptions import BadResponseFormat
-    refused = executor()._refused
+    from core.evm_compat import refused_by_node as refused
     node = RuntimeError('insufficient funds')
     node.rpc_response = {'error': {'code': -32000, 'message': 'insufficient funds'}}
     assert refused(node) and refused(ValueError({'code': -32000, 'message': 'nonce too low'}))

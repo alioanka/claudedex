@@ -2,6 +2,7 @@
 import asyncio
 import json
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -127,6 +128,10 @@ def make_engine(monkeypatch, live=False, exchange=None, capital=1000.0):
         engine.saved.append((pos.symbol, pos.metadata['state']))
         return True
     engine._save_position = save
+
+    async def allow(*a):
+        return True, 'ok'
+    engine.allocation_guard = SimpleNamespace(check=allow)
     return engine, exchange
 
 
@@ -276,8 +281,13 @@ def test_order_timeout_is_resolved_by_reading_the_account(monkeypatch, filled):
         engine, ex = make_engine(monkeypatch, live=True)
         ex.order_error, ex.fill_on_error = TimeoutError(), filled
         assert await engine._open_position(SYM, TradeSide.LONG, signal()) is filled
-        assert (SYM in engine.active_positions) is filled
         assert (SYM in ex.stops) is filled
+        # Not on the account yet: it may still fill, so the intent is kept until
+        # two reconciles have not seen it.
+        assert engine.active_positions[SYM].is_open is filled
+        await engine._reconcile()
+        await engine._reconcile()
+        assert (SYM in engine.active_positions) is filled
     asyncio.run(run())
 
 
@@ -302,6 +312,21 @@ def test_kill_switch_blocks_live_entry_but_not_close(monkeypatch):
         monkeypatch.setattr(fe, 'should_skip_live', lambda *a, **k: True)
         assert not await engine._open_position('SOL/USDT', TradeSide.LONG, signal())
         assert 'SOL/USDT' not in ex.account and 'SOL/USDT' not in engine.active_positions
+        assert await engine._close_position(SYM, 'manual_close')
+        assert ex.account == {}
+    asyncio.run(run())
+
+
+def test_operator_closes_a_real_position_while_paused(monkeypatch, tmp_path):
+    async def run():
+        engine, ex = make_engine(monkeypatch, live=True)
+        await engine._open_position(SYM, TradeSide.LONG, signal())
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / 'logs').mkdir()
+        (tmp_path / 'logs' / '.pause_futures').touch()
+        assert not await engine._open_position('SOL/USDT', TradeSide.LONG, signal())
+        engine.reduce_only_close_when_paused = False    # holds back the bot, not the operator
+        assert not await engine._close_position(SYM, 'Signal')
         assert await engine._close_position(SYM, 'manual_close')
         assert ex.account == {}
     asyncio.run(run())

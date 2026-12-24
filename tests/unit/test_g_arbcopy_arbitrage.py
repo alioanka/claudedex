@@ -16,6 +16,7 @@ from modules.arbitrage.chain_config import CHAINS
 from modules.arbitrage.evm_rpc import CallReverted, EvmRpc, RpcError
 from modules.arbitrage.flash_loan import EXECUTE, EXECUTED_TOPIC, FlashLoanExecutor, Refused
 from modules.arbitrage.settings import ArbSettings
+from modules.arbitrage.solana_engine import SolanaArbitrageEngine
 from modules.arbitrage.v2_quotes import (
     _AGGREGATE3, _FACTORY, _GET_PAIR, Pool, PoolBook, amount_out, best_route, quote_route)
 
@@ -145,8 +146,8 @@ def _gap(chain, open_=True):
 def workdir(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / 'logs').mkdir()
-    for name in ('DRY_RUN', 'ARBITRAGE_DRY_RUN'):
-        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv('ARBITRAGE_DRY_RUN', raising=False)
+    monkeypatch.setenv('DRY_RUN', 'false')     # every test here depends on the settings
 
 
 @pytest.fixture
@@ -297,6 +298,14 @@ async def test_a_gap_that_costs_more_than_it_pays_is_refused(pool):
     assert await _rows(pool) == []
 
 
+async def test_solana_paper_trade_has_an_exit_time(pool):
+    engine = SolanaArbitrageEngine({}, pool)
+    engine.sol_usd = 150.0
+    await engine._record('USDC', 3_000_000, 2_000_000)
+    row, = await _rows(pool)
+    assert row['status'] == 'closed' and row['exit_timestamp'] and row['is_simulated']
+
+
 # ---- live path ------------------------------------------------------------
 
 def test_live_needs_every_switch(monkeypatch):
@@ -305,8 +314,14 @@ def test_live_needs_every_switch(monkeypatch):
     for key, value in (('dry_run', 'true'), ('shadow_mode', 'true'),
                        ('live_execution_enabled', 'false'), ('use_flash_loans', 'false')):
         assert not ArbSettings.load({**LIVE, key: value}, 'ethereum').live
-    for key in ('dry_run', 'shadow_mode', 'live_execution_enabled'):
+    for key in ('shadow_mode', 'live_execution_enabled'):
         assert not ArbSettings.load({k: v for k, v in LIVE.items() if k != key}, 'ethereum').live
+    for value in ('true', 'maybe', None):
+        if value is None:
+            monkeypatch.delenv('DRY_RUN')
+        else:
+            monkeypatch.setenv('DRY_RUN', value)
+        assert not ArbSettings.load(LIVE, 'ethereum').live
 
 
 async def test_fill_is_booked_from_the_receipt(pool, monkeypatch):

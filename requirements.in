@@ -14,7 +14,6 @@ aiofiles
 # http
 aiohttp>=3.13,<4
 aiohttp-cors
-python-socketio>=5.11,<6
 httpx
 requests
 jinja2
@@ -22,7 +21,6 @@ websockets>=14,<16
 
 # storage
 asyncpg>=0.30,<0.32
-sqlalchemy>=2.0,<2.1
 redis>=5,<6
 
 # chains and exchanges

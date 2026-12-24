@@ -384,15 +384,7 @@ def test_engine_has_isolated_verify_hook_after_fill():
 async def test_verify_isolated_closes_on_cross_margin():
     """If the readback returns CROSS, _verify_isolated_or_close must call
     _close_position with the FUT-RM-07 reason tag."""
-    import sys
     from unittest.mock import AsyncMock, MagicMock
-    # Stub out aiohttp before importing the engine module
-    if 'aiohttp' not in sys.modules:
-        sys.modules['aiohttp'] = MagicMock()
-    if 'ccxt' not in sys.modules:
-        sys.modules['ccxt'] = MagicMock()
-    if 'ccxt.async_support' not in sys.modules:
-        sys.modules['ccxt.async_support'] = MagicMock()
     from modules.futures_trading.core.futures_engine import (
         FuturesTradingEngine, TradeSide,
     )
@@ -423,14 +415,7 @@ async def test_verify_isolated_closes_on_cross_margin():
 @pytest.mark.asyncio
 async def test_verify_isolated_no_close_when_isolated():
     """ISOLATED readback must not trigger any close."""
-    import sys
     from unittest.mock import AsyncMock, MagicMock
-    if 'aiohttp' not in sys.modules:
-        sys.modules['aiohttp'] = MagicMock()
-    if 'ccxt' not in sys.modules:
-        sys.modules['ccxt'] = MagicMock()
-    if 'ccxt.async_support' not in sys.modules:
-        sys.modules['ccxt.async_support'] = MagicMock()
     from modules.futures_trading.core.futures_engine import (
         FuturesTradingEngine, TradeSide,
     )

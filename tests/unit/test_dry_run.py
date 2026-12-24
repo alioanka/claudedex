@@ -2,6 +2,8 @@
 """Smoke tests for core.dry_run."""
 import asyncio
 import logging
+import re
+from pathlib import Path
 
 import pytest
 
@@ -9,7 +11,9 @@ from core import dry_run
 from core.dry_run import (
     is_global_kill_switch,
     is_module_paused,
+    load_module_dry_run,
     resolve_dry_run_env,
+    resolve_module_dry_run,
     set_global_kill_switch,
     set_module_pause,
     should_skip_live,
@@ -180,3 +184,65 @@ async def test_base_module_start_wires_poller(_reset_poller):
     # The poller task should now be live on this loop.
     assert dry_run._POLLER_TASK is not None
     assert not dry_run._POLLER_TASK.done()
+
+
+@pytest.mark.parametrize("env, row, paper", [
+    ("true", None, True), ("true", "false", True), ("true", "true", True),
+    ("false", None, False), ("false", "false", False), ("false", "true", True),
+    ("false", "flase", True), ("false", "", True), (None, "false", True), ("fals", "false", True)])
+def test_live_needs_the_environment_and_the_row(monkeypatch, env, row, paper):
+    monkeypatch.delenv("STAT_ARB_DRY_RUN", raising=False)
+    monkeypatch.delenv("DRY_RUN", raising=False)
+    if env is not None:
+        monkeypatch.setenv("DRY_RUN", env)
+    assert resolve_module_dry_run("stat_arb", db_row_value=row) is paper
+    monkeypatch.setenv("STAT_ARB_DRY_RUN", "true")
+    assert resolve_module_dry_run("stat_arb", db_row_value="false") is True
+
+
+class _ConfigPool:
+    def __init__(self, row="missing"):
+        self.row, self.asked = row, []
+
+    async def fetchrow(self, _sql, config_type):
+        self.asked.append(config_type)
+        if isinstance(self.row, Exception):
+            raise self.row
+        return None if self.row == "missing" else {"value": self.row}
+
+
+@pytest.mark.parametrize("pool, forced, paper", [
+    (_ConfigPool("false"), False, False), (_ConfigPool("true"), False, True),
+    (_ConfigPool(), False, False), (_ConfigPool(None), False, True),
+    (_ConfigPool(OSError("down")), False, True), (None, False, True),
+    (_ConfigPool("false"), True, True)])
+async def test_start_up_mode_from_the_database(monkeypatch, pool, forced, paper):
+    monkeypatch.delenv("SOLANA_DRY_RUN", raising=False)
+    monkeypatch.setenv("DRY_RUN", "false")
+    assert await load_module_dry_run(pool, "solana", forced=forced) is paper
+    # The engines read the variable.
+    assert resolve_dry_run_env() is paper
+
+
+async def test_the_row_alone_never_turns_on_live(monkeypatch):
+    monkeypatch.delenv("DEX_DRY_RUN", raising=False)
+    monkeypatch.setenv("DRY_RUN", "true")
+    assert await load_module_dry_run(_ConfigPool("false"), "dex") is True
+
+
+MAINS = {"dex": "dex_trading/main_dex.py", "solana": "solana_trading/main_solana.py",
+         "copy_trading": "copy_trading/main_copy.py", "ai": "ai_analysis/main_ai.py",
+         "futures": "futures_trading/main_futures.py", "sniper": "sniper/main_sniper.py"}
+
+
+@pytest.mark.parametrize("module", MAINS)
+async def test_every_engine_reads_the_row_that_is_seeded_as_paper(monkeypatch, module):
+    root = Path(__file__).resolve().parents[2]
+    assert re.search(rf"await load_module_dry_run\([^)]*'{module}'",
+                     (root / "modules" / MAINS[module]).read_text().replace('"', "'"))
+    monkeypatch.setenv("DRY_RUN", "false")
+    monkeypatch.delenv(f"{module.upper()}_DRY_RUN", raising=False)
+    pool = _ConfigPool("true")
+    assert await load_module_dry_run(pool, module) is True
+    seeds = "".join(f.read_text() for f in (root / "migrations").glob("022*.sql"))
+    assert re.search(rf"'{pool.asked[0]}',\s*'dry_run',\s*'true'", seeds)

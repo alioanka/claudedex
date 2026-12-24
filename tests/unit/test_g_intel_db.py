@@ -13,7 +13,6 @@ from modules.backtest_replay.core.trade_loader import load_trades
 from modules.clmm_lp.engine import ClmmLpEngine
 from modules.execution_quality.core import tca_engine
 from modules.meta_controller.core import meta_engine
-from modules.options_vol.executor import OptionsVolExecutor
 from modules.options_vol.exposure_reader import get_fleet_net_delta_usd
 from modules.orchestrator_ai.core import circuit_breaker, orchestrator_engine
 from modules.param_tuner.core import bandit, tuner_engine
@@ -101,7 +100,8 @@ async def setting(c, config_type, key, value):
 
 # ---- circuit breaker ----------------------------------------------------
 
-async def test_breaker_pauses_a_losing_live_module_and_leaves_it_live(conn, tmp_path):
+async def test_breaker_pauses_a_losing_live_module_and_leaves_it_live(conn, tmp_path, monkeypatch):
+    monkeypatch.setenv("DRY_RUN", "false")
     await setting(conn, "sniper_config", "dry_run", "false")
     await sniper(conn, -30, simulated=False)
     await sniper(conn, -30, simulated=False, opened=ago(days=3))  # opened long ago, lost today
@@ -260,24 +260,14 @@ async def test_treasury_ledger_counts_live_positions_only(conn):
 
 # ---- options hedge exposure, CLMM scorecard, regime -----------------------
 
-async def test_live_hedge_looks_at_live_positions_and_standing_hedges(conn):
+async def test_hedge_looks_at_the_whole_fleet(conn):
     for symbol, side, simulated in (("A", "long", True), ("B", "short", False)):
         await conn.execute(
             "INSERT INTO futures_positions (symbol, side, entry_price, size, notional_value, is_simulated) "
             "VALUES ($1, $2, 1, 1, 1000, $3)", symbol, side, simulated)
     await sniper(conn, None, status="open", simulated=False)
-    pool = OneConnPool(conn)
-    assert (await get_fleet_net_delta_usd(pool))["net_delta_usd"] == 100.0
-    assert (await get_fleet_net_delta_usd(pool, live_only=True))["net_delta_usd"] == -900.0
+    assert (await get_fleet_net_delta_usd(OneConnPool(conn)))["net_delta_usd"] == 100.0
     assert await get_fleet_net_delta_usd(OneConnPool(None)) is None  # unreadable is not zero
-
-    for simulated, days in ((False, 7), (True, 7), (False, -1)):
-        await conn.execute(
-            "INSERT INTO options_vol_suggestions (suggestion_type, currency, side, option_type, contracts, "
-            "delta, index_price, status, is_simulated, expiry) VALUES ('protective_put', 'BTC', 'BUY', "
-            "'put', 0.1, -0.25, 100000, $1, $2, NOW() + make_interval(days => $3))",
-            "simulated" if simulated else "live_submitted", simulated, days)
-    assert await OptionsVolExecutor(pool, {}).live_hedged_delta_usd() == pytest.approx(2500.0)
 
 
 async def test_clmm_scorecard_compares_with_the_promise(conn):

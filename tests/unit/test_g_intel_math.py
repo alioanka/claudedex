@@ -1,4 +1,5 @@
 """Advisory maths checked against values worked out independently, and feeds against fakes."""
+import contextlib
 import math
 import statistics
 from datetime import datetime, timedelta, timezone
@@ -172,30 +173,24 @@ def test_hedge_pays_the_ask_and_the_collar_shares_one_expiry():
     assert small and not small["executable"]
 
 
-class FakeExchange:
-    def __init__(self):
-        self.orders = []
+@pytest.mark.parametrize("executable, reason", [(True, "advice_only"), (False, "below_min_order_size")])
+async def test_an_option_leg_is_only_ever_a_simulated_suggestion(executable, reason):
+    stored = []
 
-    async def create_order(self, *order):
-        self.orders.append(order)
-        return {"id": "1"}
+    class Conn:
+        async def execute(self, _sql, *args):
+            stored.append(args)
 
-
-@pytest.mark.parametrize("contracts, sent", [(0.27, 0.2), (0.05, None)])
-async def test_live_option_orders_are_whole_lots_at_the_ask(monkeypatch, contracts, sent):
-    ex = OptionsVolExecutor(None, {})
-    ex._exchange = FakeExchange()
-
-    async def allowed(**_):
-        return None
-    monkeypatch.setattr(ex, "_resolve_skip_reason", allowed)
-    leg = dict(side="BUY", instrument_name="BTC-X", contracts=contracts, premium_usd=100, limit_price_coin=0.0123)
-    result = await ex.execute_leg(structure_id="s", suggestion_type="t", currency="BTC", leg=leg, signal={},
-                                  module_dry_run=False)
-    if sent:
-        assert ex._exchange.orders == [("BTC-X", "limit", "buy", sent, 0.0123)]
-    else:
-        assert ex._exchange.orders == [] and result["skip_reason"] == "below_min_order_size"
+    class Pool:
+        @contextlib.asynccontextmanager
+        async def acquire(self):
+            yield Conn()
+    leg = dict(side="BUY", instrument_name="BTC-X", contracts=0.27, premium_usd=100)
+    ex = OptionsVolExecutor(Pool())
+    assert await ex.record_leg(structure_id="s", suggestion_type="protective_put", currency="BTC", leg=leg,
+                               signal={"executable": executable}) == reason
+    # status, order_id, skip_reason, is_simulated
+    assert [args[17:21] for args in stored] == [("simulated", None, reason, True)]
 
 
 # ---- CLMM ---------------------------------------------------------------------

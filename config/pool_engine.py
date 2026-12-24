@@ -374,6 +374,7 @@ class PoolEngine:
         self._rl_last_warn_ts: Dict[int, float] = {}
         self._rl_suppressed_count: Dict[int, int] = {}
         self._starved_warned: Dict[str, float] = {}
+        self._hourly_warned: Dict[str, float] = {}
         self._rl_warn_throttle_s = 60.0  # re-WARN at most once per endpoint/min
 
         # FEATURE 2/3 — per-provider outbound pacing (token bucket).
@@ -985,12 +986,12 @@ class PoolEngine:
 
         provider = self.providers.get(provider_type)
         if not provider:
-            logger.warning(f"No endpoints for provider type: {provider_type}")
+            self._warn_hourly(f"No endpoints for provider type: {provider_type}")
             return self._get_env_fallback(provider_type)
 
         endpoint = provider.get_next_endpoint()
         if not endpoint:
-            logger.warning(f"Every endpoint for {provider_type} is disabled")
+            self._warn_hourly(f"Every endpoint for {provider_type} is disabled")
             return self._get_env_fallback(provider_type)
 
         if not endpoint.is_available:
@@ -1030,6 +1031,12 @@ class PoolEngine:
         if env_url and env_url.startswith('http') and self._find_endpoint(provider_type, env_url) is None:
             return env_url
         return None
+
+    def _warn_hourly(self, message: str) -> None:
+        now = time.monotonic()
+        if now - self._hourly_warned.get(message, float('-inf')) >= 3600:
+            self._hourly_warned[message] = now
+            logger.warning(message)
 
     def _warn_starved(self, provider_type: str, endpoint: Endpoint, secs: float) -> None:
         now = time.monotonic()
@@ -1906,6 +1913,7 @@ class PoolEngine:
                 async with session.post(
                     endpoint.get_effective_url(),
                     json=payload,
+                    allow_redirects=False,  # the URL carries a key
                     timeout=aiohttp.ClientTimeout(total=5)
                 ) as response:
                     latency = int((time.time() - start) * 1000)

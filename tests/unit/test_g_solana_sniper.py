@@ -406,6 +406,25 @@ async def test_live_sale_uses_the_wallet_balance_and_the_realised_proceeds(live)
     assert live._daily_pnl_usd == pytest.approx(0.01 * 150)
 
 
+async def test_operator_closes_a_real_position_while_paused(live, monkeypatch, tmp_path):
+    monkeypatch.setattr(engine_module, "is_module_paused", lambda module: True)
+    live.active_snipes[MINT] = Snipe("t", MINT, "X", 0.05, False, 50_000_000, 6, entry_price=0.15,
+                                     sol_price_at_entry=150)
+    live.rpc.balance = (50_000_000, 6)
+    live.jupiter.next_swap = SwapResult("confirmed", "sig", fee_lamports=5000, sol_delta_lamports=60_000_000)
+    seen = []
+    swap = live.jupiter.swap
+
+    async def spy(*args, blocked, **kwargs):
+        seen.append(blocked())
+        return await swap(*args, blocked=blocked, **kwargs)
+    live.jupiter.swap = spy
+    (tmp_path / ".close_sniper_t").touch()
+    assert live._close_requests() == {"t"} and live._entry_block()
+    assert await live._sell(MINT, "MANUAL_CLOSE")
+    assert seen == [False] and MINT not in live.active_snipes
+
+
 async def test_live_refuses_disabled_safety(live):
     live.cfg["safety_check_enabled"] = False
     with pytest.raises(RuntimeError, match="safety_check_enabled=false in LIVE mode"):

@@ -94,9 +94,8 @@ services:
       DB_PORT: 5432
       DB_NAME: tradingbot
       LOG_LEVEL: INFO
-      DEX_MODULE_ENABLED: ${DEX_MODULE_ENABLED:-true}
-      FUTURES_MODULE_ENABLED: ${FUTURES_MODULE_ENABLED:-false}
-      SOLANA_MODULE_ENABLED: ${SOLANA_MODULE_ENABLED:-false}
+      # No module flags here: values are fixed when the container is created and
+      # win over .env, so `docker compose restart` would ignore a changed flag.
     # The entrypoint copies /run/host to the places the bot reads.
     secrets:
       - {source: db_user, target: /run/host/secrets/db_user}

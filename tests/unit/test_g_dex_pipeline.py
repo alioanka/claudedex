@@ -487,7 +487,7 @@ class Wallet:
     async def execute(self, order, on_broadcast=None):
         self.orders.append(order)
         if on_broadcast:
-            await on_broadcast('0xhash', int(time.time()) + 300)
+            await on_broadcast('0xhash', int(time.time()) + 300, {'kind': 'swap'})
         if self.answers:
             return self.answers.pop(0)
         if order.side == 'buy':
@@ -496,7 +496,7 @@ class Wallet:
         return ExecutionResult(True, tx_hash='0xhash', token_amount=order.token_amount,
                                native_amount=order.token_amount * 0.0125 / 3000, gas_native=2e-5)
 
-    async def settle(self, side, token, tx_hash, deadline_ts):
+    async def settle(self, side, token, tx_hash, deadline_ts, record=None, hook=None):
         return self.settled
 
 
@@ -603,12 +603,62 @@ async def test_live_unmined_sale_is_not_sent_twice():
 
 
 @pytest.mark.asyncio
+async def test_live_manual_close_waits_for_the_sale_in_flight():
+    wallet = Wallet()
+    engine = live(wallet)
+    position = await open_one(engine)
+    wallet.answers = [ExecutionResult(pending=True, tx_hash='0xhash', deadline_ts=9e9)]
+    await set_price(engine, 0.0125)
+    assert position['metadata']['exit_tx']['record'] == {'kind': 'swap'}
+    assert not await engine.close_position(TOKEN)
+    assert len(wallet.orders) == 2
+
+
+@pytest.mark.asyncio
+async def test_live_sale_goes_on_once_its_stuck_approval_is_mined():
+    wallet = Wallet()
+
+    async def execute(order, hook):
+        await hook('0xapprove', 9e9, {'kind': 'approval'})
+        return ExecutionResult(error='approval not mined yet', approval_pending=True)
+    engine = live(wallet)
+    position = await open_one(engine)
+    real, wallet.execute, gas = wallet.execute, execute, [None, 1e-5]
+
+    async def settle_approval(record, hook):
+        return gas.pop(0)
+    wallet.settle_approval = settle_approval
+    await set_price(engine, 0.0125)
+    assert position['metadata']['approval_tx']['tx_hash'] == '0xapprove'
+    wallet.execute = real
+    await set_price(engine, 0.01)     # still unmined
+    assert engine.active_positions and len(wallet.orders) == 1
+    await set_price(engine, 0.01)     # mined: the decision to sell stands
+    row = engine.db.rows[position['trade_id']]
+    assert row['status'] == 'closed' and row['gas_fee'] == pytest.approx(4e-5 * 3000)
+
+
+@pytest.mark.asyncio
 async def test_live_needs_a_v2_native_pool():
     pair = engine_module.TradingBotEngine._live_unsupported
     good = {'chain': 'base', 'quote_address': CHAINS['base'].wrapped_native, 'labels': ['v2']}
     assert pair(good) is None
     assert pair({**good, 'labels': ['v3']}) and pair({**good, 'quote_address': TOKEN})
     assert pair({**good, 'chain': 'solana'})
+
+
+@pytest.mark.asyncio
+async def test_live_operator_closes_while_paused(tmp_path):
+    wallet = Wallet()
+    engine = live(wallet)
+    position = await open_one(engine)
+    (tmp_path / 'logs' / '.pause_dex').write_text('')
+    row = engine.db.rows[position['trade_id']]
+    flag = tmp_path / 'logs' / '.close_dex_1'
+    flag.write_text('')
+    await engine._process_close_flag(flag)
+    await settle_tasks(engine)
+    assert row['status'] == 'closed' and len(wallet.orders) == 2 and not flag.exists()
 
 
 @pytest.mark.asyncio

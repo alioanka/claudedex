@@ -1,10 +1,24 @@
 # Never in an image layer: mounted at run time instead.
 .env
 .env.*
+**/.env
+**/.env.*
 **/.encryption_key*
 **/*.key
 **/*.pem
+**/*.pfx
+**/*.p12
+**/*.fernet
+**/*.secret
+**/private_key.txt
+**/secret_key.txt
+**/wallet_keys.json
+**/mnemonic.txt
+**/seed_phrase.txt
+**/wallet_backups/
+**/deployment_keys/
 secrets/
+backup/
 backups/
 
 .git/

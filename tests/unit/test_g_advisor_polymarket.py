@@ -169,6 +169,14 @@ def live(monkeypatch):
             e.rows.append(row)
             return len(e.rows)
         e._record_trade = record
+
+        async def intent_done(row_id):
+            e.rows = [r for r in e.rows if r["status"] != "live_pending"]
+        e._drop_intent = intent_done
+
+        async def allow(*a):
+            return True, "ok"
+        e.allocation_guard = types.SimpleNamespace(check=allow)
         return e
     return make
 
@@ -209,6 +217,27 @@ def test_failed_second_leg_is_sold_back_and_booked_as_a_sale(live):
     assert e.live_exposure == {}
     assert [(r["status"], r["side"]) for r in e.rows] == [
         ("live_leg2_failed", "BUY"), ("live_unwound", "SELL")]
+
+
+def test_unknown_second_leg_keeps_the_first(live):
+    e = live({("1y", "BUY"): "matched", ("1n", "BUY"): TimeoutError(), ("1y", "SELL"): "matched"})
+    assert run(e)["status"] == "live_leg2_failed"
+    assert ("1y", "SELL") not in [p[:2] for p in e._clob_client.posted]
+    assert e.live_exposure["1"] > 0 and e.rows[-1]["status"] == "live_leg2_failed"
+
+
+def test_a_pause_between_the_legs_does_not_stop_the_sell_back(live, monkeypatch):
+    refused = Exception("no match")
+    refused.status_code = 400
+    e = live({("1y", "BUY"): "matched", ("1n", "BUY"): refused, ("1y", "SELL"): "matched"})
+    post = e._clob_client.post_order
+
+    def paused_after_first(order, order_type):
+        monkeypatch.setattr("core.dry_run.should_skip_live", lambda *a, **k: True)
+        return post(order, order_type)
+    e._clob_client.post_order = paused_after_first
+    run(e)
+    assert e._clob_client.posted[-1][:2] == ("1y", "SELL") and e.live_exposure == {}
 
 
 def test_timeout_on_post_is_treated_as_possibly_filled(live):

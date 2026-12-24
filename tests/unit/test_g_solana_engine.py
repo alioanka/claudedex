@@ -190,6 +190,22 @@ async def test_live_entry_needs_strategy_flag(engine):
     assert not await buy(engine) and not engine.jupiter.swaps
 
 
+async def test_operator_closes_a_real_position_while_paused(engine, monkeypatch):
+    held(engine, simulated=False)
+    engine.dry_run = False
+    monkeypatch.setattr(mod, "is_module_paused", lambda m: True)
+    engine.jupiter.swap_result = SwapResult("confirmed", "SIG", fee_lamports=10_000, sol_delta_lamports=SOL)
+    seen = []
+    swap = engine.jupiter.swap
+
+    async def spy(*args, blocked, **kwargs):
+        seen.append(blocked())
+        return await swap(*args, blocked=blocked, **kwargs)
+    engine.jupiter.swap = spy
+    assert (await engine.close_position(MINT))[0]
+    assert seen == [False] and MINT not in engine.active_positions
+
+
 @pytest.mark.parametrize("block", ["dry_run", "kill"])
 async def test_real_position_is_never_paper_closed(engine, monkeypatch, block):
     held(engine, simulated=False)

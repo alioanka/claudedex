@@ -29,5 +29,8 @@ if [ "$(id -u)" = 0 ]; then
     fi
 fi
 
+# The DEX module is on in Docker unless .env says otherwise.
+if ! grep -qs '^DEX_MODULE_ENABLED=' .env; then export DEX_MODULE_ENABLED=true; fi
+
 python scripts/migrate_database.py
 exec python "$@"
